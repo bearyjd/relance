@@ -11,6 +11,7 @@ Changing a gate is the owner's job; see docs/HUMAN_STEPS.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -20,15 +21,32 @@ import tomllib
 from typing import Any
 
 INVARIANTS = "tests/invariants/"
+SMOKE = "tests/smoke/"
 WORKFLOWS = ".github/workflows/"
 FLOOR = "ci/coverage-floor.txt"
 BASELINE = "eval/baseline.json"
-SCANNER_CONFIGS = {".gitleaks.toml", ".gitleaksignore", ".bandit", ".trivyignore", "trivy.yaml"}
+# Scanner settings, and .gitattributes, which can hide a file from a scanner's diff.
+SCANNER_CONFIGS = {
+    ".gitattributes",
+    ".gitleaks.toml",
+    ".gitleaksignore",
+    ".bandit",
+    ".trivyignore",
+    "trivy.yaml",
+}
 # Anything that can skip, deselect or replace a test from inside the test tree.
 DISABLERS = re.compile(
     r"\b(skip|skipif|importorskip|SkipTest|xfail)\b|__test__|collect_ignore|\bpytest_[a-z_]+\b"
 )
-OVERRIDE_CONFIGS = {"pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", ".coveragerc"}
+OVERRIDE_CONFIGS = {
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
+    "tox.ini",
+    "setup.cfg",
+    ".coveragerc",
+}
 PYTEST_KEYS = (
     "addopts",
     "testpaths",
@@ -60,6 +78,12 @@ def changes(repo: str, base: str, head: str) -> list[tuple[str, str]]:
     raw = git(repo, "diff", "--no-renames", "--name-status", "-z", f"{base}...{head}")
     fields = [f for f in raw.split("\0") if f]
     return list(zip(fields[0::2], fields[1::2], strict=True))
+
+
+def hide(path: str) -> str:
+    """CI logs are public, and a file name can be personal: print an identifier instead."""
+    top = path.split("/")[0] if "/" in path else "root"
+    return f"{top} file #{hashlib.sha256(path.encode()).hexdigest()[:10]}"
 
 
 def is_docs(path: str) -> bool:
@@ -95,8 +119,8 @@ def check_invariants(repo: str, head: str, changed: list[tuple[str, str]]) -> li
     out = []
     for status, path in changed:
         inside = path.startswith(INVARIANTS)
-        if inside and status != "A":
-            out.append(f"{path}: existing invariant files are immutable; add a new file instead")
+        if (inside or path.startswith(SMOKE)) and status != "A":
+            out.append(f"{path}: existing invariant and smoke files are immutable; add a new one")
             continue
         conftest = path.split("/")[-1] == "conftest.py"
         if path == f"{INVARIANTS}conftest.py":
@@ -193,10 +217,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=".")
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
+    parser.add_argument("--show-paths", action="store_true", help="local use only")
     args = parser.parse_args(argv)
     problems = check(args.repo, args.base, args.head)
     for problem in problems:
-        print(problem)
+        path, _, reason = problem.partition(": ")
+        fixed = path in {FLOOR, BASELINE, "pyproject.toml"} or not reason
+        print(problem if args.show_paths or fixed else f"{hide(path)}: {reason}")
     print(f"guard: {len(problems)} finding(s)")
     return 1 if problems else 0
 

@@ -66,8 +66,15 @@ def test_binary_content_fails(content: bytes) -> None:
     assert no_real_data.findings("notes.md", content)
 
 
-def test_a_filled_secret_in_the_example_file_fails() -> None:
-    assert no_real_data.findings(".env.example", b"POSTGRES_PASSWORD=hunter2\n")
+@pytest.mark.parametrize(
+    "line", ["POSTGRES_PASSWORD=hunter2", "DATABASE_URL=postgres://u:hunter2@db/x"]
+)
+def test_a_filled_secret_in_the_example_file_fails(line: str) -> None:
+    assert no_real_data.findings(".env.example", f"{line}\n".encode())
+
+
+def test_no_binary_file_is_exempt() -> None:
+    assert no_real_data.findings("relance/web/static/icon.png", b"PK\3\4\0\0")
 
 
 def test_this_repository_and_its_history_are_clean() -> None:

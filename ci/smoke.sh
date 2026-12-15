@@ -3,8 +3,13 @@
 set -euo pipefail
 read -r -a compose <<<"${COMPOSE:-docker compose}"
 export POSTGRES_PASSWORD="smoke-$RANDOM$RANDOM" RELANCE_PORT="${RELANCE_PORT:-18765}"
-# Later phases add settings and assertions under tests/smoke/; this file is a gate and frozen.
-[[ -f tests/smoke/env.sh ]] && . tests/smoke/env.sh
+# This file is a gate and frozen. Later phases add settings to tests/smoke/smoke.env,
+# which is read as data, and assertions as tests/smoke/check_*.sh.
+if [[ -f tests/smoke/smoke.env ]]; then
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^RELANCE_[A-Z0-9_]+=[A-Za-z0-9_./:-]*$ ]]; then export "${line?}"; fi
+  done <tests/smoke/smoke.env
+fi
 project=(-p relance-smoke)
 cleanup() { "${compose[@]}" "${project[@]}" down -v >/dev/null 2>&1 || true; }
 trap cleanup EXIT

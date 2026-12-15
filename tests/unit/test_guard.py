@@ -15,6 +15,7 @@ START = {
     "relance/x.py": "X = 1\n",
     ".github/workflows/ci.yml": WORKFLOW,
     "ci/smoke.sh": "echo ok\n",
+    "tests/smoke/check_a.sh": "true\n",
 }
 
 
@@ -64,6 +65,10 @@ def verdict(tmp_path: Path, after: dict[str, str | None]) -> list[str]:
         {"ci/smoke.sh": "true\n"},
         {"ci/extra.py": "X = 1\n"},
         {".gitleaks.toml": "[allowlist]\n"},
+        {"relance/.gitattributes": "*.py -diff\n"},
+        {"pytest.toml": "[pytest]\n"},
+        {".pytest.toml": "[pytest]\n"},
+        {"tests/smoke/check_a.sh": "exit 0\n"},
         {"tests/invariants/conftest.py": "import pytest\n"},
         {"tests/invariants/new/conftest.py": "def pytest_runtest_setup(item): ...\n"},
         {"tests/conftest.py": "def pytest_collection_modifyitems(items): ...\n"},
@@ -87,6 +92,14 @@ def test_weakening_is_refused(tmp_path: Path, after: dict[str, str | None]) -> N
 )
 def test_ordinary_changes_pass(tmp_path: Path, after: dict[str, str | None]) -> None:
     assert verdict(tmp_path, after) == []
+
+
+def test_log_output_hides_file_names(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run(tmp_path, "init", "-q")
+    base = commit(tmp_path, dict(START))
+    head = commit(tmp_path, {"tests/invariants/Some Person/conftest.py": "collect_ignore = []\n"})
+    assert guard.main(["--repo", str(tmp_path), "--base", base, "--head", head]) == 1
+    assert "Some Person" not in capsys.readouterr().out
 
 
 def test_main_exit_codes(tmp_path: Path) -> None:

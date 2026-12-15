@@ -30,9 +30,8 @@ PHONES = (
 # Ranges reserved for fiction: North America 555-01xx and Ofcom's 07700 900xxx.
 FICTIONAL = re.compile(r"(?:1?\d{3}55501\d{2}|(?:44|0)7700900\d{3})")
 ARCHIVES = {".7z", ".age", ".bz2", ".db", ".gz", ".sqlite", ".sqlite3", ".tar", ".xz", ".zip"}
-ASSETS = {".ico", ".png", ".woff2"}
-ASSET_DIR = "relance/web/static/"
-SECRET_KEY = re.compile(r"PASSWORD|TOKEN|SECRET|KEY", re.IGNORECASE)
+# .env.example may hold empty keys, comments and these public defaults, nothing else.
+EXAMPLE_LINE = re.compile(r"\s*|#.*|[A-Z][A-Z0-9_]*=|RELANCE_PORT=\d{1,5}")
 
 
 def bad_path(path: str) -> str | None:
@@ -69,16 +68,13 @@ def findings(path: str, content: bytes) -> list[str]:
         out.append("phone number in the file name")
     if content.startswith(b"SQLite format 3\0"):
         out.append("database")
-    asset = path.startswith(ASSET_DIR) and PurePosixPath(path).suffix.lower() in ASSETS
-    if b"\0" in content and not asset:
+    if b"\0" in content:
         out.append("binary or UTF-16 file")
     text = content.decode("utf-8", errors="ignore")
     out.extend(f"line {line}: phone number" for line, _ in phone_numbers(text))
     if path == ".env.example":
-        for line in text.splitlines():
-            key, _, value = line.partition("=")
-            if SECRET_KEY.search(key) and value.strip() and not line.startswith("#"):
-                out.append("a secret in .env.example has a value")
+        if not all(EXAMPLE_LINE.fullmatch(line) for line in text.splitlines()):
+            out.append(".env.example may only hold empty keys and public defaults")
     return out
 
 
