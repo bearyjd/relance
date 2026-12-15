@@ -1,0 +1,35 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: make build ENGINE=docker
+      - run: docker save -o "$RUNNER_TEMP/image.tar" localhost/relance:ci
+      - run: >-
+          docker run --rm -v "$RUNNER_TEMP:/work" ghcr.io/aquasecurity/trivy:0.77.0@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c
+          image --input /work/image.tar --format spdx-json --output /work/sbom.spdx.json
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: docker tag localhost/relance:ci "$IMAGE:$TAG" && docker push "$IMAGE:$TAG"
+      - run: gh release create "$TAG" --verify-tag --generate-notes "$RUNNER_TEMP/sbom.spdx.json"

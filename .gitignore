@@ -1,1 +1,22 @@
+# Secrets and personal data
+.env
+.env.*
+!.env.example
+/data/
+/signal-cli/
+*.db
+*.sqlite*
+
+# Build and test output
+__pycache__/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+*.tar
+
+# graft's local graph cache: regenerable
 graft/.cache/
+/graft/
