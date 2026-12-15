@@ -80,10 +80,14 @@ def changes(repo: str, base: str, head: str) -> list[tuple[str, str]]:
     return list(zip(fields[0::2], fields[1::2], strict=True))
 
 
-def hide(path: str) -> str:
-    """CI logs are public, and a file name can be personal: print an identifier instead."""
-    top = path.split("/")[0] if "/" in path else "root"
-    return f"{top} file #{hashlib.sha256(path.encode()).hexdigest()[:10]}"
+def public(problem: str, changed: list[tuple[str, str]]) -> str:
+    """CI logs are public and a path can be personal: replace it with an identifier."""
+    # Longest first, so that no part of a longer path is left behind.
+    for path in sorted((path for _, path in changed), key=len, reverse=True):
+        if path not in {FLOOR, BASELINE, "pyproject.toml"} and problem.startswith(f"{path}: "):
+            identifier = hashlib.sha256(path.encode()).hexdigest()[:10]
+            return f"file #{identifier}{problem[len(path) :]}"
+    return problem
 
 
 def is_docs(path: str) -> bool:
@@ -123,6 +127,8 @@ def check_invariants(repo: str, head: str, changed: list[tuple[str, str]]) -> li
             out.append(f"{path}: existing invariant and smoke files are immutable; add a new one")
             continue
         conftest = path.split("/")[-1] == "conftest.py"
+        if path.startswith("tests/") and path.endswith("__init__.py") and status != "D":
+            out.append(f"{path}: package initialisers under tests/ run before every test")
         if path == f"{INVARIANTS}conftest.py":
             out.append(f"{path}: would apply to existing invariants; use a new subdirectory")
         elif (inside or conftest) and status != "D":
@@ -220,10 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--show-paths", action="store_true", help="local use only")
     args = parser.parse_args(argv)
     problems = check(args.repo, args.base, args.head)
+    changed = changes(args.repo, args.base, args.head)
     for problem in problems:
-        path, _, reason = problem.partition(": ")
-        fixed = path in {FLOOR, BASELINE, "pyproject.toml"} or not reason
-        print(problem if args.show_paths or fixed else f"{hide(path)}: {reason}")
+        print(problem if args.show_paths else public(problem, changed))
     print(f"guard: {len(problems)} finding(s)")
     return 1 if problems else 0
 

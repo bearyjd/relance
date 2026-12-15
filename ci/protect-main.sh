@@ -11,7 +11,7 @@ gh api -X PATCH "repos/$repo" \
 
 # app_id 15368 is GitHub Actions: a status posted by anything else does not count.
 checks=""
-for check in lint test container gitleaks pip-audit sast trivy no-real-data guard; do
+for check in lint test invariants container gitleaks pip-audit sast trivy no-real-data guard; do
   checks+="${checks:+,}{\"context\":\"$check\",\"app_id\":15368}"
 done
 

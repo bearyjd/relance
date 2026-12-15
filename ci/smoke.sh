@@ -10,16 +10,18 @@ if [[ -f tests/smoke/smoke.env ]]; then
     if [[ "$line" =~ ^RELANCE_[A-Z0-9_]+=[A-Za-z0-9_./:-]*$ ]]; then export "${line?}"; fi
   done <tests/smoke/smoke.env
 fi
-project=(-p relance-smoke)
+# Named explicitly, so that no override file is picked up.
+project=(-p relance-smoke -f compose.yaml)
 cleanup() { "${compose[@]}" "${project[@]}" down -v >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 "${compose[@]}" "${project[@]}" up -d --build
-if ! curl -fsS --retry 60 --retry-delay 1 --retry-all-errors \
-  "http://127.0.0.1:$RELANCE_PORT/healthz"; then
+body="$(curl -fsS --retry 60 --retry-delay 1 --retry-all-errors \
+  "http://127.0.0.1:$RELANCE_PORT/healthz" || true)"
+if [[ "$body" != '{"status":"ok"}' ]]; then
+  echo "unexpected health response" >&2
   "${compose[@]}" "${project[@]}" logs
   exit 1
 fi
-echo
 for check in tests/smoke/check_*.sh; do
   [[ -e "$check" ]] && bash "$check"
 done

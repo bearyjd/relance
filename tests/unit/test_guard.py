@@ -68,6 +68,8 @@ def verdict(tmp_path: Path, after: dict[str, str | None]) -> list[str]:
         {"relance/.gitattributes": "*.py -diff\n"},
         {"pytest.toml": "[pytest]\n"},
         {".pytest.toml": "[pytest]\n"},
+        {"tests/invariants/__init__.py": "import pytest\n"},
+        {"tests/__init__.py": ""},
         {"tests/smoke/check_a.sh": "exit 0\n"},
         {"tests/invariants/conftest.py": "import pytest\n"},
         {"tests/invariants/new/conftest.py": "def pytest_runtest_setup(item): ...\n"},
@@ -97,7 +99,13 @@ def test_ordinary_changes_pass(tmp_path: Path, after: dict[str, str | None]) -> 
 def test_log_output_hides_file_names(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     run(tmp_path, "init", "-q")
     base = commit(tmp_path, dict(START))
-    head = commit(tmp_path, {"tests/invariants/Some Person/conftest.py": "collect_ignore = []\n"})
+    head = commit(
+        tmp_path,
+        {
+            "tests/invariants/Some Person/conftest.py": "collect_ignore = []\n",
+            "Some Person: notes/.gitattributes": "* -diff\n",
+        },
+    )
     assert guard.main(["--repo", str(tmp_path), "--base", base, "--head", head]) == 1
     assert "Some Person" not in capsys.readouterr().out
 

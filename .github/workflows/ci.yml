@@ -50,19 +50,32 @@ jobs:
           --cov --cov-report=term-missing
           --cov-fail-under="$(cat ci/coverage-floor.txt)"
       - run: uv run pytest -c pyproject.toml --rootdir=. tests/integration
-      # One process per file, so a new file cannot patch pytest or the code under an
-      # existing one. No plugins, parent conftest or project settings; the console
-      # script and importlib mode keep repository files from shadowing modules.
+
+  # Its own job and checkout: no other step's environment or files can reach it.
+  invariants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --frozen
+      # First the base branch's invariants, with nothing the pull request added
+      # beside them; then the pull request's own, new files included.
       - run: |
-          shopt -s globstar nullglob
-          files=(tests/invariants/**/test_*.py)
-          (( ${#files[@]} ))
-          for file in "${files[@]}"; do
-            uv run pytest -c /dev/null --rootdir=. --confcutdir=tests/invariants \
-              --import-mode=importlib -o pythonpath=. "$file"
-          done
-        env:
-          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+          if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA:tests/invariants"; then
+            rm -rf tests/invariants tests/__init__.py
+            git checkout "$BASE_SHA" -- tests/invariants
+            ci/invariants.sh
+            rm -rf tests/invariants
+            git checkout --force HEAD -- tests
+          fi
+          ci/invariants.sh
 
   container:
     runs-on: ubuntu-latest
