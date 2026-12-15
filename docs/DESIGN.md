@@ -1,0 +1,227 @@
+# Relance design
+
+Status: **Phase 0, readings accepted; autonomous build not yet started.** Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+
+## Accepted readings of the brief
+
+Taken literally, four statements in the brief cannot be met. The owner accepted these readings on 2026-12-15.
+
+| # | Brief says | What is true | Accepted reading |
+|---|---|---|---|
+| R1 | Invariant 1: the relay only sends to your own account | signal-cli sends **delivery receipts** to senders, including senders in non-enabled conversations, with no flag to turn it off. It can also send protocol retry and sync requests. | Invariant 1 covers every send **Relance asks for**. signal-cli's own protocol traffic is outside it and documented. Read receipts stay off. |
+| R2 | Invariant 2: non-allowlisted messages never touch disk | signal-cli writes each **encrypted** envelope to its `msg-cache` before acknowledging it, then deletes it. Envelopes from untrusted identities stay there. | Invariant 2 covers Relance (database, logs, LLM, files). signal-cli's ciphertext cache is a documented residual on its own volume. |
+| R3 | Invariant 4: an LLM response can create or update Items and Knowledge candidates and nothing else (no sends) | `draft 12` and every digest put LLM-written text into a Note to Self message. | The model has no authority over **whether, when or to whom** anything is sent. Its text can appear inside a message the relay composes to you. |
+| R4 | Invariant 6: purging a contact leaves nothing | Other people can mention that person by name in their own messages. No ID links those mentions to them. | Purge removes everything linked by ID or derived from their messages. Mentions by others remain until you purge that conversation; the purge screen lists name matches. |
+
+## Verified facts that shape the design
+
+| Fact | Consequence | Source |
+|---|---|---|
+| Latest signal-cli is v0.14.11 (2026-12-07), roughly monthly | Pin it. | [releases](https://github.com/AsamK/signal-cli/releases) |
+| Releases older than 3 months may stop working; JVM builds need Java 25 | Dependabot updates the image pin; health check alerts on silence. | [README](https://github.com/AsamK/signal-cli#readme) |
+| Up to 5 linked devices per primary | Relance takes one slot. | [wiki](https://github.com/AsamK/signal-cli/wiki/Linking-other-devices-(Provisioning)) |
+| Linking: `startLink` returns a short-lived `sgnl://linkdevice` URI, `finishLink` waits for the phone | Runbook renders it as a QR code. | [JSON-RPC man page](https://github.com/AsamK/signal-cli/blob/master/man/signal-cli-jsonrpc.5.adoc) |
+| No pre-link history transfer documented in signal-cli | Assume Relance starts empty. | not found in signal-cli docs |
+| Linked device dropped after ~45 idle days; primary must connect every ~30 days | Keep the daemon running; alert on silence. | **Unverified**: secondary sources only, Signal's support page refused the fetch |
+| Signal's stance on unofficial clients; ban reports | No statement or reports found. Risk is **unknown, not zero**. | not found |
+| Messages to yourself are normally sync messages that do not notify; `--notify-self` sends a normal message instead. An iOS user reported no notification (2025-10) | See "Getting your attention". | [man page](https://github.com/AsamK/signal-cli/blob/master/man/signal-cli.1.adoc), [issue 1512](https://github.com/AsamK/signal-cli/issues/1512) |
+
+## Components
+
+One image, several entrypoints. Everything except `signal-cli`, `postgres` and `ntfy` is `python -m relance.<module>`.
+
+```mermaid
+flowchart LR
+  Phone[Signal phone] --- CLI[signal-cli]
+  CLI <-->|unix socket| GW[relay.gateway]
+  GW -->|everything except self chat| ING[ingest]
+  GW -->|self chat only| RL[relay]
+  RL -->|self-message, no recipient field| GW
+  ING --> DB[(Postgres)]
+  ING -->|read API + events| WK[worker: extract, crm, knowledge]
+  WK --> LR[llm runner: claude / codex CLI]
+  LR --> LLM[vendor]
+  WK --> DB
+  RL --> DB
+  WEB[web] --> DB
+  WEB --> ING
+  RL --> NTFY[ntfy ping]
+  WK --> SINKS[vault, webhook]
+```
+
+| Process | Holds | Cannot |
+|---|---|---|
+| `signal-cli` | account keys | be reached over TCP |
+| `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
+| `ingest` | allowlist, messages, identity | send |
+| `worker` | extraction, items, knowledge, sinks, retention | reach signal-cli |
+| `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
+| `relay` | highlights, commands, scheduler | build a send with a recipient |
+| `web` | UI | reach signal-cli |
+
+Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{fake-signal,corpus}`, `tests/{unit,integration,invariants,contract}`.
+
+### Gateway (invariant 1, enforced by shape)
+
+- It exposes `POST /self-message {text}`. There is **no recipient parameter anywhere**. It builds `send` with `noteToSelf: true` and nothing else addressable.
+- JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and `startLink`/`finishLink` from the runbook command only. Everything else raises.
+- Separate bearer tokens for the ingest stream, the self stream and `/self-message`.
+- A second guard rejects any outbound params carrying `recipient`, `groupId` or `username`.
+
+### Delivery guarantee
+
+signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight. Restarts raise an ntfy alert so you know to glance at Signal.
+
+### Splitting consumers
+
+The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes, expiry and purge are events too. Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
+
+## Q1. Signal access
+
+**Recommendation:** signal-cli linked device, JSON-RPC over a unix socket, pinned version, run with `--ignore-attachments --ignore-stories --ignore-avatars --ignore-stickers --receive-mode=manual`.
+**Trade-off:** it is an unofficial client. It sees **all** your traffic (filtering happens in Relance), its volume is enough to impersonate you, and it breaks if not updated. No supported alternative reads your personal messages.
+
+`docs/signal-cli-contract.md` (P1) records the shapes. Already confirmed against v0.14.11 source:
+
+| Envelope part | Fields used |
+|---|---|
+| envelope | `sourceUuid`, `sourceNumber`, `sourceName`, `sourceDevice`, `timestamp` |
+| `dataMessage` | `timestamp`, `message`, `expiresInSeconds`, `viewOnce`, `quote`, `reaction`, `remoteDelete`, `adminDelete`, `mentions`, `attachments`, `sticker`, `contacts`, `groupInfo`, `pollCreate` |
+| `editMessage` | `targetSentTimestamp`, `dataMessage` |
+| `syncMessage.sentMessage` | `destinationUuid`, `destinationNumber`, `editMessage`, plus the `dataMessage` fields flattened |
+| `reaction` | `emoji`, `targetAuthorUuid`, `targetSentTimestamp`, `isRemove` |
+| `remoteDelete` | `targetTimestamp` |
+| `quote` | `id`, `authorUuid`, `text` |
+| `groupInfo` | `groupId`, `groupName`, `type` |
+| attachment | `contentType`, `filename`, `size`, `caption`, `isVoiceNote` |
+
+## Q2. Message types
+
+A message is identified by (conversation, author, sent timestamp).
+
+| Type | Handling |
+|---|---|
+| Text | Stored encrypted. |
+| Sent by you from phone or desktop | Arrives as `syncMessage.sentMessage`; stored `from_me` if the conversation is enabled. Drives resolution. |
+| Note to Self | Control channel only. Never stored as a message, never extracted. `note <text>` is the one way content enters. |
+| Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. |
+| Link previews, contact cards | Discarded. A contact card is stored as `[contact card]`. |
+| Attachments | Never downloaded. Type, size and encrypted filename kept; the caption is the body. |
+| Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats. Transcription is out of scope, so asks inside voice notes are missed. |
+| Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. |
+| Edits | Body replaced, no history kept, segment re-extracted, derived items updated. |
+| Remote and admin deletes | Body erased, derived summaries and knowledge text redacted, sinks retracted. A tombstone handles a delete arriving first. |
+| Disappearing | **Kept after the timer** (owner's choice) and treated like any other message: normal retention, extraction and knowledge. The timer length is recorded and shown as a badge. |
+| View-once | Dropped. |
+| Groups | Enabled per group. Every member's messages in it are stored. An item surfaces only if aimed at you (mention, quote of you, or the model says so with confidence ≥ 0.7). Membership changes are ignored. |
+| Stories | Not received. |
+| Calls | Ignored: a linked device cannot tell reliably whether a call was answered. |
+| Stickers, polls | `[sticker]`; poll question and options as text. |
+| Typing, receipts, payments | Ignored. |
+
+**Not propagated:** "delete for me" on your phone, and disappearing timers. Only delete-for-everyone, retention and purge erase data. A sender who set a timer will expect their message to be gone; Relance keeps it up to the retention period, and derived items and notes longer.
+
+**Enabling a conversation** without having stored anything from it: Settings lists contacts and groups live from `listContacts`/`listGroups` through the gateway. Names of non-enabled conversations are shown and never saved.
+
+## Q3. Extraction quality
+
+Details, prompt, schema and metrics are in `EVAL.md`.
+
+- **When:** a conversation idle for 10 minutes, or 30 new messages. VIP or deadline-like text shortens the wait to 2 minutes.
+- **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
+- **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
+- **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
+- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done.
+- **Dedupe:** merge into an open item of the same kind with overlapping sources or a model-proposed `same_as`. Dismissed items are not recreated from the same sources.
+- **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. The digest follows the brief: oldest first, plus everything due today.
+
+**Trade-off:** CI uses `FakeLLM`, so CI numbers prove the pipeline, not the model. Model quality is only known once you label real segments and run the eval locally.
+
+## Q4. Correction loop
+
+Done, Not-a-task, Wrong and edits write a `corrections` row: the input snippet (encrypted), what the model said, what you said. Extraction adds up to 6 examples from the **same conversation, then same contact**, plus fixed synthetic ones. Real text never crosses into another conversation's prompt. Examples die with their source messages.
+**Trade-off:** slower learning than a global pool, in exchange for no cross-conversation leakage.
+
+## Q5. Identity
+
+- Signal ACI (UUID) is the primary key; phone numbers are optional and many senders will have none.
+- Same ACI with a new number: update. Same number on a new ACI: **never** auto-merge (numbers get recycled).
+- WhatsApp exports give only display names or numbers. Merges are suggested, never automatic.
+- Items and candidates point at an **identity**, not a contact. Merge and undo move one pointer; `merge_log` records it.
+
+**Trade-off:** you will merge some people by hand. A wrong automatic merge would put one person's notes on another's page.
+
+## Q6. Threat model
+
+See `THREAT_MODEL.md`.
+
+## Q7. WhatsApp
+
+| Route | Effort | Ban risk | Live | Notes |
+|---|---|---|---|---|
+| (a) Export import | low | none | no | Manual, per chat. No message IDs, so dedupe is heuristic. |
+| (b) mautrix-whatsapp into Matrix | high: homeserver + appservice | real | yes | [Built on whatsmeow](https://github.com/mautrix/whatsapp). Phone offline > 2 weeks disconnects it ([docs](https://docs.mau.fi/bridges/go/whatsapp/authentication.html)). |
+| (c) own whatsmeow/Baileys client | medium, more code to own | real | yes | The library includes send; "read-only" would rest on our code alone. |
+
+WhatsApp says an account [may be temporarily or permanently banned](https://faq.whatsapp.com/general/download-and-installation/about-linked-devices) for linking an unofficial app, and its [terms](https://www.whatsapp.com/legal/terms-of-service) forbid automated or unauthorised collection. (b) and (c) both carry that risk.
+
+**Recommendation:** (a) first; (b) behind a flag, off; not (c). Our adapter only reads Matrix events, as a user whose room power level cannot send. The bridge itself can still send if another Matrix client posts in the room, and it emits receipts, so the homeserver must be private and yours.
+
+**Unverified:** the export text format. The FAQ page could not be fetched, so P4 fixtures come from known iOS and Android variants and must be checked against one of your exports.
+
+## Data protection
+
+- Message bodies, attachment filenames and correction examples: AES-256-GCM in the application, key from a podman secret. I chose this over pgcrypto so the key never appears in SQL or Postgres logs.
+- Summaries, notes and names: plaintext, protected by disk encryption, so they can be indexed.
+- **Search:** Postgres full-text over summaries, candidates and notes. Message search decrypts and scans within a conversation or date filter (cap 20,000 messages). No embeddings in v1.
+- **Retention:** bodies 90 days; items and notes until purged.
+
+## LLM providers and redaction
+
+**Owner's choice:** the Claude and ChatGPT (Codex) subscriptions already paid for, no API keys. `LLMProvider` has `claude_cli`, `codex_cli`, `ollama`, `openai_compatible` and `fake`. The default is `claude_cli`, with `codex_cli` as fallback when Claude is at its limit or failing. **With the fallback on, message text reaches both vendors.**
+
+| | Claude | Codex |
+|---|---|---|
+| Call | unmodified `claude -p`, `--model claude-opus-5-5` (configurable) | unmodified `codex exec`, CLI default model (configurable) |
+| Credential | one-year token from `claude setup-token`; it cannot fetch claude.ai connectors | its own `codex login` into a volume used by nothing else |
+| No tools | `--tools "" --strict-mcp-config --setting-sources "" --safe-mode --disable-slash-commands --no-session-persistence` | `--ephemeral --ignore-user-config --ignore-rules -s read-only` and `--disable` for every tool feature |
+| Schema | `--json-schema` | `--output-schema` |
+| Runtime check | refuse unless the init event lists no tools and no MCP servers | discard and alert if any event is not a message or reasoning |
+| Probed 2026-12-15 | 0 tools, 0 MCP servers | could not read a test file; its code-execution call failed closed |
+
+- **Containment does not rest on flags.** The `llm` container has no database, signal socket, body key or data mount; read-only root; empty working directory on tmpfs; no transcripts on persistent disk.
+- **Limits.** Usage is shared with your own interactive use, and each Codex call carried about 20k tokens of overhead in the probe. Segments are batched, a daily call budget applies, and a limit error queues work with backoff. A queued segment is shown in Settings, never dropped. Sonnet 5.5 or Haiku 5.5 use less of the Claude limit if Opus proves too much.
+- **Terms.** Anthropic says subscription sign-in is for [ordinary use of its own apps](https://code.claude.com/docs/en/legal-and-compliance), that developers building services should use API keys, and that it does not stop a user signing in to the unmodified CLI with their own subscription. `claude -p` [currently draws on plan limits](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan). OpenAI calls API keys [the right default for automation](https://learn.chatgpt.com/docs/non-interactive-mode), allows ChatGPT sign-in on trusted private runners, and says not to use it in public-repository CI. A personal service with your own credentials looks permitted to us but is a judgment call that either vendor can change. Anyone else running Relance must sign in with their own accounts. `ollama` is the exit.
+- **Training and retention.** Consumer accounts may be used for training unless you turn it off: [Claude privacy settings](https://claude.ai/settings/data-privacy-controls) (30-day retention when off, 5 years when on) and ChatGPT's "Improve the model for everyone", which [also covers Codex](https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance). Turn both off before linking.
+- **CI never has these credentials.** It uses `FakeLLM`.
+
+Structured output is validated locally with one retry. Participants are sent as `p1`, `p2`. `Redactor` swaps emails, phone numbers, IBANs, card numbers and URLs for placeholders and restores them after; it runs for every non-local provider. Names inside message text are **not** redacted.
+
+## Getting your attention
+
+Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: digest ready") that opens the web UI. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
+
+## Web UI
+
+Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 password set from the CLI, `Secure; HttpOnly; SameSite=Lax` session, CSRF token on every state change, Host header allowlist, strict CSP. Bound to `127.0.0.1`; reached through `tailscale serve`. Views: Today, Waiting on me, Waiting on them, Knowledge queue, Contacts, Search, Settings, and `/i/<n>` deep links.
+
+## Relay and commands
+
+```
+done N | snooze N WHEN | why N | who NAME | open | digest | approve N | reject N
+note TEXT | find QUERY | ignore CONTACT | draft N
+WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
+```
+
+- The whole message must match (case-insensitive, 200 characters except `note`). Anything else is ignored silently.
+- Commands are read only from the self stream. Item numbers and candidate numbers are separate and never reused.
+- A quote-reply resolves through the outbound timestamp; `N` may be omitted only if that highlight had one reference.
+- Replays are dropped by timestamp; commands older than 24 h are not executed.
+- Loop prevention: the self chat is never ingested, and every relay send records its timestamp.
+- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key.
+- Highlights carry names and summaries only. URLs are stripped from summaries. Daily cap 12, batching window 5 minutes, quiet hours hold everything.
+- **Residual:** text you forward to Note to Self that is exactly a command will run.
+
+## Knowledge sinks
+
+Vault: one Markdown file per note under `people/` and `topics/`, filenames from a sanitised slug plus ID. Other people's text is escaped and quoted so it cannot become Obsidian embeds, remote images, HTML or plugin code blocks. Webhook: HTTPS, HMAC-signed, URL from the environment only. Retraction is sent on delete, expiry and purge.
