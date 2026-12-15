@@ -30,7 +30,7 @@ no-real-data:
 	$(UV) run python ci/no_real_data.py
 
 sast:
-	$(UV) run bandit -q -r relance ci
+	$(UV) run bandit -q -ll -r relance ci
 
 check: lint types unit integration invariants no-real-data sast
 
