@@ -17,7 +17,7 @@ done
 
 gh api -X PUT "repos/$repo/branches/main/protection" --input - >/dev/null <<JSON
 {
-  "required_status_checks": {"strict": false, "checks": [$checks]},
+  "required_status_checks": {"strict": true, "checks": [$checks]},
   "enforce_admins": true,
   "required_pull_request_reviews": {"required_approving_review_count": 0},
   "restrictions": null,
@@ -31,6 +31,11 @@ gh api -X PUT "repos/$repo/actions/permissions/workflow" \
   -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false >/dev/null
 gh api -X PUT "repos/$repo/vulnerability-alerts" >/dev/null
 gh api -X PUT "repos/$repo/private-vulnerability-reporting" >/dev/null
+# Publishing a release waits for the owner's click.
+owner_id="$(gh api "repos/$repo" --jq .owner.id)"
+gh api -X PUT "repos/$repo/environments/release" --input - >/dev/null <<JSON
+{"reviewers": [{"type": "User", "id": $owner_id}]}
+JSON
 gh api -X PATCH "repos/$repo" --input - >/dev/null <<'JSON'
 {"security_and_analysis": {
   "secret_scanning": {"status": "enabled"},

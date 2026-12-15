@@ -1,3 +1,4 @@
+# For developers. CI calls the tools directly, so editing this file cannot skip a check.
 SHELL := /bin/bash
 ENGINE ?= $(shell command -v docker >/dev/null 2>&1 && echo docker || echo podman)
 COMPOSE ?= $(if $(filter docker,$(ENGINE)),docker compose,podman-compose)
@@ -22,15 +23,16 @@ unit:
 integration:
 	ENGINE=$(ENGINE) ci/with-postgres.sh $(UV) run pytest tests/integration
 
-# Ignores pyproject's test settings so that nothing there can deselect these.
+# Same flags as ci.yml: no plugins, no parent conftest, no settings from pyproject.
 invariants:
-	PYTEST_ADDOPTS= $(UV) run python -m pytest -c /dev/null --rootdir=. tests/invariants
+	PYTEST_ADDOPTS= PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 $(UV) run python -m pytest \
+		-c /dev/null --rootdir=. --confcutdir=tests/invariants tests/invariants
 
 no-real-data:
-	$(UV) run python ci/no_real_data.py
+	$(UV) run python ci/no_real_data.py --staged --show-paths
 
 sast:
-	$(UV) run bandit -q -ll -r relance ci
+	$(UV) run bandit -q -ll --ignore-nosec --ini /dev/null -r relance ci
 
 check: lint types unit integration invariants no-real-data sast
 
@@ -41,5 +43,5 @@ smoke:
 	COMPOSE="$(COMPOSE)" ci/smoke.sh
 
 eval:
-	@test -f eval/baseline.json && { echo "eval harness missing"; exit 1; } \
-		|| echo "No eval baseline yet: extraction arrives in P2."
+	@if [ -f eval/baseline.json ]; then $(UV) run python scripts/eval.py --baseline eval/baseline.json; \
+		else echo "No eval baseline yet: extraction arrives in P2."; fi

@@ -16,4 +16,5 @@ See `reviews/WAIVERS.md`.
 
 - `release.yml` has never run; it runs on a `v*` tag.
 - `guard.yml` cannot run until it is on `main`. Its logic is unit-tested; the workflow is not.
+- The eval comment job has nothing to post until P2.
 - `eval.yml` only reports that there is no baseline yet.

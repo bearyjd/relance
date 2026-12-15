@@ -8,7 +8,15 @@ from ci import no_real_data
 
 ROOT = Path(__file__).resolve().parents[2]
 # Assembled at run time so that this file does not trip the check it tests.
-REAL_LOOKING = ["+33" + "612345678", "+1 (212) " + "867-5309", "212-" + "867-5309"]
+REAL_LOOKING = [
+    "+33" + "612345678",
+    "+1 (212) " + "867-5309",
+    "212-" + "867-5309",
+    "212" + "8675309",
+    "06 12 " + "34 56 78",
+    "07912" + "345678",
+    "tel+33" + "612345678",
+]
 FICTIONAL = ["+1 555-555-0142", "+12125550199", "(212) 555-0100", "+447700900123"]
 
 
@@ -36,6 +44,10 @@ def test_the_report_does_not_repeat_the_number() -> None:
         "signal-cli/data/1234",
         "x/accounts.json",
         "x/msg-cache/1",
+        "backup/1.d/account.db",
+        "backup.tar.gz",
+        "nested/.env.example",
+        "+33" + "612345678.txt",
     ],
 )
 def test_private_paths_fail(path: str) -> None:
@@ -46,5 +58,17 @@ def test_env_example_passes() -> None:
     assert no_real_data.findings(".env.example", b"KEY=\n") == []
 
 
-def test_this_repository_is_clean() -> None:
-    assert no_real_data.scan(str(ROOT), "HEAD") == []
+@pytest.mark.parametrize(
+    "content",
+    [("+33" + "612345678").encode("utf-16"), b"SQLite format 3\0rest", b"\0\1\2"],
+)
+def test_binary_content_fails(content: bytes) -> None:
+    assert no_real_data.findings("notes.md", content)
+
+
+def test_a_filled_secret_in_the_example_file_fails() -> None:
+    assert no_real_data.findings(".env.example", b"POSTGRES_PASSWORD=hunter2\n")
+
+
+def test_this_repository_and_its_history_are_clean() -> None:
+    assert no_real_data.scan(str(ROOT), "HEAD", index=True) == []

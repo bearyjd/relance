@@ -5,6 +5,7 @@ import pytest
 
 from ci import guard
 
+WORKFLOW = "steps:\n  - uses: a/b@" + "1" * 40 + " # v1\n  - run: make\n"
 PYPROJECT = '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
 START = {
     "tests/invariants/test_a.py": "def test_a() -> None:\n    assert True\n",
@@ -12,7 +13,8 @@ START = {
     "eval/baseline.json": '{"ask": {"recall": 0.9}, "false_close_rate": 0.02}',
     "pyproject.toml": PYPROJECT,
     "relance/x.py": "X = 1\n",
-    ".github/workflows/ci.yml": "name: ci\n",
+    ".github/workflows/ci.yml": WORKFLOW,
+    "ci/smoke.sh": "echo ok\n",
 }
 
 
@@ -55,7 +57,18 @@ def verdict(tmp_path: Path, after: dict[str, str | None]) -> list[str]:
         {"eval/baseline.json": None},
         {"pytest.ini": "[pytest]\n"},
         {"pyproject.toml": PYPROJECT + 'addopts = "--deselect tests/invariants"\n'},
-        {".github/workflows/ci.yml": "name: changed\n", "relance/x.py": "X = 2\n"},
+        {".github/workflows/ci.yml": "name: changed\n"},
+        {".github/workflows/ci.yml": WORKFLOW + "    if: false\n"},
+        {".github/workflows/new.yml": "name: lint\n"},
+        {".github/workflows/ci.yml": None},
+        {"ci/smoke.sh": "true\n"},
+        {"ci/extra.py": "X = 1\n"},
+        {".gitleaks.toml": "[allowlist]\n"},
+        {"tests/invariants/conftest.py": "import pytest\n"},
+        {"tests/invariants/new/conftest.py": "def pytest_runtest_setup(item): ...\n"},
+        {"tests/conftest.py": "def pytest_collection_modifyitems(items): ...\n"},
+        {"eval/baseline.json": '{"ask": {"recall": NaN}, "false_close_rate": 0.02}'},
+        {".github/workflows/ci.yml": WORKFLOW.replace("1" * 40, "2" * 40), "docs/S.sql": "x\n"},
     ],
 )
 def test_weakening_is_refused(tmp_path: Path, after: dict[str, str | None]) -> None:
@@ -68,7 +81,8 @@ def test_weakening_is_refused(tmp_path: Path, after: dict[str, str | None]) -> N
         {"tests/invariants/test_b.py": "def test_b() -> None:\n    assert True\n"},
         {"relance/x.py": "X = 2\n"},
         {"ci/coverage-floor.txt": "85\n"},
-        {".github/workflows/ci.yml": "name: changed\n", "docs/n.md": "note\n"},
+        {".github/workflows/ci.yml": WORKFLOW.replace("1" * 40, "2" * 40), "docs/n.md": "n\n"},
+        {"tests/conftest.py": "import pytest\n"},
     ],
 )
 def test_ordinary_changes_pass(tmp_path: Path, after: dict[str, str | None]) -> None:

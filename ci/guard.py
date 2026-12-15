@@ -2,12 +2,17 @@
 
 guard.yml runs the base branch's copy of this file. The pull request is only read
 through git objects; nothing from it is executed.
+
+The gate files are frozen: a pull request may not add, change or remove them. The
+one exception is a workflow change that only moves a pinned commit or digest.
+Changing a gate is the owner's job; see docs/HUMAN_STEPS.md.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -18,8 +23,10 @@ INVARIANTS = "tests/invariants/"
 WORKFLOWS = ".github/workflows/"
 FLOOR = "ci/coverage-floor.txt"
 BASELINE = "eval/baseline.json"
+SCANNER_CONFIGS = {".gitleaks.toml", ".gitleaksignore", ".bandit", ".trivyignore", "trivy.yaml"}
+# Anything that can skip, deselect or replace a test from inside the test tree.
 DISABLERS = re.compile(
-    r"skip|xfail|__test__|collect_ignore|pytest_collection_modifyitems|pytest_ignore_collect"
+    r"\b(skip|skipif|importorskip|SkipTest|xfail)\b|__test__|collect_ignore|\bpytest_[a-z_]+\b"
 )
 OVERRIDE_CONFIGS = {"pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", ".coveragerc"}
 PYTEST_KEYS = (
@@ -29,6 +36,10 @@ PYTEST_KEYS = (
     "python_classes",
     "python_functions",
     "norecursedirs",
+)
+PINS = (
+    re.compile(r"@[0-9a-f]{40}(?:[ \t]+#[ \t]*v[\w.]+)?"),
+    re.compile(r"(?::[\w.-]+)?@sha256:[0-9a-f]{64}"),
 )
 LOWER_IS_BETTER = ("false", "violation", "error")
 
@@ -51,19 +62,48 @@ def changes(repo: str, base: str, head: str) -> list[tuple[str, str]]:
     return list(zip(fields[0::2], fields[1::2], strict=True))
 
 
-def is_code(path: str) -> bool:
-    return not (path.startswith((".github/", "docs/")) or path.endswith(".md"))
+def is_docs(path: str) -> bool:
+    return path.endswith(".md") and (path.startswith("docs/") or "/" not in path)
+
+
+def unpinned(text: str) -> str:
+    for pattern in PINS:
+        text = pattern.sub("@PIN", text)
+    return text
+
+
+def only_moves_pins(repo: str, base: str, head: str, status: str, path: str) -> bool:
+    if status != "M" or not path.startswith(WORKFLOWS):
+        return False
+    return unpinned(show(repo, base, path) or "") == unpinned(show(repo, head, path) or "")
+
+
+def check_gates(repo: str, base: str, head: str, changed: list[tuple[str, str]]) -> list[str]:
+    out = []
+    for status, path in changed:
+        gate = (
+            path.startswith(WORKFLOWS)
+            or (path.startswith("ci/") and path != FLOOR)
+            or path.split("/")[-1] in SCANNER_CONFIGS
+        )
+        if gate and not only_moves_pins(repo, base, head, status, path):
+            out.append(f"{path}: a gate file; only the owner changes these")
+    return out
 
 
 def check_invariants(repo: str, head: str, changed: list[tuple[str, str]]) -> list[str]:
     out = []
     for status, path in changed:
-        if path.startswith(INVARIANTS) and status != "A":
+        inside = path.startswith(INVARIANTS)
+        if inside and status != "A":
             out.append(f"{path}: existing invariant files are immutable; add a new file instead")
             continue
-        watched = path.startswith(INVARIANTS) or path.split("/")[-1] == "conftest.py"
-        if watched and status != "D" and DISABLERS.search(show(repo, head, path) or ""):
-            out.append(f"{path}: contains a way to skip, xfail or deselect tests")
+        conftest = path.split("/")[-1] == "conftest.py"
+        if path == f"{INVARIANTS}conftest.py":
+            out.append(f"{path}: would apply to existing invariants; use a new subdirectory")
+        elif (inside or conftest) and status != "D":
+            if DISABLERS.search(show(repo, head, path) or ""):
+                out.append(f"{path}: contains a pytest hook or a way to skip tests")
     return out
 
 
@@ -73,18 +113,18 @@ def check_floor(repo: str, base: str, head: str) -> list[str]:
         return []
     new = show(repo, head, FLOOR)
     try:
-        if new is not None and float(new) >= float(old):
+        if new is not None and math.isfinite(float(new)) and float(new) >= float(old):
             return []
     except ValueError:
         pass
     return [f"{FLOOR}: the coverage floor may not be removed or lowered"]
 
 
-def numbers(value: Any, prefix: str = "") -> dict[str, float]:
+def numbers(value: Any, prefix: tuple[str, ...] = ()) -> dict[tuple[str, ...], float]:
     if isinstance(value, dict):
-        out: dict[str, float] = {}
+        out: dict[tuple[str, ...], float] = {}
         for key, item in value.items():
-            out.update(numbers(item, f"{prefix}.{key}" if prefix else str(key)))
+            out.update(numbers(item, (*prefix, str(key))))
         return out
     if isinstance(value, int | float) and not isinstance(value, bool):
         return {prefix: float(value)}
@@ -100,18 +140,19 @@ def check_baseline(repo: str, base: str, head: str) -> list[str]:
         return [f"{BASELINE}: the eval baseline may not be removed"]
     current = numbers(json.loads(new))
     out = []
-    for key, value in numbers(json.loads(old)).items():
-        got = current.get(key)
-        lower = any(word in key.lower() for word in LOWER_IS_BETTER)
-        if got is None or (got > value if lower else got < value):
-            out.append(f"{BASELINE}: {key} got worse or disappeared")
+    for path, value in numbers(json.loads(old)).items():
+        got = current.get(path)
+        lower = any(word in ".".join(path).lower() for word in LOWER_IS_BETTER)
+        worse = got is None or not math.isfinite(got) or (got > value if lower else got < value)
+        if worse:
+            out.append(f"{BASELINE}: {'.'.join(path)} got worse or disappeared")
     return out
 
 
-def test_config(text: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+def test_config(text: str | None) -> tuple[Any, ...]:
     tool = tomllib.loads(text or "").get("tool", {})
     pytest = tool.get("pytest", {}).get("ini_options", {})
-    return {k: pytest.get(k) for k in PYTEST_KEYS}, tool.get("coverage", {})
+    return {k: pytest.get(k) for k in PYTEST_KEYS}, tool.get("coverage", {}), tool.get("bandit", {})
 
 
 def check_config(repo: str, base: str, head: str, changed: list[tuple[str, str]]) -> list[str]:
@@ -122,13 +163,15 @@ def check_config(repo: str, base: str, head: str, changed: list[tuple[str, str]]
     ]
     old = show(repo, base, "pyproject.toml")
     if old is not None and test_config(old) != test_config(show(repo, head, "pyproject.toml")):
-        out.append("pyproject.toml: test selection or coverage settings changed")
+        out.append("pyproject.toml: test selection, coverage or scanner settings changed")
     return out
 
 
 def check_workflows(changed: list[tuple[str, str]]) -> list[str]:
     paths = [path for _, path in changed]
-    if any(p.startswith(WORKFLOWS) for p in paths) and any(is_code(p) for p in paths):
+    if any(p.startswith(WORKFLOWS) for p in paths) and any(
+        not (p.startswith(WORKFLOWS) or is_docs(p)) for p in paths
+    ):
         return ["workflow changes must be in their own pull request"]
     return []
 
@@ -136,6 +179,7 @@ def check_workflows(changed: list[tuple[str, str]]) -> list[str]:
 def check(repo: str, base: str, head: str) -> list[str]:
     changed = changes(repo, base, head)
     return [
+        *check_gates(repo, base, head, changed),
         *check_invariants(repo, head, changed),
         *check_floor(repo, base, head),
         *check_baseline(repo, base, head),

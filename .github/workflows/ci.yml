@@ -21,7 +21,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: make sync lint types
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
 
   test:
     runs-on: ubuntu-latest
@@ -41,10 +44,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: make sync
-      - run: make unit
-      - run: make integration
-      - run: make invariants
+      - run: uv sync --frozen
+      - run: >-
+          uv run pytest tests/unit tests/invariants --cov --cov-report=term-missing
+          --cov-fail-under="$(cat ci/coverage-floor.txt)"
+      - run: uv run pytest tests/integration
+      # No plugins, no parent conftest, no settings from pyproject: nothing outside
+      # tests/invariants can deselect or replace these.
+      - run: >-
+          uv run python -m pytest -c /dev/null --rootdir=.
+          --confcutdir=tests/invariants tests/invariants
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
 
   container:
     runs-on: ubuntu-latest
@@ -53,5 +64,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: make build ENGINE=docker
-      - run: make smoke ENGINE=docker
+      - run: docker build -f Containerfile -t localhost/relance:ci .
+      - run: ci/smoke.sh

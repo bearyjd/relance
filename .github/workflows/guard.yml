@@ -25,4 +25,4 @@ jobs:
           persist-credentials: false
       - run: git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head"
       - run: python3 -I ci/guard.py --base "$BASE_SHA" --head "$HEAD_SHA"
-      - run: python3 -I ci/no_real_data.py --ref "$HEAD_SHA"
+      - run: python3 -I ci/no_real_data.py --revs "$BASE_SHA..$HEAD_SHA"

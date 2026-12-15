@@ -16,4 +16,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: make eval
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: |
+          if [ -f eval/baseline.json ]; then
+            uv sync --frozen
+            uv run python scripts/eval.py --baseline eval/baseline.json
+          else
+            echo "No eval baseline yet: extraction arrives in P2."
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-report
+          path: eval/report.json
+          if-no-files-found: ignore
+
+  # A separate job, with no checkout: code from the pull request never holds a write token.
+  comment:
+    needs: eval
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: eval-report
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          [ -f report.json ] || exit 0
+          { echo '### Eval'; echo '```json'; head -c 20000 report.json; echo; echo '```'; } > body.md
+          gh pr comment "$PR" --repo "$REPO" --body-file body.md
