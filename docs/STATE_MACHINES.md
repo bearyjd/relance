@@ -1,0 +1,46 @@
+# State machines
+
+Transitions not listed here are rejected in code. Every transition writes an event row (actor `user`, `pipeline` or `system`).
+
+## Item
+
+```mermaid
+stateDiagram-v2
+  [*] --> open: extracted, confidence >= 0.4
+  open --> snoozed: snooze (user)
+  snoozed --> open: wake time reached (system)
+  snoozed --> open: unsnooze (user)
+  open --> done: done (user) or auto-resolve (pipeline)
+  snoozed --> done: done (user) or auto-resolve (pipeline)
+  open --> dismissed: not-a-task or wrong (user)
+  snoozed --> dismissed: not-a-task or wrong (user)
+  done --> open: reopen or undo (user)
+  dismissed --> open: undo (user)
+```
+
+- `resolution` on `done`: `user`, `auto`, `withdrawn`, `aged_out` (an `fyi` after 7 days).
+- `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections.
+- The pipeline never dismisses, never reopens a `done` or `dismissed` item, and never snoozes.
+- `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.
+- Auto-closed items stay in "Recently closed" for 7 days with one-click undo.
+- Purge removes the item and its events.
+
+## Knowledge candidate
+
+```mermaid
+stateDiagram-v2
+  [*] --> pending: extracted
+  pending --> pending: edit (user)
+  pending --> approved: approve (user)
+  pending --> rejected: reject (user)
+  pending --> expired: untouched 30 days (system)
+  pending --> retracted: source deleted (system)
+  approved --> retracted: source deleted (system)
+  rejected --> pending: undo (user)
+```
+
+- `approved` creates one note and queues one `upsert` per sink.
+- `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
+- Retention ageing out a body does **not** retract: the sender did not ask for that.
+- `rejected` text is kept 30 days so it is not proposed again.
+- Manual notes (`note <text>`, web) skip the candidate machine.
