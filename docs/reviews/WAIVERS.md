@@ -1,0 +1,15 @@
+# Waivers
+
+Risks accepted on purpose, with the reason. Reviews are in this directory.
+
+## feat/p1-ci-and-guards
+
+| Risk | Why it stays |
+|---|---|
+| Anyone with write access can add a workflow on a branch or tag that asks for a write token | Inherent to GitHub Actions with a single account; `guard` stops it from reaching `main`, and the release environment waits for a click |
+| The owner and the build agent use the same GitHub account, so no server rule can tell them apart | The agent's rules forbid changing protection; a second account would be needed to enforce it |
+| Application code can detect pytest and behave differently; a new dependency can do anything | Needs review of the diff; no mechanical check covers it |
+| `ruff` and `mypy` settings and ordinary unit tests can be loosened | They are not safety invariants; the coverage floor still applies, and later phases may need per-library settings |
+| A workflow pin bump can point an action at a different commit of the same repository | Needed for Dependabot; the diff shows the change |
+| The data check matches patterns, so some formats, names and addresses pass | A backstop, not a proof; fixtures are synthetic by rule |
+| Numeric findings in the eval baseline are compared by key name to know which direction is better | No baseline exists yet; P2 fixes the key names |
