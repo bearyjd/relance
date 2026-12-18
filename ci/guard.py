@@ -34,6 +34,17 @@ SCANNER_CONFIGS = {
     ".trivyignore",
     "trivy.yaml",
 }
+# What the smoke test builds and starts. Editing these can make it pass against a stub.
+RUNTIME_GATES = {
+    "Containerfile",
+    "compose.yaml",
+    "compose.yml",
+    "compose.override.yaml",
+    "compose.override.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+    ".env",
+}
 # Anything that can skip, deselect or replace a test from inside the test tree.
 DISABLERS = re.compile(
     r"\b(skip|skipif|importorskip|SkipTest|xfail)\b|__test__|collect_ignore|\bpytest_[a-z_]+\b"
@@ -101,7 +112,7 @@ def unpinned(text: str) -> str:
 
 
 def only_moves_pins(repo: str, base: str, head: str, status: str, path: str) -> bool:
-    if status != "M" or not path.startswith(WORKFLOWS):
+    if status != "M":
         return False
     return unpinned(show(repo, base, path) or "") == unpinned(show(repo, head, path) or "")
 
@@ -113,6 +124,7 @@ def check_gates(repo: str, base: str, head: str, changed: list[tuple[str, str]])
             path.startswith(WORKFLOWS)
             or (path.startswith("ci/") and path != FLOOR)
             or path.split("/")[-1] in SCANNER_CONFIGS
+            or path.split("/")[-1] in RUNTIME_GATES
         )
         if gate and not only_moves_pins(repo, base, head, status, path):
             out.append(f"{path}: a gate file; only the owner changes these")

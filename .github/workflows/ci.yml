@@ -64,17 +64,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: uv sync --frozen
-      # First the base branch's invariants, with nothing the pull request added
-      # beside them; then the pull request's own, new files included.
+      # First the base branch's invariants, run in the base branch's own environment
+      # (its pyproject.toml and uv.lock), with nothing the pull request added beside
+      # them; then the pull request's own, new files included, in its environment.
       - run: |
           if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA:tests/invariants"; then
             rm -rf tests/invariants tests/__init__.py
-            git checkout "$BASE_SHA" -- tests/invariants
+            git checkout "$BASE_SHA" -- tests/invariants pyproject.toml uv.lock
+            uv sync --frozen
             ci/invariants.sh
             rm -rf tests/invariants
-            git checkout --force HEAD -- tests
+            git checkout --force HEAD -- tests pyproject.toml uv.lock
           fi
+          uv sync --frozen
           ci/invariants.sh
 
   container:
