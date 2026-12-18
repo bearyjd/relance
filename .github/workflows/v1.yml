@@ -1,0 +1,10 @@
+name: v1-minimal
+on:
+  pull_request_target:
+permissions:
+  contents: read
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi

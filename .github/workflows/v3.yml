@@ -1,0 +1,12 @@
+name: v3-if
+on:
+  pull_request_target:
+permissions:
+  contents: read
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+      - run: echo b
+        if: ${{ !cancelled() }}
