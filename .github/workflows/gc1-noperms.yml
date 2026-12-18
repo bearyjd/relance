@@ -1,0 +1,8 @@
+name: gc1-noperms
+on:
+  pull_request_target:
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
