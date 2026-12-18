@@ -1,8 +1,7 @@
-name: gb1-minimal
+name: gc2-types
 on:
   pull_request_target:
-permissions:
-  contents: read
+    types: [opened, synchronize, reopened]
 jobs:
   j:
     runs-on: ubuntu-latest
