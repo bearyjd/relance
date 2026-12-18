@@ -1,9 +1,0 @@
-name: gc3-branches
-on:
-  pull_request_target:
-    branches: [main]
-jobs:
-  j:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo hi

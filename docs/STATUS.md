@@ -16,5 +16,5 @@ See `reviews/WAIVERS.md`.
 ## Untested
 
 - `release.yml` has never run; it runs on a `v*` tag.
-- `guard.yml` has not yet judged a real pull request; this one is its first.
+- `guard.yml` now runs on `pull_request`; see `reviews/WAIVERS.md`. It has not yet passed on a real pull request.
 - The eval comment job has nothing to post until P2.

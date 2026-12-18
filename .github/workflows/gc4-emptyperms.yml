@@ -1,9 +1,0 @@
-name: gc4-emptyperms
-on:
-  pull_request_target:
-permissions: {}
-jobs:
-  j:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo hi

@@ -13,3 +13,9 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 | A workflow pin bump can point an action at a different commit of the same repository | Needed for Dependabot; the diff shows the change |
 | The data check matches patterns, so some formats, names and addresses pass | A backstop, not a proof; fixtures are synthetic by rule |
 | Numeric findings in the eval baseline are compared by key name to know which direction is better | No baseline exists yet; P2 fixes the key names |
+
+## guard on `pull_request` (2026-12-18)
+
+| Risk | Why it stays |
+|---|---|
+| A pull request can edit `guard.yml` itself and make `guard` pass | `pull_request_target`, which would run the base branch's copy, fails to start on this repository for every workflow, including an empty one; cause unknown. `guard.py` always reports a change to `.github/workflows/`, and the workflow diff is visible on the pull request. Changes there need the owner's reading. |
