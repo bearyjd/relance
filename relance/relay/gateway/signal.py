@@ -1,0 +1,361 @@
+"""Restricted JSON-RPC adapter for the owner's dedicated signal-cli daemon."""
+
+import asyncio
+import json
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager, suppress
+from pathlib import Path
+from typing import Any, Literal
+from uuid import UUID
+
+Json = dict[str, Any]
+Stream = Literal["ingest", "self"]
+MAX_FRAME = 1024 * 1024
+TIMEOUT = 5
+BUFFERED_FRAMES = 16
+MAX_TEXT = 4096
+NO_PARAMS = {
+    "listAccounts",
+    "listContacts",
+    "listGroups",
+    "version",
+    "sendSyncRequest",
+    "subscribeReceive",
+}
+
+
+class SignalUnavailable(RuntimeError):
+    """The socket cannot be used safely or is temporarily unavailable."""
+
+
+def request_frame(request_id: int, method: str, params: Json) -> bytes:
+    if method in NO_PARAMS:
+        valid = not params
+    elif method == "unsubscribeReceive":
+        subscription = params.get("subscription")
+        valid = set(params) == {"subscription"} and type(subscription) is int and subscription >= 0
+    elif method == "send":
+        message = params.get("message")
+        valid = (
+            set(params) == {"noteToSelf", "notifySelf", "message"}
+            and params["noteToSelf"] is True
+            and type(params["notifySelf"]) is bool
+            and isinstance(message, str)
+            and 0 < len(message) <= MAX_TEXT
+        )
+    else:
+        valid = False
+    if not valid:
+        raise ValueError("Unsupported Signal request")
+    return (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params,
+            },
+            ensure_ascii=True,
+        )
+        + "\n"
+    ).encode("ascii")
+
+
+def object_or_empty(value: object) -> Json:
+    return value if isinstance(value, dict) else {}
+
+
+def aci_or_none(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        canonical = str(UUID(value))
+    except ValueError:
+        return None
+    return canonical if canonical == value else None
+
+
+DESTINATION_KEYS = {"destination", "destinationUuid", "destinationNumber"}
+VARIANTS = {
+    "dataMessage",
+    "editMessage",
+    "syncMessage",
+    "storyMessage",
+    "callMessage",
+    "receiptMessage",
+    "typingMessage",
+}
+METADATA = {
+    "source",
+    "sourceUuid",
+    "sourceNumber",
+    "sourceName",
+    "sourceDevice",
+    "timestamp",
+    "serverReceivedTimestamp",
+    "serverDeliveredTimestamp",
+    "isUnidentifiedSender",
+}
+
+
+def classify(
+    envelope: Json,
+    owner_aci: str,
+    identifiers: set[str],
+) -> tuple[Stream, Json] | None:
+    source = aci_or_none(envelope.get("sourceUuid"))
+    variants = envelope.keys() & VARIANTS
+    if source is None or len(variants) != 1 or envelope.keys() & DESTINATION_KEYS:
+        return None
+    own = source == owner_aci
+    for alias in (envelope.get("source"), envelope.get("sourceNumber")):
+        if isinstance(alias, str) and (alias in identifiers) != own:
+            return None
+    variant = next(iter(variants))
+    value = object_or_empty(envelope[variant])
+    if not value:
+        return None
+    selected = {key: envelope[key] for key in METADATA if key in envelope}
+
+    if variant == "syncMessage":
+        if not own or set(value) != {"sentMessage"}:
+            return None
+        sent = object_or_empty(value["sentMessage"])
+        data = sent
+        if "editMessage" in sent:
+            if sent.keys() - (DESTINATION_KEYS | {"editMessage"}):
+                return None
+            edit = object_or_empty(sent["editMessage"])
+            if set(edit) != {"targetSentTimestamp", "dataMessage"}:
+                return None
+            data = object_or_empty(edit["dataMessage"])
+            if data.keys() & DESTINATION_KEYS:
+                return None
+        destination = aci_or_none(sent.get("destinationUuid"))
+        legacy = {
+            sent[key]
+            for key in ("destination", "destinationNumber")
+            if isinstance(sent.get(key), str)
+        }
+        if "groupInfo" in data:
+            if destination is not None or legacy:
+                return None
+            own_direct = False
+        else:
+            if destination is None or any(
+                (alias in identifiers) != (destination == owner_aci) for alias in legacy
+            ):
+                return None
+            own_direct = destination == owner_aci
+        is_edit = "editMessage" in sent
+    elif variant in {"editMessage", "dataMessage"}:
+        is_edit = variant == "editMessage"
+        if is_edit and set(value) != {"targetSentTimestamp", "dataMessage"}:
+            return None
+        data = object_or_empty(value.get("dataMessage")) if is_edit else value
+        if data.keys() & DESTINATION_KEYS:
+            return None
+        # Direct owner-authored data is delivered to the same account in a dedicated daemon.
+        own_direct = own and "groupInfo" not in data
+    else:
+        return ("ingest", {**selected, variant: value}) if not own else None
+
+    if (
+        type(data.get("timestamp")) is not int
+        or data.keys() & VARIANTS
+        or (
+            "groupInfo" in data
+            and not isinstance(object_or_empty(data["groupInfo"]).get("groupId"), str)
+        )
+    ):
+        return None
+    if not own_direct:
+        return "ingest", {**selected, variant: value}
+
+    text = data.get("message")
+    if is_edit or not isinstance(text, str) or data.get("viewOnce"):
+        return None
+    filtered = {"timestamp": data["timestamp"], "message": text}
+    quote = object_or_empty(data.get("quote"))
+    if "id" in quote:
+        filtered["quote"] = {key: quote[key] for key in ("id", "authorUuid") if key in quote}
+    return "self", {
+        "sourceUuid": owner_aci,
+        "sourceDevice": selected.get("sourceDevice"),
+        "timestamp": data["timestamp"],
+        "dataMessage": filtered,
+    }
+
+
+class SignalConnection:
+    """One sequential JSON-RPC client. A receive stream owns its socket."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._buffered: deque[Json] = deque()
+        self._request_id = 0
+
+    async def _read(self) -> Json:
+        try:
+            frame = json.loads(await self._reader.readuntil(b"\n"))
+        except (
+            OSError,
+            ValueError,
+            RecursionError,
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+        ):
+            raise SignalUnavailable("Signal connection closed or sent an invalid frame") from None
+        if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+            raise SignalUnavailable("Invalid Signal frame")
+        return frame
+
+    async def _call(self, method: str, **params: Any) -> object:
+        self._request_id += 1
+        request_id = self._request_id
+        encoded = request_frame(request_id, method, params)
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                self._writer.write(encoded)
+                await self._writer.drain()
+                while True:
+                    frame = await self._read()
+                    if frame.get("method") != "receive":
+                        break
+                    if (
+                        method not in {"subscribeReceive", "unsubscribeReceive"}
+                        or "id" in frame
+                        or len(self._buffered) >= BUFFERED_FRAMES
+                    ):
+                        raise SignalUnavailable("Unexpected notification from Signal")
+                    self._buffered.append(frame)
+        except (TimeoutError, OSError):
+            raise SignalUnavailable("Signal request did not complete") from None
+        if (
+            type(frame.get("id")) is not int
+            or frame["id"] != request_id
+            or ("result" in frame) == ("error" in frame)
+            or "method" in frame
+        ):
+            raise SignalUnavailable("Invalid Signal response")
+        if "error" in frame:
+            raise SignalUnavailable("Signal rejected the configured operation")
+        return frame["result"]
+
+    async def owner(self, configured_aci: str) -> set[str]:
+        rows = await self._call("listAccounts")
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise SignalUnavailable("Expected exactly one account in the Signal daemon")
+        account = object_or_empty(rows[0])
+        if account.get("aci") != configured_aci:
+            raise SignalUnavailable("Signal daemon account does not match the configured owner")
+        number = account.get("number")
+        return {configured_aci, number} if isinstance(number, str) and number else {configured_aci}
+
+    async def send_self(self, owner_aci: str, text: str, *, notify: bool) -> int:
+        response = object_or_empty(
+            await self._call("send", noteToSelf=True, notifySelf=notify, message=text)
+        )
+        timestamp = response.get("timestamp")
+        results = response.get("results")
+        if type(timestamp) is not int or not isinstance(results, list) or len(results) != 1:
+            raise SignalUnavailable("Signal did not confirm one self delivery")
+        outcome = object_or_empty(results[0])
+        recipient = object_or_empty(outcome.get("recipientAddress"))
+        if outcome.get("type") != "SUCCESS" or recipient.get("uuid") != owner_aci:
+            raise SignalUnavailable("Signal did not confirm self delivery")
+        return timestamp
+
+    async def list_conversations(self) -> list[Json]:
+        contacts = await self._call("listContacts")
+        groups = await self._call("listGroups")
+        if not isinstance(contacts, list) or not isinstance(groups, list):
+            raise SignalUnavailable("Invalid Signal conversation listing")
+        rows = []
+        for entries, key, kind in ((contacts, "uuid", "direct"), (groups, "id", "group")):
+            for entry in entries:
+                row = object_or_empty(entry)
+                identifier = row.get(key)
+                if isinstance(identifier, str):
+                    name = row.get("name")
+                    rows.append(
+                        {
+                            "id": identifier,
+                            "type": kind,
+                            "name": name if isinstance(name, str) else "",
+                        }
+                    )
+        return rows
+
+    async def subscribe(self, identifiers: set[str]) -> AsyncGenerator[Json, None]:
+        subscription = await self._call("subscribeReceive")
+        if type(subscription) is not int or subscription < 0:
+            raise SignalUnavailable("Invalid Signal subscription")
+        try:
+            while True:
+                frame = self._buffered.popleft() if self._buffered else await self._read()
+                params = object_or_empty(frame.get("params"))
+                if (
+                    frame.get("method") != "receive"
+                    or "id" in frame
+                    or type(params.get("subscription")) is not int
+                    or params["subscription"] != subscription
+                ):
+                    raise SignalUnavailable("Unexpected Signal subscription frame")
+                result = object_or_empty(params.get("result"))
+                account = result.get("account")
+                if (
+                    not isinstance(account, str)
+                    or account not in identifiers
+                    or "exception" in result
+                ):
+                    raise SignalUnavailable("Signal receive failed")
+                envelope = object_or_empty(result.get("envelope"))
+                if envelope:
+                    yield envelope
+        finally:
+            # Closing the connection also removes its subscriptions on signal-cli.
+            with suppress(SignalUnavailable):
+                await self._call("unsubscribeReceive", subscription=subscription)
+
+
+class SignalAdapter:
+    def __init__(self, socket_path: Path, owner_aci: UUID, *, notify_self: bool = False) -> None:
+        self._socket_path = socket_path
+        self._owner_aci = str(owner_aci)
+        self._notify_self = notify_self
+
+    @asynccontextmanager
+    async def _connect(self) -> AsyncIterator[tuple[SignalConnection, set[str]]]:
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                reader, writer = await asyncio.open_unix_connection(
+                    self._socket_path, limit=MAX_FRAME
+                )
+        except (OSError, TimeoutError):
+            raise SignalUnavailable("Signal socket is unavailable") from None
+        try:
+            connection = SignalConnection(reader, writer)
+            yield connection, await connection.owner(self._owner_aci)
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    async def send_self(self, text: str) -> int:
+        async with self._connect() as (connection, _):
+            return await connection.send_self(self._owner_aci, text, notify=self._notify_self)
+
+    async def list_conversations(self) -> list[Json]:
+        async with self._connect() as (connection, _):
+            return await connection.list_conversations()
+
+    async def events(self) -> AsyncGenerator[tuple[Stream, Json], None]:
+        async with self._connect() as (connection, identifiers):
+            async with aclosing(connection.subscribe(identifiers)) as events:
+                async for event in events:
+                    classified = classify(event, self._owner_aci, identifiers)
+                    if classified is not None:
+                        yield classified

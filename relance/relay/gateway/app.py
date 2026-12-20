@@ -1,0 +1,189 @@
+"""Private HTTP interface for the Signal gateway."""
+
+import asyncio
+import json
+import os
+import secrets
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing, suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import UUID
+
+from anyio import create_task_group, move_on_after
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.requests import ClientDisconnect
+from starlette.types import Receive, Scope, Send
+
+from .signal import MAX_TEXT, TIMEOUT, Json, SignalAdapter, SignalUnavailable, Stream
+
+MAX_BODY = 64 * 1024
+
+
+@dataclass(frozen=True)
+class GatewayTokens:
+    ingest: str = field(repr=False)
+    self_stream: str = field(repr=False)
+    send: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        tokens = (self.ingest, self.self_stream, self.send)
+        if any(
+            len(token) < 32 or any(not 33 <= ord(char) <= 126 for char in token) for token in tokens
+        ):
+            raise ValueError(
+                "Gateway tokens must be printable ASCII without spaces, 32 characters or more"
+            )
+        if len(set(tokens)) != len(tokens):
+            raise ValueError("Gateway tokens must be distinct")
+
+
+class GatewayStream(StreamingResponse):
+    def __init__(
+        self,
+        frames: AsyncGenerator[bytes, None],
+        release: Callable[[], None],
+    ) -> None:
+        super().__init__(
+            frames, media_type="application/x-ndjson", headers={"Cache-Control": "no-store"}
+        )
+        self.frames = frames
+        self.release = release
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        write_disconnect = False
+        try:
+            async with create_task_group() as group:
+
+                async def stream() -> None:
+                    nonlocal write_disconnect
+                    try:
+                        await self.stream_response(send)
+                    except OSError:
+                        write_disconnect = True
+                    finally:
+                        group.cancel_scope.cancel()
+
+                group.start_soon(stream)
+                await self.listen_for_disconnect(receive)
+                group.cancel_scope.cancel()
+            if write_disconnect:
+                raise ClientDisconnect
+        finally:
+            try:
+                with move_on_after(TIMEOUT + 1, shield=True):
+                    await self.frames.aclose()
+            finally:
+                self.release()
+
+
+class SelfMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    text: str = Field(min_length=1, max_length=MAX_TEXT)
+
+
+def require_token(request: Request, expected: str) -> None:
+    auth = request.headers.get("authorization", "")
+    if not secrets.compare_digest(auth.encode("utf-8"), f"Bearer {expected}".encode()):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+async def parse_body(request: Request) -> SelfMessage:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_BODY:
+            raise HTTPException(status_code=413, detail="Request too large")
+        body.extend(chunk)
+    try:
+        return SelfMessage.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Expected a self-message text") from None
+
+
+def create_app(adapter: SignalAdapter, tokens: GatewayTokens) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    ingest_open = False
+    self_queue: asyncio.Queue[bytes | None] | None = None
+
+    @app.post("/self-message")
+    async def send_self(request: Request) -> dict[str, int]:
+        require_token(request, tokens.send)
+        payload = await parse_body(request)
+        try:
+            return {"timestamp": await adapter.send_self(payload.text)}
+        except SignalUnavailable:
+            raise HTTPException(status_code=503, detail="Signal unavailable") from None
+
+    @app.get("/conversations")
+    async def conversations(request: Request, response: Response) -> list[Json]:
+        require_token(request, tokens.ingest)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await adapter.list_conversations()
+        except SignalUnavailable:
+            raise HTTPException(status_code=503, detail="Signal unavailable") from None
+
+    def release_ingest() -> None:
+        nonlocal ingest_open
+        ingest_open = False
+        if self_queue is not None:
+            if self_queue.full():
+                self_queue.get_nowait()
+            self_queue.put_nowait(None)
+
+    async def ingest_frames() -> AsyncGenerator[bytes, None]:
+        try:
+            async with aclosing(adapter.events()) as events:
+                async for destination, envelope in events:
+                    frame = (json.dumps(envelope, ensure_ascii=True) + "\n").encode("ascii")
+                    if destination == "ingest":
+                        yield frame
+                    elif self_queue is not None:
+                        with suppress(asyncio.QueueFull):
+                            self_queue.put_nowait(frame)
+        except SignalUnavailable:
+            return
+
+    async def self_frames(queue: asyncio.Queue[bytes | None]) -> AsyncGenerator[bytes, None]:
+        while (frame := await queue.get()) is not None:
+            yield frame
+
+    def release_self() -> None:
+        nonlocal self_queue
+        self_queue = None
+
+    @app.get("/events/{stream}")
+    async def events(stream: Stream, request: Request) -> StreamingResponse:
+        nonlocal ingest_open, self_queue
+        require_token(request, tokens.ingest if stream == "ingest" else tokens.self_stream)
+        if stream == "ingest":
+            if ingest_open:
+                raise HTTPException(status_code=409, detail="Stream already in use")
+            ingest_open = True
+            return GatewayStream(ingest_frames(), release_ingest)
+        if self_queue is not None:
+            raise HTTPException(status_code=409, detail="Stream already in use")
+        self_queue = asyncio.Queue(maxsize=16)
+        return GatewayStream(self_frames(self_queue), release_self)
+
+    return app
+
+
+def from_env() -> FastAPI:
+    """ASGI factory for the private socket-mounted gateway service."""
+    notify = os.environ.get("RELANCE_SIGNAL_NOTIFY_SELF", "false")
+    if notify not in {"false", "true"}:
+        raise ValueError("RELANCE_SIGNAL_NOTIFY_SELF must be true or false")
+    adapter = SignalAdapter(
+        Path(os.environ["RELANCE_SIGNAL_SOCKET"]),
+        UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
+        notify_self=notify == "true",
+    )
+    tokens = GatewayTokens(
+        ingest=Path(os.environ["RELANCE_GATEWAY_INGEST_TOKEN_FILE"]).read_text().strip(),
+        self_stream=Path(os.environ["RELANCE_GATEWAY_SELF_TOKEN_FILE"]).read_text().strip(),
+        send=Path(os.environ["RELANCE_GATEWAY_SEND_TOKEN_FILE"]).read_text().strip(),
+    )
+    return create_app(adapter, tokens)

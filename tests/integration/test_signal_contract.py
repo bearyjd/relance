@@ -1,5 +1,6 @@
 """Socket contract for the fake, with an opt-in read-only check of a real daemon."""
 
+import asyncio
 import json
 import os
 import signal
@@ -8,11 +9,14 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
+
+from relance.relay.gateway.signal import SignalAdapter
 
 Json = dict[str, Any]
 SERVER = Path(__file__).resolve().parents[2] / "tools" / "fake-signal" / "server.py"
@@ -323,6 +327,26 @@ def test_read_contract_redacts_malformed_response(tmp_path: Path) -> None:
         sender.start()
         assert check_read_contract(path) == "Signal socket or JSON-RPC protocol check failed"
         sender.join(timeout=2)
+
+
+def test_adapter_uses_fake_socket(start_fake: Callable[[str], Path]) -> None:
+    path = start_fake("replay")
+    with connect(path) as rpc:
+        account = UUID(rpc.request("listAccounts")["result"][0]["aci"])
+
+    async def run() -> None:
+        adapter = SignalAdapter(path, account)
+        assert await adapter.send_self("Example from adapter") > 0
+        assert {row["type"] for row in await adapter.list_conversations()} == {"direct", "group"}
+        async with aclosing(adapter.events()) as stream:
+            destination, envelope = await anext(stream)
+            assert destination == "ingest" and envelope["sourceUuid"] != str(account)
+            destination, _ = await anext(stream)
+            assert destination == "ingest"
+            destination, envelope = await anext(stream)
+            assert destination == "self" and envelope["sourceUuid"] == str(account)
+
+    asyncio.run(run())
 
 
 if __name__ == "__main__":
