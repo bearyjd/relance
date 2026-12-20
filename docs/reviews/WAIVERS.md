@@ -53,3 +53,20 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   for it before reconnecting. PostgreSQL statements and TCP transport have
   timeouts. A stalled local transport can delay service recovery until the
   underlying write connection exits.
+
+## feat/p1-message-types
+
+- Delete-before-message is protected by a canonical conversation, author ACI,
+  and timestamp tombstone. An edit or reaction whose original is unavailable
+  is discarded. There is no queue of pending edits or reactions.
+- Edits replace the body of an admitted message. Original attachment metadata
+  stays associated with the attachment. Reaction updates use the newest
+  timestamp, with removal winning an equal timestamp.
+- Admin delete authorization comes from the pinned daemon's inbound authorization
+  check. The stored targets are restricted to the envelope's group. Sent sync
+  admin deletes are rejected.
+- Revision 0001 exposed no tombstone writer. Revision 0002 renames the empty
+  table's author key to make its canonical ACI representation explicit.
+- Edit and reaction timestamps come from the pinned daemon. Equal-time
+  conflicting edits or adds keep the first admitted change. Removal wins
+  against an equal-time reaction add. No additional clock cutoff is applied.

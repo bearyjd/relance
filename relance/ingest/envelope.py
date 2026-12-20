@@ -34,7 +34,7 @@ def message_address(envelope: Json, owner: str) -> tuple[Address, Json, int | No
     synced = "syncMessage" in envelope
     if synced:
         sync = envelope["syncMessage"]
-        if not from_me or not isinstance(sync, dict):
+        if not from_me or not isinstance(sync, dict) or set(sync) != {"sentMessage"}:
             return None
         sent = sync.get("sentMessage")
         if not isinstance(sent, dict):
@@ -50,7 +50,14 @@ def message_address(envelope: Json, owner: str) -> tuple[Address, Json, int | No
     edit_target = None
     if "editMessage" in carrier:
         edit = carrier["editMessage"]
-        if not isinstance(edit, dict) or "message" in carrier:
+        if not isinstance(edit, dict) or set(edit) != {"targetSentTimestamp", "dataMessage"}:
+            return None
+        if synced and carrier.keys() - {
+            "editMessage",
+            "destination",
+            "destinationUuid",
+            "destinationNumber",
+        }:
             return None
         payload = edit.get("dataMessage")
         edit_target = edit.get("targetSentTimestamp")
@@ -60,7 +67,22 @@ def message_address(envelope: Json, owner: str) -> tuple[Address, Json, int | No
         payload = carrier if synced else carrier.get("dataMessage")
     if not isinstance(payload, dict):
         return None
+    if (not synced or edit_target is not None) and payload.keys() & {
+        "destination",
+        "destinationUuid",
+        "destinationNumber",
+    }:
+        return None
     if "groupInfo" in payload:
+        if synced and any(
+            carrier.get(key) is not None
+            for key in (
+                "destination",
+                "destinationUuid",
+                "destinationNumber",
+            )
+        ):
+            return None
         group = payload["groupInfo"]
         if not isinstance(group, dict):
             return None

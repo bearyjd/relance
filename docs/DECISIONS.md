@@ -37,3 +37,17 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
 - A quote keeps author and timestamp only when it resolves to a non-erased
   message already admitted to the same conversation. This avoids persisting
   another conversation's identity or text.
+
+## Phase 1 message retractions
+
+- A retraction can erase an existing message from a subsequently disabled
+  conversation. It creates no tombstone for a disabled conversation. The
+  event feed still delivers the internal erasure reference so consumers can
+  remove outputs they made while the conversation was enabled.
+- A reaction removal is the latest reaction state for that author and
+  message. It is kept as an inactive row so an older add cannot restore it.
+
+- Incoming admin deletes rely on the pinned signal-cli receive handler, which
+  checks the sender's group admin status before publishing an envelope.
+  The ingest service accepts no public envelope upload and rejects admin
+  deletes in sent sync transcripts. [Pinned receive authorization](https://github.com/AsamK/signal-cli/blob/v0.14.11/lib/src/main/java/org/asamk/signal/manager/helper/IncomingMessageHandler.java#L285).

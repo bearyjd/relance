@@ -1,6 +1,7 @@
 """Transactional default-deny storage for enabled Signal conversations."""
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -11,10 +12,22 @@ from psycopg.rows import DictRow, dict_row
 from relance.db.fields import FieldProtector
 
 from .envelope import Address, ConversationType, Json, aci, message_address
-from .message_types import Deletion, Reaction, message_action, message_content
+from .message_types import Content, Deletion, Reaction, message_action, message_content
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_TS = 253402300799999
+
+
+@dataclass(frozen=True)
+class Target:
+    id: UUID
+    author_key: str
+    erased: bool
+    kind: str
+
+
+class AmbiguousTarget(ValueError):
+    """Signal did not supply enough metadata to identify one message."""
 
 
 def timestamp(value: object) -> int | None:
@@ -103,7 +116,8 @@ class IngestStore:
                         "('ingest.identities', 'UPDATE'), ('ingest.identities', 'INSERT'), "
                         "('ingest.messages', 'SELECT'), ('ingest.messages', 'INSERT'), "
                         "('ingest.events', 'INSERT'), ('ingest.attachments', 'INSERT'), "
-                        "('ingest.attachments', 'DELETE'), ('ingest.messages', 'UPDATE'), "
+                        "('ingest.attachments', 'DELETE'), ('ingest.attachments', 'SELECT'), "
+                        "('ingest.messages', 'UPDATE'), "
                         "('ingest.reactions', 'INSERT'), ('ingest.reactions', 'UPDATE'), "
                         "('ingest.reactions', 'DELETE'), ('ingest.reactions', 'SELECT'), "
                         "('ingest.tombstones', 'SELECT'), ('ingest.tombstones', 'INSERT')) "
@@ -197,18 +211,28 @@ class IngestStore:
             if allowed is None:
                 return None
             conversation = UUID(str(allowed["id"]))
-            if isinstance(event, Deletion):
-                return self._delete(connection, conversation, event, bool(allowed["enabled"]))
-            if isinstance(event, Reaction):
-                return self._react(connection, conversation, address, envelope, payload, event)
-            return self._save_message(
-                connection,
-                conversation,
-                address,
-                envelope,
-                payload,
-                edit_target,
-            )
+            try:
+                if isinstance(event, Deletion):
+                    sent = timestamp(payload.get("timestamp"))
+                    if sent is None or sent < event.target_timestamp:
+                        return None
+                    # v0.14.11 authorizes inbound admin deletes before emitting
+                    # its group envelope. A sent sync transcript lacks that check.
+                    if "adminDelete" in payload and "syncMessage" in envelope:
+                        return None
+                    return self._delete(connection, conversation, event, bool(allowed["enabled"]))
+                if isinstance(event, Reaction):
+                    return self._react(connection, conversation, address, envelope, payload, event)
+                return self._save_message(
+                    connection,
+                    conversation,
+                    address,
+                    envelope,
+                    payload,
+                    edit_target,
+                )
+            except AmbiguousTarget:
+                return None
 
     def _save_message(
         self,
@@ -232,13 +256,13 @@ class IngestStore:
                 address.author_aci,
                 edit_target,
                 sent,
-                content.body,
+                content,
             )
         if (
             connection.execute(
-                "SELECT 1 FROM ingest.tombstones WHERE conversation_id = %s AND author_key = %s "
+                "SELECT 1 FROM ingest.tombstones WHERE conversation_id = %s AND author_aci = %s "
                 "AND sent_ts_ms = %s",
-                (conversation, "me" if address.from_me else address.author_aci, sent),
+                (conversation, address.author_aci, sent),
             ).fetchone()
             is not None
         ):
@@ -320,17 +344,24 @@ class IngestStore:
         conversation: UUID,
         author: str,
         sent: int,
-    ) -> UUID | None:
+    ) -> Target | None:
         rows = connection.execute(
-            "SELECT m.id, m.from_me, i.value AS aci FROM ingest.messages m "
-            "LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
-            "WHERE conversation_id = %s AND sent_ts_ms = %s AND erased_at IS NULL",
+            "SELECT m.id, m.from_me, m.author_key, m.erased_at, m.kind, i.value AS aci "
+            "FROM ingest.messages m LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
+            "WHERE conversation_id = %s AND sent_ts_ms = %s",
             (conversation, sent),
         ).fetchall()
-        for row in rows:
-            if author == (self._owner if row["from_me"] else row["aci"]):
-                return UUID(str(row["id"]))
-        return None
+        matching = [
+            row for row in rows if author == (self._owner if row["from_me"] else row["aci"])
+        ]
+        if len(matching) > 1:
+            raise AmbiguousTarget
+        if not matching:
+            return None
+        row = matching[0]
+        return Target(
+            UUID(str(row["id"])), row["author_key"], row["erased_at"] is not None, row["kind"]
+        )
 
     def _delete(
         self,
@@ -345,22 +376,30 @@ class IngestStore:
         target = self._target(connection, conversation, author, event.target_timestamp)
         if enabled:
             connection.execute(
-                "INSERT INTO ingest.tombstones (conversation_id, author_key, sent_ts_ms) "
+                "INSERT INTO ingest.tombstones (conversation_id, author_aci, sent_ts_ms) "
                 "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                (conversation, "me" if author == self._owner else author, event.target_timestamp),
+                (conversation, author, event.target_timestamp),
             )
-        if target is None:
+        if target is None or target.erased:
             return None
         connection.execute(
             "UPDATE ingest.messages SET body_enc = NULL, erased_at = now(), "
             "erased_reason = 'remote', "
             "quote_author_key = NULL, quote_ts_ms = NULL WHERE id = %s",
-            (target,),
+            (target.id,),
         )
-        connection.execute("DELETE FROM ingest.attachments WHERE message_id = %s", (target,))
-        connection.execute("DELETE FROM ingest.reactions WHERE message_id = %s", (target,))
-        append_event(connection, "message.erased", conversation, target)
-        return target
+        connection.execute("DELETE FROM ingest.attachments WHERE message_id = %s", (target.id,))
+        connection.execute("DELETE FROM ingest.reactions WHERE message_id = %s", (target.id,))
+        dependents = connection.execute(
+            "UPDATE ingest.messages SET quote_author_key = NULL, quote_ts_ms = NULL "
+            "WHERE conversation_id = %s AND quote_author_key = %s AND quote_ts_ms = %s "
+            "RETURNING id",
+            (conversation, target.author_key, event.target_timestamp),
+        ).fetchall()
+        append_event(connection, "message.erased", conversation, target.id)
+        for dependent in dependents:
+            append_event(connection, "message.quote_erased", conversation, dependent["id"])
+        return target.id
 
     def _edit(
         self,
@@ -369,27 +408,32 @@ class IngestStore:
         author: str,
         target_sent: int,
         edit_sent: int,
-        body: str,
+        content: Content,
     ) -> UUID | None:
         target = self._target(connection, conversation, author, target_sent)
-        if target is None:
+        if (
+            target is None
+            or target.erased
+            or target.kind not in {"text", "attachment"}
+            or content.kind not in {"text", target.kind}
+        ):
             return None
         edited_at = EPOCH + timedelta(milliseconds=edit_sent)
         changed = connection.execute(
             "UPDATE ingest.messages SET body_enc = %s, key_version = %s, edited_at = %s "
             "WHERE id = %s AND (edited_at IS NULL OR edited_at < %s) RETURNING id",
             (
-                self._protector.protect("message", target, body),
+                self._protector.protect("message", target.id, content.body),
                 self._protector.key_version,
                 edited_at,
-                target,
+                target.id,
                 edited_at,
             ),
         ).fetchone()
         if changed is None:
             return None
-        append_event(connection, "message.edited", conversation, target)
-        return target
+        append_event(connection, "message.edited", conversation, target.id)
+        return target.id
 
     def _react(
         self,
@@ -405,7 +449,7 @@ class IngestStore:
         if author is None or sent is None:
             return None
         target = self._target(connection, conversation, author, event.target_timestamp)
-        if target is None:
+        if target is None or target.erased:
             return None
         actor = (
             "me"
@@ -423,12 +467,12 @@ class IngestStore:
             "WHERE ingest.reactions.reacted_at < EXCLUDED.reacted_at OR "
             "(ingest.reactions.reacted_at = EXCLUDED.reacted_at AND EXCLUDED.removed "
             "AND NOT ingest.reactions.removed) RETURNING message_id",
-            (target, actor, event.emoji, reacted_at, event.remove),
+            (target.id, actor, event.emoji, reacted_at, event.remove),
         )
         if result.fetchone() is None:
             return None
-        append_event(connection, "message.reacted", conversation, target)
-        return target
+        append_event(connection, "message.reacted", conversation, target.id)
+        return target.id
 
     def _quote(
         self,
@@ -458,7 +502,8 @@ class IngestStore:
             return connection.execute(
                 "SELECT e.seq, e.type, e.conversation_id, e.message_id, e.contact_id, e.created_at "
                 "FROM ingest.events e JOIN ingest.conversations c ON c.id = e.conversation_id "
-                "WHERE e.seq > %s AND (c.enabled OR e.type = 'message.erased') "
+                "WHERE e.seq > %s AND (c.enabled OR "
+                "e.type IN ('message.erased', 'message.quote_erased')) "
                 "ORDER BY e.seq LIMIT %s",
                 (after, limit),
             ).fetchall()

@@ -1,5 +1,6 @@
 """Normalize supported Signal data payloads without preserving unused content."""
 
+import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -7,6 +8,7 @@ Json = dict[str, Any]
 MessageKind = Literal["text", "attachment", "voice_note", "contact_card", "sticker", "poll"]
 MAX_INT = 2_147_483_647
 MAX_BIGINT = 9_223_372_036_854_775_807
+MIME = re.compile(r"[a-z0-9!#$&^_.+-]{1,127}/[a-z0-9!#$&^_.+-]{1,127}")
 
 
 @dataclass(frozen=True)
@@ -35,10 +37,15 @@ def caption(value: object) -> str | None:
 def attachment_record(value: object) -> Attachment | None:
     if not isinstance(value, dict):
         return None
-    media_type = caption(value.get("contentType"))
-    if media_type is None or len(media_type) > 255 or not media_type.isascii():
+    value_type = caption(value.get("contentType"))
+    if (
+        value_type is None
+        or not value_type.isascii()
+        or any(ord(char) < 32 or ord(char) == 127 for char in value_type)
+    ):
         return None
-    if any(ord(char) < 32 or ord(char) == 127 for char in media_type):
+    media_type = value_type.partition(";")[0].strip().lower()
+    if not MIME.fullmatch(media_type):
         return None
     return Attachment(
         content_type=media_type,

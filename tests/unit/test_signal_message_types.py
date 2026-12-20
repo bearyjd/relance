@@ -34,7 +34,7 @@ def test_attachment_selected_metadata_without_fetching_media() -> None:
                 "filename": "../../example.pdf",
                 "size": 128,
                 "caption": "Example caption",
-                "contentType": "application/pdf",
+                "contentType": "application/pdf; name=synthetic-private.pdf",
             }
         ]
     }
@@ -43,6 +43,7 @@ def test_attachment_selected_metadata_without_fetching_media() -> None:
     assert parsed.body == "Example caption"
     assert parsed.attachments[0].filename == "../../example.pdf"
     assert parsed.attachments[0].size == 128
+    assert parsed.attachments[0].content_type == "application/pdf"
     payload["attachments"][0]["isVoiceNote"] = True
     voice = message_content(payload)
     assert voice is not None and voice.kind == "voice_note" and voice.body == "[voice note]"

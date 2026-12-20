@@ -46,6 +46,7 @@ def test_message_lifecycle() -> None:
 
     try:
         assert receive(1, remoteDelete={"targetTimestamp": START + 2}) is None
+        assert receive(14, remoteDelete={"targetTimestamp": START + 2}) is None
         assert receive(2, message="Synthetic tombstoned body") is None
         message = receive(
             3,
@@ -104,7 +105,7 @@ def test_message_lifecycle() -> None:
                 == "example-rehearsal.pdf"
             )
             assert b"example-rehearsal.pdf" not in attachment["filename_enc"]
-            assert connection.execute(
+            assert dict_connection.execute(
                 "SELECT emoji FROM ingest.reactions WHERE message_id = %s",
                 (message,),
             ).fetchone() == {"emoji": "✅"}
@@ -155,6 +156,16 @@ def test_message_lifecycle() -> None:
             ("voice_note", "[voice note]"),
         ]
         assert rows[0]["expires_in_seconds"] == 1
+        quoted = receive(
+            15,
+            message="Example reply",
+            quote={
+                "authorUuid": sender,
+                "id": START + 3,
+                "text": "Synthetic ignored quote body",
+            },
+        )
+        assert quoted is not None
         assert store.disable(conversation)
         assert (
             receive(
@@ -169,7 +180,10 @@ def test_message_lifecycle() -> None:
         assert store.ingest(edit) is None
         assert store.messages(conversation, 100) is None
         events = [row for row in store.events(0, 100) if row["conversation_id"] == conversation]
-        assert [row["type"] for row in events] == ["message.erased"]
+        assert [(row["type"], row["message_id"]) for row in events] == [
+            ("message.erased", message),
+            ("message.quote_erased", quoted),
+        ]
         with psycopg.connect(url) as connection:
             row = connection.execute(
                 "SELECT body_enc, erased_reason FROM ingest.messages WHERE id = %s",
