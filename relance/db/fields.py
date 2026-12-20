@@ -9,7 +9,14 @@ from uuid import UUID
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-Field = Literal["message", "filename", "correction_input", "correction_wrong", "correction_right"]
+Field = Literal[
+    "message",
+    "filename",
+    "correction_input",
+    "correction_wrong",
+    "correction_right",
+    "signal_number",
+]
 NONCE_SIZE = 12
 TAG_SIZE = 16
 

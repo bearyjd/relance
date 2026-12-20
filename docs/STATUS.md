@@ -10,6 +10,8 @@
 | P1 PR 3, synthetic corpus and FakeLLM | merged (#19); offline extraction exercised across 400 labelled segments |
 | P1 PR 4, database migrations | merged (#20); repeated and concurrent migrations tested against PostgreSQL |
 | P1 PR 5, Signal gateway | draft (#22), needs owner review after the third review flagged ambiguous duplicate JSON keys |
+| P1 PR 6, allowlisted text ingest | merged (#23); synthetic corpus replay verified |
+| P1 PR 7, message types | draft (#24), needs owner review after the third review flagged plaintext reaction text |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 

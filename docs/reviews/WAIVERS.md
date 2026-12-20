@@ -53,3 +53,12 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   for it before reconnecting. PostgreSQL statements and TCP transport have
   timeouts. A stalled local transport can delay service recovery until the
   underlying write connection exits.
+
+## feat/p1-identity
+
+- The current Postgres deployment uses the same owner role for migrations and
+  the ingest writer. Separate-role grants need verification if the deployment
+  adds a restricted ingest role.
+- Postgres tests cover overlapping merges, simultaneous undo of one entry,
+  and rejection of an older undo while a later move is active. The merge
+  and undo paths share ordered locks on both affected contacts.
