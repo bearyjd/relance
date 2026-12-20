@@ -2,11 +2,6 @@
 
 The full list arrives with P1 and P5. These matter now.
 
-## To finish the repository setup
-
-1. Merge PR #1, then PR #2.
-2. Run `ci/protect-main.sh`.
-
 ## Changing a gate
 
 Workflows, `ci/`, scanner settings and existing invariant tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
