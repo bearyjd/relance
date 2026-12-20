@@ -15,8 +15,20 @@ updates:
     schedule: {interval: weekly}
     groups:
       images: {patterns: ["*"]}
+    ignore:
+      # Python is pinned by requires-python (>=3.12,<3.13); move it by hand.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "docker.io/library/python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: docker-compose
     directory: /
     schedule: {interval: weekly}
     groups:
       compose: {patterns: ["*"]}
+    ignore:
+      # A Postgres major needs pg_upgrade or a dump and restore; plan it by hand.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "docker.io/library/postgres"
+        update-types: ["version-update:semver-major"]
