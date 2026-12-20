@@ -45,3 +45,11 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   rollback and preservation of committed fixture data.
 - The encrypted row export exercises the field helper and schema. Tests through
   the production ingest and correction writers land with those writers.
+
+## feat/p1-ingest-allowlist
+
+- The subscriber closes its HTTP stream on a failed or expired database
+  probe. A synchronous write may still be unwinding, so the follower waits
+  for it before reconnecting. PostgreSQL statements and TCP transport have
+  timeouts. A stalled local transport can delay service recovery until the
+  underlying write connection exits.
