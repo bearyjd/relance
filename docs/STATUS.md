@@ -7,6 +7,7 @@
 | Phase 0 design and PRPs | merged (#1) |
 | P1 PR 1, CI and guards | merged (#2); its last round of review fixes was never re-reviewed, see `reviews/feat-p1-ci-and-guards-disposition.md` |
 | P1 PR 2, Signal simulator | merged (#18); socket integration tested with fictional data |
+| P1 PR 3, synthetic corpus and FakeLLM | merged (#19); offline extraction exercised across 400 labelled segments |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 

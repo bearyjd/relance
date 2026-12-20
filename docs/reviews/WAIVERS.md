@@ -36,3 +36,12 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   of a live provider's quality.
 - The WhatsApp fixtures have no importer assertions until P4 introduces the
   parser.
+
+## feat/p1-schema
+
+- The migration integration test starts two upgrades together and verifies an
+  idempotent result. It does not assert that either worker had to wait on the
+  lock, because that depends on runner scheduling. The same suite verifies
+  rollback and preservation of committed fixture data.
+- The encrypted row export exercises the field helper and schema. Tests through
+  the production ingest and correction writers land with those writers.
