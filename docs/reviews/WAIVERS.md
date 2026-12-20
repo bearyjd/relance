@@ -27,3 +27,12 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   the entire replay is buffered. The test still verifies the acknowledgement
   boundary and that a new subscription uses a different ID. The simulator keeps
   its public RPC surface limited to signal-cli methods.
+
+## feat/p1-corpus
+
+- The corpus tests compare source-linked candidate outcomes. The strict input
+  and response validator, adversarial state-update assertions and blind-provider
+  scorer belong to P2. Do not use public synthetic corpus scores as a measure
+  of a live provider's quality.
+- The WhatsApp fixtures have no importer assertions until P4 introduces the
+  parser.
