@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Enabled conversations</h2>
+{% if configured %}
+<ul class="rows">
+{% for row in configured %}
+  <li>
+    <div>{{ row.title }}<small>{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small></div>
+    <div class="enable">
+      <form action="/settings/{{ row.id }}/knowledge" method="post" class="enable">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label>Knowledge
+          <select name="knowledge">
+            <option value="no"{% if not row.knowledge_enabled %} selected{% endif %}>Off</option>
+            <option value="yes"{% if row.knowledge_enabled %} selected{% endif %}>On</option>
+          </select>
+        </label>
+        <button class="quiet" aria-label="Save knowledge setting for {{ row.title }}">Save</button>
+      </form>
+      <form action="/settings/{{ row.id }}/disable" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="quiet" aria-label="Disable {{ row.title }}">Disable</button>
+      </form>
+    </div>
+  </li>
+{% endfor %}
+</ul>
+{% else %}<p>No conversations enabled.</p>{% endif %}
+<h2>Available in Signal</h2>
+<p>Enabling a conversation stores its messages and associated contact information.</p>
+{% if discovery_unavailable %}<p role="status">Signal is unavailable. You can still disable existing conversations.</p>
+{% elif not available %}<p>No additional conversations are available.</p>
+{% else %}
+<ul class="rows">
+{% for row in available %}
+  <li>
+    <div>{{ row.name or 'Unnamed conversation' }}<small>{{ row.type | capitalize }}</small></div>
+    <form action="/settings/enable" method="post" class="enable">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="id" value="{{ row.id }}">
+      <input type="hidden" name="kind" value="{{ row.type }}">
+      <label>Knowledge
+        <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+      </label>
+      <button aria-label="Enable {{ row.name or 'conversation' }}">Enable</button>
+    </form>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

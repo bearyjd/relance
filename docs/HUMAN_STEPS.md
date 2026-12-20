@@ -2,11 +2,6 @@
 
 The full list arrives with P1 and P5. These matter now.
 
-## To finish the repository setup
-
-1. Merge PR #1, then PR #2.
-2. Run `ci/protect-main.sh`.
-
 ## Changing a gate
 
 Workflows, `ci/`, scanner settings and existing invariant tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
@@ -22,3 +17,24 @@ The repository is public, so treat the data as published: rewrite the branch, de
 ## Before any real messages
 
 - Turn off model training: <https://claude.ai/settings/data-privacy-controls>, and "Improve the model for everyone" in ChatGPT settings.
+
+## Browser password setup
+
+Generate the owner verifier with `uv run python -m relance.web.auth /path/to/private/hash`.
+The command prompts for the password and creates the file with mode `0600`.
+Mount the verifier at the path in `RELANCE_WEB_PASSWORD_FILE`. Set
+`RELANCE_WEB_HOSTS` to the HTTPS hostname used by Tailscale Serve. The
+configured UI runs with one worker. For a host-side process, use:
+
+```sh
+uv run uvicorn relance.web.browser:from_env --factory --host 127.0.0.1 --workers 1 --no-access-log
+```
+
+Serve that loopback port over HTTPS with Tailscale Serve and restrict access to
+the intended tailnet users. Preserve the configured Host and keep the listener
+private. [Tailscale Serve documentation](https://tailscale.com/kb/1242/tailscale-serve).
+
+For rotation, stop the browser service, generate a new verifier into a new
+private file, then revoke all active rows in `core.web_sessions`. Replace the
+mounted verifier and restart the browser service. Retain the original verifier
+only according to your credential backup policy.

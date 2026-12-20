@@ -46,3 +46,12 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
   contact by itself. Older deliveries leave a newer observation in place.
 - Merges retain the empty source contact as the undo destination. Undo moves
   only the identities that merge recorded.
+
+## Phase 1 web UI
+
+- The first browser views use server-rendered HTML forms.
+  The enabled conversation list, message view and settings actions need no
+  client-side updates, so these pages use no browser scripts.
+- The browser login limits failures in a single web process. Deployment uses
+  a single web worker behind Tailscale Serve. Durable, revocable sessions use
+  an HTTP-only secure cookie and all mutation forms carry a CSRF token.
