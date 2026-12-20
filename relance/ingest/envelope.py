@@ -26,28 +26,40 @@ def aci(value: object) -> str | None:
     return parsed if parsed == value else None
 
 
-def message_address(envelope: Json, owner: str) -> tuple[Address, Json] | None:
+def message_address(envelope: Json, owner: str) -> tuple[Address, Json, int | None] | None:
     source = aci(envelope.get("sourceUuid"))
-    if source is None:
+    if source is None or len(envelope.keys() & {"syncMessage", "dataMessage", "editMessage"}) != 1:
         return None
     from_me = source == owner
-    if "syncMessage" in envelope:
+    synced = "syncMessage" in envelope
+    if synced:
         sync = envelope["syncMessage"]
         if not from_me or not isinstance(sync, dict):
             return None
-        payload = sync.get("sentMessage")
-        if not isinstance(payload, dict):
+        sent = sync.get("sentMessage")
+        if not isinstance(sent, dict):
             return None
-        other = aci(payload.get("destinationUuid"))
+        other = aci(sent.get("destinationUuid"))
         if other == owner:
             return None
+        carrier = sent
     else:
-        if from_me:
-            return None  # Direct owner messages belong to the gateway self stream.
-        payload = envelope.get("dataMessage")
-        if not isinstance(payload, dict):
-            return None
+        carrier = envelope
         other = source
+
+    edit_target = None
+    if "editMessage" in carrier:
+        edit = carrier["editMessage"]
+        if not isinstance(edit, dict) or "message" in carrier:
+            return None
+        payload = edit.get("dataMessage")
+        edit_target = edit.get("targetSentTimestamp")
+        if type(edit_target) is not int or edit_target <= 0:
+            return None
+    else:
+        payload = carrier if synced else carrier.get("dataMessage")
+    if not isinstance(payload, dict):
+        return None
     if "groupInfo" in payload:
         group = payload["groupInfo"]
         if not isinstance(group, dict):
@@ -55,7 +67,7 @@ def message_address(envelope: Json, owner: str) -> tuple[Address, Json] | None:
         identifier = group.get("groupId")
         if not isinstance(identifier, str) or not identifier or len(identifier) > 100:
             return None
-        return Address(identifier, "group", source, from_me), payload
-    if other is None:
+        return Address(identifier, "group", source, from_me), payload, edit_target
+    if other is None or (from_me and not synced):
         return None
-    return Address(other, "direct", source, from_me), payload
+    return Address(other, "direct", source, from_me), payload, edit_target

@@ -39,7 +39,7 @@ def test_unknown_source_sends_no_identifying_values_to_postgres() -> None:
     assert store.ingest(envelope()) is None
     connection.execute.assert_called_once()
     args, _ = connection.execute.call_args
-    assert len(args) == 1 and "enabled" in args[0]
+    assert args[1] == (False,) and "enabled" in args[0]
 
 
 def test_second_allowlist_check_handles_concurrent_disable() -> None:
@@ -50,7 +50,7 @@ def test_second_allowlist_check_handles_concurrent_disable() -> None:
     result.fetchone.return_value = None
     assert store.ingest(envelope()) is None
     assert connection.execute.call_count == 2
-    assert connection.execute.call_args.args[1] == (known,)
+    assert connection.execute.call_args.args[1] == (known, False)
 
 
 def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
@@ -61,7 +61,7 @@ def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
         [{"id": known, "external_id": SENDER, "type": "direct"}],
         [{"author_key": "me", "aci": None}],
     ]
-    result.fetchone.side_effect = [{"id": known}, None, {"id": uuid4()}]
+    result.fetchone.side_effect = [{"id": known}, None, None, {"id": uuid4()}]
     frame = envelope(
         quote={"id": 99, "authorUuid": str(OWNER), "text": "Synthetic secret quote"},
         mentions=[{"uuid": str(OWNER)}],
@@ -75,9 +75,9 @@ def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
     sql, args = next(call for call in calls if "INSERT INTO ingest.messages" in call[0])
     assert "ON CONFLICT" in sql
     assert (
-        protector.reveal("message", record, args[7], key_version=args[8]) == "Synthetic raw message"
+        protector.reveal("message", record, args[8], key_version=args[9]) == "Synthetic raw message"
     )
-    assert args[9:] == ("me", 99, True, 30)
+    assert args[10:] == ("me", 99, True, 30)
     assert calls[-1][1] == ("message.created", known, record)
 
 
