@@ -28,3 +28,12 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
 | No `codex-review.yml` workflow | the Codex Action needs an API key, and OpenAI says not to use subscription sign-in in public-repo CI; Codex review runs on the build machine instead |
 | Existing files in `tests/invariants/` are immutable to CI; new files may be added | simplest rule that cannot be loosened by a subtle edit |
 | Scanners run from images pinned by digest, actions by commit SHA | a moved tag cannot change what CI runs |
+
+## Phase 1 ingest reads
+
+- Disabling a conversation hides retained messages and its event history from
+  worker reads. Re-enabling lets a reader request retained history again.
+  Existing event cursors keep their sequence position.
+- A quote keeps author and timestamp only when it resolves to a non-erased
+  message already admitted to the same conversation. This avoids persisting
+  another conversation's identity or text.

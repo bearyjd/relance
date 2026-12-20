@@ -1,0 +1,137 @@
+"""Validate allowlist enforcement and read behavior on actual PostgreSQL."""
+
+import asyncio
+import os
+import secrets
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import psycopg
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from fastapi.testclient import TestClient
+
+from relance.db.fields import FieldProtector
+from relance.db.migrate import migrate
+from relance.ingest.app import create_app
+from relance.ingest.envelope import Json
+from relance.ingest.store import IngestStore
+from scripts.generate_corpus import SEED, generate
+
+OWNER = UUID("00000000-0000-4000-8000-000000000001")
+TOKEN = secrets.token_hex(24)
+
+
+def test_allowlist_controls_storage_and_worker_api(tmp_path: Path) -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    field_key = AESGCM.generate_key(bit_length=256)
+    store = IngestStore(url, FieldProtector(field_key), OWNER)
+    assert store.ready() and asyncio.run(store.writer_ready())
+    contacts = {f"p{index}": str(uuid4()) for index in range(1, 37)}
+    allow = contacts["p1"]
+    conversation = store.enable(allow, "direct", "Synthetic contact", knowledge=True)
+    denied_body = "generated disabled message marker"
+    denied_name = "generated disabled contact marker"
+    quoted_body = "generated disabled quote marker"
+    enabled_body = "generated enabled body marker"
+    try:
+        events_from_corpus = 0
+        for index, segment in enumerate(generate(SEED)):
+            for offset, message in enumerate(segment["messages"]):
+                source = contacts[next(p for p in segment["participants"] if p != "me")]
+                stamp = 1760000000000 + index * 8 + offset
+                owner = message["from"] == "me"
+                payload = {"timestamp": stamp, "message": message["text"]}
+                if segment["conversation"]["type"] == "group":
+                    payload["groupInfo"] = {
+                        "groupId": segment["conversation_id"],
+                        "type": "DELIVER",
+                    }
+                allowed = segment["conversation_id"] == "p1"
+                if not allowed:
+                    payload["message"] = denied_body + message["text"]
+                envelope: Json = {
+                    "sourceUuid": str(OWNER) if owner else source,
+                    "sourceName": "Synthetic author" if allowed else denied_name,
+                }
+                if owner:
+                    envelope["syncMessage"] = {
+                        "sentMessage": {**payload, "destinationUuid": source}
+                    }
+                else:
+                    envelope["dataMessage"] = payload
+                result = store.ingest(envelope)
+                assert (result is not None) == allowed
+                events_from_corpus += allowed
+
+        frame = {
+            "sourceUuid": allow,
+            "sourceName": "Synthetic contact",
+            "dataMessage": {
+                "timestamp": 1760000010000,
+                "message": enabled_body,
+                "expiresInSeconds": 30,
+                "quote": {"authorUuid": contacts["p3"], "id": 1760000000001, "text": quoted_body},
+            },
+        }
+        message_id = store.ingest(frame)
+        assert message_id is not None
+        assert store.ingest(frame) is None
+        auth = {"Authorization": f"Bearer {TOKEN}"}
+        with TestClient(create_app(store, TOKEN)) as client:
+            assert client.get("/v1/events").status_code == 401
+            response = client.get("/v1/events", params={"limit": 1000}, headers=auth)
+            events = [
+                event for event in response.json() if event["conversation_id"] == str(conversation)
+            ]
+            assert len(events) == events_from_corpus + 1
+            assert {event["type"] for event in events} == {"message.created"}
+            assert "marker" not in response.text
+            route = f"/v1/conversations/{conversation}/messages"
+            messages = client.get(route, headers=auth)
+            row = messages.json()[-1]
+            assert row["id"] == str(message_id) and row["text"] == enabled_body
+            assert row["quote_author_key"] is None and row["quote_ts_ms"] is None
+            assert contacts["p3"] not in messages.text
+            assert row["expires_in_seconds"] == 30
+            assert quoted_body not in messages.text
+            assert store.disable(conversation)
+            assert client.get(route, headers=auth).status_code == 404
+            watermark = events[0]["seq"]
+            assert client.get("/v1/events", headers=auth, params={"after": watermark}).json() == []
+            assert store.enable(allow, "direct", "Synthetic contact") == conversation
+            assert client.get("/v1/events", headers=auth, params={"after": watermark}).json()
+            assert store.disable(conversation)
+            frame["dataMessage"]["timestamp"] = 1760000010001  # type: ignore[index]
+            assert store.ingest(frame) is None
+
+        with psycopg.connect(url) as connection:
+            rows = connection.execute(
+                "SELECT count(*) FROM ingest.identities WHERE value = ANY(%s)",
+                (list(contacts.values()),),
+            ).fetchone()
+            assert rows == (1,)
+            exported: list[bytes] = []
+            for statement in (
+                "COPY ingest.contacts TO STDOUT",
+                "COPY ingest.identities TO STDOUT",
+                "COPY ingest.messages TO STDOUT",
+                "COPY ingest.events TO STDOUT",
+            ):
+                with connection.cursor().copy(statement) as dump:
+                    exported.extend(bytes(chunk) for chunk in dump)
+        artifact = tmp_path / "database-copy.txt"
+        artifact.write_bytes(b"".join(exported))
+        for text in (denied_name, denied_body, quoted_body, enabled_body):
+            assert text.encode() not in artifact.read_bytes()
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute(
+                "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
+            )
+            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))
+            connection.execute(
+                "DELETE FROM ingest.contacts WHERE id IN "
+                "(SELECT contact_id FROM ingest.identities WHERE value = %s)",
+                (allow,),
+            )
