@@ -11,6 +11,7 @@ from psycopg.rows import DictRow, dict_row
 from relance.db.fields import FieldProtector
 
 from .envelope import Address, ConversationType, Json, aci, message_address
+from .identity import resolve_identity
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_TS = 253402300799999
@@ -18,30 +19,6 @@ MAX_TS = 253402300799999
 
 def timestamp(value: object) -> int | None:
     return value if type(value) is int and 0 < value <= MAX_TS else None
-
-
-def identity_for(connection: psycopg.Connection[DictRow], author: str, name: object) -> UUID:
-    connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 41))", (author,))
-    row = connection.execute(
-        "UPDATE ingest.identities SET last_seen = now() "
-        "WHERE channel = 'signal' AND kind = 'aci' AND value = %s RETURNING id",
-        (author,),
-    ).fetchone()
-    if row is not None:
-        return UUID(str(row["id"]))
-    contact_id = uuid4()
-    label = name[:200].replace("\x00", "") if isinstance(name, str) else ""
-    connection.execute(
-        "INSERT INTO ingest.contacts (id, display_name) VALUES (%s, %s)",
-        (contact_id, label or "Signal contact"),
-    )
-    identity = uuid4()
-    connection.execute(
-        "INSERT INTO ingest.identities (id, contact_id, channel, kind, value) "
-        "VALUES (%s, %s, 'signal', 'aci', %s)",
-        (identity, contact_id, author),
-    )
-    return identity
 
 
 def append_event(
@@ -101,7 +78,9 @@ class IngestStore:
                         "('ingest.contacts', 'INSERT'), ('ingest.identities', 'SELECT'), "
                         "('ingest.identities', 'UPDATE'), ('ingest.identities', 'INSERT'), "
                         "('ingest.messages', 'SELECT'), ('ingest.messages', 'INSERT'), "
-                        "('ingest.events', 'INSERT')) AS required(relation, privilege)"
+                        "('ingest.events', 'INSERT'), ('ingest.signal_numbers', 'SELECT'), "
+                        "('ingest.signal_numbers', 'INSERT'), ('ingest.signal_numbers', 'UPDATE')) "
+                        "AS required(relation, privilege)"
                     )
                     row = await cursor.fetchone()
                     return row == (True,)
@@ -226,10 +205,13 @@ class IngestStore:
         identity = (
             None
             if address.from_me
-            else identity_for(
+            else resolve_identity(
                 connection,
                 address.author_aci,
                 envelope.get("sourceName"),
+                protector=self._protector,
+                number=envelope.get("sourceNumber"),
+                observed_at_ms=sent,
             )
         )
         quote_author, quote_time = self._quote(connection, conversation, payload.get("quote"))

@@ -37,3 +37,12 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
 - A quote keeps author and timestamp only when it resolves to a non-erased
   message already admitted to the same conversation. This avoids persisting
   another conversation's identity or text.
+
+## Phase 1 Signal identity
+
+- Enabling a Signal conversation permits the contact metadata described in
+  the identity design. Its accepted messages may update an optional encrypted
+  phone observation for the same ACI. A phone observation never identifies a
+  contact by itself. Older deliveries leave a newer observation in place.
+- Merges retain the empty source contact as the undo destination. Undo moves
+  only the identities that merge recorded.
