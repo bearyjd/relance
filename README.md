@@ -17,6 +17,11 @@ make check   # lint, types, unit, integration, invariants, data check, SAST
 make build smoke
 ```
 
+To initialize an empty local PostgreSQL database, set `DATABASE_URL` to its
+connection URL and run `uv run python -m relance.db.migrate`. Re-running the
+command applies only pending migrations. The initial revision uses
+[the runtime SQL file](relance/db/migrations/versions/0001_initial.sql).
+
 Never commit real messages, names or numbers. Fixtures are synthetic.
 
 Licensed [AGPL-3.0-only](LICENSE).

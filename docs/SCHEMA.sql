@@ -1,4 +1,4 @@
--- Relance schema (design). Migrations in P1 are the runtime source of truth.
+-- Relance schema (design). Migrations in P1 are the runtime source of truth. See relance/db/migrations/versions/0001_initial.sql.
 -- One Postgres schema per module. No foreign keys across schemas: cross-module
 -- columns are soft references kept consistent by events, so a module can move host.
 -- *_enc columns are AES-256-GCM ciphertext produced by the application.
@@ -57,7 +57,7 @@ CREATE TABLE ingest.messages (
     conversation_id     uuid NOT NULL REFERENCES ingest.conversations ON DELETE CASCADE,
     channel             text NOT NULL CHECK (channel IN ('signal', 'whatsapp')),
     from_me             boolean NOT NULL,
-    author_identity_id  uuid REFERENCES ingest.identities ON DELETE CASCADE,
+    author_identity_id  uuid REFERENCES ingest.identities ON DELETE RESTRICT,
     author_key          text NOT NULL,          -- 'me' or identity id, for uniqueness
     sent_ts_ms          bigint NOT NULL,
     sent_at             timestamptz NOT NULL,
@@ -65,7 +65,7 @@ CREATE TABLE ingest.messages (
     kind                text NOT NULL CHECK (kind IN
                           ('text','voice_note','attachment','sticker','poll','contact_card')),
     body_enc            bytea,                  -- NULL once erased
-    key_version         integer NOT NULL DEFAULT 1,
+    key_version         integer NOT NULL DEFAULT 1 CHECK (key_version > 0),
     quote_author_key    text,
     quote_ts_ms         bigint,
     mentions_me         boolean NOT NULL DEFAULT false,
@@ -75,6 +75,7 @@ CREATE TABLE ingest.messages (
     erased_reason       text CHECK (erased_reason IN ('remote','retention')),
     UNIQUE (conversation_id, author_key, sent_ts_ms, dedupe_ordinal),
     CHECK (from_me = (author_identity_id IS NULL)),
+    CHECK (author_key = CASE WHEN from_me THEN 'me' ELSE author_identity_id::text END),
     CHECK (erased_at IS NULL OR body_enc IS NULL)
 );
 CREATE INDEX messages_conv_time ON ingest.messages (conversation_id, sent_at);
@@ -85,6 +86,7 @@ CREATE TABLE ingest.attachments (
     content_type   text NOT NULL,
     size_bytes     bigint,
     is_voice_note  boolean NOT NULL DEFAULT false,
+    key_version    integer NOT NULL DEFAULT 1 CHECK (key_version > 0),
     filename_enc   bytea
 );
 
@@ -189,6 +191,7 @@ CREATE TABLE crm.corrections (
     input_enc           bytea NOT NULL,
     wrong_enc           bytea NOT NULL,
     right_enc           bytea NOT NULL,
+    key_version         integer NOT NULL DEFAULT 1 CHECK (key_version > 0),
     created_at          timestamptz NOT NULL DEFAULT now()
 );
 
