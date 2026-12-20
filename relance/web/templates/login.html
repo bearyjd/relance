@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<form action="/login" method="post" class="signin">
+  <input type="hidden" name="csrf" value="{{ challenge }}">
+  {% if denied %}<p role="alert">The password was incorrect.</p>{% endif %}
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button>Sign in</button>
+</form>
+{% endblock %}

@@ -1,6 +1,7 @@
 """Transactional default-deny storage for enabled Signal conversations."""
 
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -94,6 +95,7 @@ class IngestStore:
         title: str,
         *,
         knowledge: bool = False,
+        transaction: psycopg.Connection[DictRow] | None = None,
     ) -> UUID:
         external_id = external_id.strip()
         if kind == "direct":
@@ -104,7 +106,7 @@ class IngestStore:
             valid = False
         if not valid:
             raise ValueError("Invalid conversation identifier")
-        with self._connect() as connection:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "INSERT INTO ingest.conversations (channel, external_id, type, title, enabled, "
                 "knowledge_enabled, enabled_at) VALUES ('signal', %s, %s, %s, true, %s, now()) "
@@ -119,8 +121,10 @@ class IngestStore:
                 raise ValueError("Conversation type conflicts with existing setting")
             return UUID(str(row["id"]))
 
-    def disable(self, conversation: UUID) -> bool:
-        with self._connect() as connection:
+    def disable(
+        self, conversation: UUID, *, transaction: psycopg.Connection[DictRow] | None = None
+    ) -> bool:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "UPDATE ingest.conversations SET enabled = false, disabled_at = now() "
                 "WHERE channel = 'signal' AND id = %s AND enabled RETURNING id",
@@ -272,6 +276,28 @@ class IngestStore:
             if author == (self._owner if row["author_key"] == "me" else row["aci"]):
                 return str(row["author_key"]), sent
         return None, None
+
+    def set_knowledge(
+        self,
+        conversation: UUID,
+        enabled: bool,
+        *,
+        transaction: psycopg.Connection[DictRow] | None = None,
+    ) -> bool:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
+            row = connection.execute(
+                "UPDATE ingest.conversations SET knowledge_enabled = %s "
+                "WHERE channel = 'signal' AND id = %s AND enabled RETURNING id",
+                (enabled, conversation),
+            ).fetchone()
+            return row is not None
+
+    def configured_conversations(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT id, external_id, type, title, enabled, knowledge_enabled "
+                "FROM ingest.conversations WHERE channel = 'signal' ORDER BY title, id"
+            ).fetchall()
 
     def events(self, after: int, limit: int) -> list[dict[str, Any]]:
         with self._connect() as connection:
