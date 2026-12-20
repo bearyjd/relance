@@ -19,3 +19,11 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 | Risk | Why it stays |
 |---|---|
 | A pull request can edit `guard.yml` itself and make `guard` pass | `pull_request_target`, which would run the base branch's copy, fails to start on this repository for every workflow, including an empty one; cause unknown. `guard.py` always reports a change to `.github/workflows/`, and the workflow diff is visible on the pull request. Changes there need the owner's reading. |
+
+## feat/p1-fake-signal
+
+- The cancellation integration test unsubscribes immediately after the first
+  replayed event. It can miss the active-replay path if the runner pauses until
+  the entire replay is buffered. The test still verifies the acknowledgement
+  boundary and that a new subscription uses a different ID. The simulator keeps
+  its public RPC surface limited to signal-cli methods.
