@@ -19,6 +19,12 @@ class UnavailableWindow(ValueError):
     """The requested messages are not all available in one enabled window."""
 
 
+class OversizedSources(UnavailableWindow):
+    def __init__(self, ids: frozenset[UUID]) -> None:
+        super().__init__("One or more fresh extraction sources exceed the body limit")
+        self.ids = ids
+
+
 @dataclass(frozen=True)
 class OpenReference:
     conversation_id: UUID
@@ -65,6 +71,9 @@ def build_window(
     ordered = sorted(snapshot.messages, key=lambda row: (row.sent_ts_ms, row.id))
     if len({row.id for row in ordered}) != len(ordered):
         raise UnavailableWindow("Ingest snapshot contains duplicate messages")
+    oversized = new_ids.intersection(snapshot.oversized_ids)
+    if oversized:
+        raise OversizedSources(frozenset(oversized))
     fresh = [row for row in ordered if row.id in new_ids and row.text]
     if len(fresh) != len(new_ids):
         raise UnavailableWindow("A new extraction source is outside the available snapshot")
@@ -111,20 +120,32 @@ def build_window(
         }
         target = snapshot.quote_targets.get(row.id)
         if target is not None and target in aliases_by_id:
-            message["quote"] = aliases_by_id[target]
+            quoted = next(other for other in context + fresh if other.id == target)
+            if (
+                quoted.sent_ts_ms < row.sent_ts_ms
+                and quoted.sent_ts_ms == row.quote_ts_ms
+                and quoted.author_key == row.quote_author_key
+            ):
+                message["quote"] = aliases_by_id[target]
         messages.append(message)
 
     if len({item.ref for item in open_items}) != len(open_items):
         raise UnavailableWindow("Open item references must be unique")
     prompt_items: list[OpenItem] = []
     references: dict[int, int] = {}
+    unknown = None
     for local_ref, item in enumerate(sorted(open_items, key=lambda row: row.ref), start=1):
+        if item.identity is None and unknown is None:
+            unknown = f"p{len(participants)}"
+            participants[unknown] = None
         references[local_ref] = item.ref
         prompt_items.append(
             {
                 "ref": local_ref,
                 "kind": item.kind,
-                "who": participant(item.identity),
+                "who": unknown
+                if item.identity is None and unknown is not None
+                else participant(item.identity),
                 "summary": item.summary,
             }
         )
@@ -138,7 +159,14 @@ def build_window(
         "context": messages[: len(context)],
         "new": messages[len(context) :],
     }
-    _fit_context(request, sources)
+    _fit_context(request, sources, references)
+    used = {
+        "me",
+        *(row["from"] for row in request["context"] + request["new"]),
+        *(row["who"] for row in prompt_items),
+    }
+    participants = {alias: identity for alias, identity in participants.items() if alias in used}
+    request["participants"] = list(participants)
     return Window(
         snapshot.conversation_id,
         frozenset(message["mid"] for message in request["new"]),
@@ -149,8 +177,13 @@ def build_window(
     )
 
 
-def _fit_context(request: ExtractionInput, sources: dict[str, SourceVersion]) -> None:
+def _fit_context(
+    request: ExtractionInput, sources: dict[str, SourceVersion], references: dict[int, int]
+) -> None:
     while len(json.dumps(request, ensure_ascii=True, allow_nan=False)) > MAX_WINDOW_BYTES:
+        if not request["context"] and request["open_items"]:
+            del references[request["open_items"].pop()["ref"]]
+            continue
         if not request["context"]:
             raise UnavailableWindow("The new extraction batch exceeds its serialized size limit")
         removed = request["context"].pop(0)["mid"]

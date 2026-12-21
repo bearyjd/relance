@@ -58,6 +58,7 @@ class Snapshot(Record):
     conversation_id: UUID
     captured_at: AwareDatetime
     quote_targets: Annotated[dict[UUID, UUID], Field(max_length=50)]
+    oversized_ids: Annotated[list[UUID], Field(max_length=30)] = Field(default_factory=list)
     policy: ConversationPolicy
     messages: Annotated[list[Message], Field(max_length=50)]
 

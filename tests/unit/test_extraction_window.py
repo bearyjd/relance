@@ -5,7 +5,12 @@ from uuid import UUID, uuid4
 import pytest
 
 from relance.extraction.reader import ConversationPolicy, Message, Snapshot
-from relance.extraction.window import OpenReference, UnavailableWindow, build_window
+from relance.extraction.window import (
+    OpenReference,
+    OversizedSources,
+    UnavailableWindow,
+    build_window,
+)
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 CONVERSATION = uuid4()
@@ -109,3 +114,30 @@ def test_window_removes_the_oldest_optional_context_to_fit() -> None:
     assert window.request["new"][0]["text"] == rows[-1].text
     assert "quote" not in window.request["new"][0]
     assert "m1" not in window.sources
+
+
+def test_window_reports_oversized_sources_by_id() -> None:
+    fresh = message(1, text=None)
+    captured = snapshot([fresh]).model_copy(update={"oversized_ids": [fresh.id]})
+    with pytest.raises(OversizedSources) as error:
+        build_window(captured, {fresh.id}, [], timezone="UTC")
+    assert error.value.ids == {fresh.id}
+
+
+def test_window_bounds_open_items_and_preserves_unknown_assignee() -> None:
+    fresh = message(1)
+    unknown = OpenReference(CONVERSATION, 1, "ask", None, "Synthetic unknown")
+    oversized = OpenReference(CONVERSATION, 2, "ask", None, "☀" * 30_000)
+    result = build_window(snapshot([fresh]), {fresh.id}, [unknown, oversized], timezone="UTC")
+    assert result.references == {1: 1}
+    assert result.request["open_items"][0]["who"] != "me"
+    assert result.request["open_items"][0]["who"] in result.request["participants"]
+
+
+def test_window_rechecks_a_snapshot_quote_against_its_target() -> None:
+    fresh = message(2, quote_author_key="me", quote_ts_ms=3)
+    later = message(3)
+    result = build_window(
+        snapshot([fresh, later], {fresh.id: later.id}), {fresh.id, later.id}, [], timezone="UTC"
+    )
+    assert "quote" not in result.request["new"][0]

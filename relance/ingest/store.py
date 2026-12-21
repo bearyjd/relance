@@ -563,7 +563,8 @@ class IngestStore:
             records = connection.execute(
                 sql.SQL(
                     "SELECT {} FROM ingest.messages WHERE conversation_id = %s "
-                    "AND (%s::uuid IS NULL OR (id = %s AND erased_reason IS DISTINCT FROM 'remote')) "
+                    "AND (%s::uuid IS NULL OR "
+                    "(id = %s AND erased_reason IS DISTINCT FROM 'remote')) "
                     "ORDER BY sent_ts_ms DESC, id DESC LIMIT %s"
                 ).format(MESSAGE_COLUMNS),
                 (conversation, only, only, limit),
@@ -617,8 +618,10 @@ class IngestStore:
             ][:20]
             messages = [*reversed(prior), *new_messages]
             quote_targets = self._window_quotes(connection, conversation, messages)
+            oversized_ids = []
             for message in new_messages:
                 if len(message["text"]) > MAX_WINDOW_BODY_CHARS:
+                    oversized_ids.append(message["id"])
                     message["text"] = None
             return {
                 "conversation_id": conversation,
@@ -626,6 +629,7 @@ class IngestStore:
                 "policy": scope,
                 "messages": messages,
                 "quote_targets": quote_targets,
+                "oversized_ids": oversized_ids,
             }
 
     @staticmethod
