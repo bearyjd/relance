@@ -47,7 +47,9 @@ class SearchStore:
             connect_timeout=3,
             options="-c statement_timeout=5000",
         ) as connection:
-            if conversation is not None:
+            if conversation is None:
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            else:
                 scope = connection.execute(
                     "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
                     (conversation,),

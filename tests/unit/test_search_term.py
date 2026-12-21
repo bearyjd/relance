@@ -33,7 +33,7 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
     denied.fetchone.return_value = None
     derived = MagicMock()
     derived.fetchall.return_value = []
-    connection.execute.side_effect = [derived, derived]
+    connection.execute.side_effect = [MagicMock(), derived, derived]
     assert search.find("synthetic").messages == []
     connection.cursor.assert_not_called()
     connection.execute.side_effect = [denied]
