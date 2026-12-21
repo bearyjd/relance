@@ -7,9 +7,12 @@ license = "AGPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.20.1",
+    "argon2-cffi>=25.1.0",
     "cryptography>=51.0.1",
+    "emoji>=2.16.0",
     "fastapi>=0.168.1",
     "httpx2>=2.18.1",
+    "jinja2>=3.1.6",
     "psycopg[binary]>=3.3.10",
     "uvicorn>=0.57.0",
 ]
