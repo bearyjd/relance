@@ -339,3 +339,39 @@ def test_lease_upgrade_preserves_queued_retry_state(empty_database: str) -> None
             "FROM core.extraction_pending WHERE message_id = %s AND conversation_id = %s",
             (message_id, conversation),
         ).fetchone() == (NOW, future, 3, None, None)
+def test_candidate_migration_reconciles_a_previously_redacted_note(empty_database: str) -> None:
+    migrate_to(empty_database, "0006")
+    candidate, conversation, note = uuid4(), uuid4(), uuid4()
+    with psycopg.connect(empty_database) as connection:
+        connection.execute(
+            "INSERT INTO knowledge.candidates "
+            "(id, kind, conversation_id, subject, body, confidence, status) "
+            "VALUES (%s, 'decision', %s, 'Source deleted', '', 0.9, 'retracted')",
+            (candidate, conversation),
+        )
+        connection.execute(
+            "INSERT INTO knowledge.notes "
+            "(id, candidate_id, conversation_id, origin, subject, body, source_redacted) "
+            "VALUES (%s, %s, %s, 'candidate', 'Source deleted', '', true)",
+            (note, candidate, conversation),
+        )
+        connection.execute(
+            "INSERT INTO knowledge.sink_deliveries (note_id, sink, op, status, target_ref) "
+            "VALUES (%s, 'vault', 'upsert', 'done', 'synthetic-vault-id'), "
+            "(%s, 'vault', 'upsert', 'pending', NULL)",
+            (note, note),
+        )
+    migrate(empty_database)
+    migrate(empty_database)
+    with psycopg.connect(empty_database) as connection:
+        assert connection.execute(
+            "SELECT source_redacted FROM knowledge.candidates WHERE id = %s", (candidate,)
+        ).fetchone() == (True,)
+        assert connection.execute(
+            "SELECT op, status, target_ref FROM knowledge.sink_deliveries "
+            "WHERE note_id = %s ORDER BY id",
+            (note,),
+        ).fetchall() == [
+            ("upsert", "done", "synthetic-vault-id"),
+            ("retract", "pending", "synthetic-vault-id"),
+        ]

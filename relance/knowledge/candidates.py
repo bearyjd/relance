@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
@@ -74,9 +75,12 @@ class CandidateStore:
         ref: int,
         action: Action,
         *,
+        expected_updated_at: datetime,
         text: CandidateText | None = None,
         transaction: psycopg.Connection[DictRow] | None = None,
     ) -> Decision:
+        if expected_updated_at.utcoffset() is None:
+            raise InvalidDecision("Candidate revision requires an aware timestamp")
         if (action == Action.EDIT) != (text is not None):
             raise InvalidDecision("Only editing requires candidate text")
         context = (
@@ -89,7 +93,9 @@ class CandidateStore:
                 options="-c statement_timeout=5000",
             )
         )
-        with context as connection:
+        with context as connection, connection.transaction():
+            # Every ingest mutation takes this conversation row FOR UPDATE before touching
+            # messages. Keep the approval and source version check inside the shared lock.
             policy = connection.execute(
                 "SELECT 1 FROM ingest.conversations WHERE id = %s "
                 "AND enabled AND knowledge_enabled FOR SHARE",
@@ -98,7 +104,8 @@ class CandidateStore:
             if policy is None:
                 raise CandidateNotFound("No candidate matches this conversation and reference")
             row = connection.execute(
-                "SELECT id, subject, body, status, source_redacted FROM knowledge.candidates "
+                "SELECT id, subject, body, status, source_redacted, updated_at, decided_at "
+                "FROM knowledge.candidates "
                 "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
                 (conversation, ref),
             ).fetchone()
@@ -107,6 +114,18 @@ class CandidateStore:
             if row["source_redacted"]:
                 raise InvalidDecision("The candidate source has been deleted")
             previous = row["status"]
+            if row["updated_at"] != expected_updated_at:
+                raise InvalidDecision("The candidate changed since its review")
+            stamp = connection.execute("SELECT clock_timestamp() AS checked_at").fetchone()
+            if stamp is None:
+                raise RuntimeError("Could not read the knowledge review clock")
+            cutoff = stamp["checked_at"] - timedelta(days=30)
+            if previous == "pending" and row["updated_at"] <= cutoff:
+                raise InvalidDecision("The candidate has expired")
+            if previous == "rejected" and (
+                row["decided_at"] is None or row["decided_at"] <= cutoff
+            ):
+                raise InvalidDecision("The rejected candidate is outside its review window")
             status = target_status(previous, action)
             content = (
                 text.normalized()
@@ -115,23 +134,10 @@ class CandidateStore:
             )
             candidate = row["id"]
             if status == "approved":
-                sources = connection.execute(
-                    """
-                    SELECT count(*) AS linked, count(source.id) AS available
-                      FROM knowledge.candidate_sources link
-                      LEFT JOIN ingest.messages source ON source.id = link.message_id
-                       AND source.conversation_id = %s AND source.body_enc IS NOT NULL
-                     WHERE link.candidate_id = %s
-                    """,
-                    (conversation, candidate),
-                ).fetchone()
-                if sources is None or not sources["linked"]:
-                    raise InvalidDecision("The candidate has no available sources")
-                if sources["linked"] != sources["available"]:
-                    raise InvalidDecision("The candidate has unavailable sources")
+                self._verify_sources(connection, conversation, candidate)
             connection.execute(
                 "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
-                "updated_at = now(), "
+                "updated_at = clock_timestamp(), "
                 "decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN now() ELSE NULL END "
                 "WHERE id = %s",
                 (content.subject, content.body, status, status, candidate),
@@ -159,6 +165,33 @@ class CandidateStore:
                     (note,),
                 )
             return Decision(status, note)
+
+    @staticmethod
+    def _verify_sources(
+        connection: psycopg.Connection[DictRow], conversation: UUID, candidate: UUID
+    ) -> None:
+        total = connection.execute(
+            "SELECT count(*) AS linked FROM knowledge.candidate_sources WHERE candidate_id = %s",
+            (candidate,),
+        ).fetchone()
+        if total is None or not total["linked"]:
+            raise InvalidDecision("The candidate has no available sources")
+        available = connection.execute(
+            """
+            SELECT source.id
+              FROM knowledge.candidate_sources link
+              JOIN ingest.messages source ON source.id = link.message_id
+               AND source.conversation_id = %s AND source.body_enc IS NOT NULL
+             WHERE link.candidate_id = %s AND link.source_version_set
+               AND source.edited_at IS NOT DISTINCT FROM link.source_edited_at
+               AND source.quote_author_key IS NOT DISTINCT FROM link.source_quote_author_key
+               AND source.quote_ts_ms IS NOT DISTINCT FROM link.source_quote_ts_ms
+             ORDER BY source.id
+            """,
+            (conversation, candidate),
+        ).fetchall()
+        if len(available) != total["linked"]:
+            raise InvalidDecision("The candidate has unavailable sources")
 
     def expire(self, *, limit: int = 100) -> int:
         if type(limit) is not int or not 1 <= limit <= 500:
