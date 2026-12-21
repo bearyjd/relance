@@ -32,7 +32,7 @@ def launch_command(image: str, provider: Provider, secret: Path, proxy: Path) ->
         "--interactive",
         "--network=none",
         "--pid=private",
-        "--ipc=private",
+        "--ipc=none",
         "--uts=private",
         "--cgroupns=private",
         "--userns=keep-id:uid=10001,gid=10001",

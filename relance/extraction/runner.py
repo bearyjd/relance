@@ -31,7 +31,6 @@ PODMAN_MOUNTS = {
     "/dev": {"tmpfs"},
     "/dev/mqueue": {"mqueue"},
     "/dev/pts": {"devpts"},
-    "/dev/shm": {"tmpfs"},  # noqa: S108 - inspecting mount metadata only
     "/proc": {"proc"},
     "/sys": {"sysfs"},
     "/sys/fs/cgroup": {"cgroup", "cgroup2"},

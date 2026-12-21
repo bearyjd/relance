@@ -32,7 +32,7 @@ def test_launcher_uses_fixed_container_boundary(
         assert set(argv) >= {
             "--network=none",
             "--pid=private",
-            "--ipc=private",
+            "--ipc=none",
             "--cap-drop=ALL",
             "--user=10001:10001",
             "--timeout=85",
