@@ -95,8 +95,10 @@ participants and `m1`, `m2` for messages) and returns only fields in the wire
 contract. It detects common identifier formats in message text and open-item
 summaries. Its placeholder map stays local to one extraction request. Provider
 integration must validate model output, restore only display text, and check the
-restored field lengths before storage. Correction examples require a typed
-redaction schema before they can be included in cloud requests.
+restored field lengths before storage. Correction examples have bounded action, excerpt, previous and
+corrected fields. The provider redacts detectable private values in every text field and leaves those
+example values out of the restoration map. The examples are loaded only from an enabled conversation
+with matching source IDs whose bodies are still available.
 
 ## Output schema
 

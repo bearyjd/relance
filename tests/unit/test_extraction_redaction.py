@@ -101,3 +101,28 @@ def test_adjacent_date_stays_visible() -> None:
     assert "555" not in outgoing
     assert outgoing.endswith(" 2026-02-03")
     assert redactions.restore_text("summary", outgoing) == text
+
+
+def test_typed_corrections_are_redacted_without_restorable_example_values() -> None:
+    original = request_with_text("Synthetic current message")
+    private = "fixture@example.test"
+    original["examples"] = [
+        {
+            "action": "wrong",
+            "excerpt": f"Ask {private}",
+            "previous": "Save https://example.test/reference",
+            "corrected": "It was a reminder",
+        }
+    ]
+    safe, redactions = redact(original)
+    assert safe["examples"] == [
+        {
+            "action": "wrong",
+            "excerpt": "Ask [redacted example value]",
+            "previous": "Save [redacted example value]",
+            "corrected": "It was a reminder",
+        }
+    ]
+    assert (
+        redactions.restore_text("summary", "[redacted example value]") == "[redacted example value]"
+    )
