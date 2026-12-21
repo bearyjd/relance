@@ -241,3 +241,24 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - The egress relay restricts CONNECT hostnames, rejects nonpublic destinations,
   and connects to a resolved IPv4 address on port 443. The pinned client handles
   TLS certificate verification. The relay leaves the TLS stream opaque.
+
+## Phase 2 draft follow-up
+
+- Search resolves the explicit Compose database hostname under a deadline and connects to one
+  resolved address. Implicit libpq service definitions and multi-address failover are outside the
+  Compose configuration exercised here. Review and required CI passed on the same #47 commit.
+- The window builder can reject a single message whose escaped JSON exceeds the prompt budget.
+  It can conservatively discard more optional content than needed while fitting unused participant
+  aliases. These limits fail closed. The owner and unknown-assignee prompt aliases are distinct.
+  Party-based writers must preserve that distinction when interpreting references.
+- Feedback compares the whole current source set with the original classification manifest and
+  skips legacy items without one. A live classification writer must use minimized revision metadata
+  and maintain its erasure lifecycle. The current excerpt limit is checked after authenticated
+  decryption. A SQL ciphertext limit is a follow-up.
+- The isolated worker uses an independent container lifetime limit. The CLI performs TLS
+  verification through the numeric destination allowlist. Its worker-local proxy may drain until
+  the outer deadline. The host relay closes active sockets before releasing its admission slots.
+
+- The runner cancellation follow-up confirms absence after local Podman has settled. A slow
+  engine can exhaust the cleanup deadline before the final check. The launcher logs unconfirmed
+  cleanup and the worker still has its independent container lifetime limit.
