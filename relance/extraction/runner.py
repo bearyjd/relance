@@ -5,6 +5,7 @@ import json
 import os
 import re
 import signal
+import socket
 import stat
 import sys
 from collections.abc import AsyncIterator
@@ -75,13 +76,19 @@ def require_isolation(*, require_provider_mounts: bool = False) -> None:
         or not scratch_is_memory
         or status.get("NoNewPrivs", "").strip() != "1"
         or status.get("CapBnd", "").strip() != "0000000000000000"
-        or {path.name for path in Path("/sys/class/net").iterdir()} != {"lo"}
+        or {name for _, name in socket.if_nameindex()} != {"lo"}
     ):
         raise RunnerError(
             "The LLM runner requires a hardened non-root container with loopback-only networking"
         )
     if require_provider_mounts and provider_mounts:
         raise RunnerError("The LLM runner requires read-only credential and proxy mounts")
+    if require_provider_mounts and (
+        os.readlink("/proc/self/ns/pid") != os.readlink("/proc/1/ns/pid")
+        or not os.environ.get("RELANCE_HOST_NETNS")
+        or os.readlink("/proc/self/ns/net") == os.environ["RELANCE_HOST_NETNS"]
+    ):
+        raise RunnerError("The LLM runner requires private PID and network namespaces")
 
 
 @asynccontextmanager

@@ -5,7 +5,8 @@ import ipaddress
 import os
 import socket
 import sys
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from .subscription import Provider
@@ -109,23 +110,36 @@ async def tunnel(
         await close(writer)
 
 
-async def serve(provider: Provider, path: Path) -> None:
+@asynccontextmanager
+async def listener(provider: Provider, path: Path) -> AsyncIterator[None]:
     parent = path.parent.stat()
     if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
         raise ValueError("Use a private, owner-only directory for the proxy socket")
-    os.umask(0o077)
+    clients: set[asyncio.Task[None]] = set()
 
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await tunnel(provider, reader, writer)
+    def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.create_task(tunnel(provider, reader, writer))
+        clients.add(task)
+        task.add_done_callback(clients.discard)
 
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(str(path))
+    with socket.socket(socket.AF_UNIX) as bound:
+        bound.bind(str(path))
         try:
-            server = await asyncio.start_unix_server(handle, sock=listener, limit=MAX_HEADER)
+            path.chmod(0o600)
+            server = await asyncio.start_unix_server(handle, sock=bound, limit=MAX_HEADER)
             async with server:
-                await server.serve_forever()
+                yield
         finally:
+            active = tuple(clients)
+            for task in active:
+                task.cancel()
+            await asyncio.gather(*active, return_exceptions=True)
             path.unlink(missing_ok=True)
+
+
+async def serve(provider: Provider, path: Path) -> None:
+    async with listener(provider, path):
+        await asyncio.Event().wait()
 
 
 def main() -> int:
