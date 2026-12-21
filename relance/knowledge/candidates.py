@@ -183,12 +183,30 @@ class CandidateStore:
         connection: psycopg.Connection[DictRow], conversation: UUID, candidate: UUID
     ) -> None:
         total = connection.execute(
-            "SELECT count(*) AS linked FROM knowledge.candidate_source_privacy "
-            "WHERE candidate_id = %s",
-            (candidate,),
+            """
+            SELECT count(*) FILTER (WHERE proof.source_version_set) AS linked,
+                   count(*) FILTER (
+                       WHERE source.body_enc IS NULL
+                          OR (citation.message_id IS NOT NULL
+                              AND proof.source_version_set IS DISTINCT FROM true)
+                   ) AS unavailable
+              FROM knowledge.candidate_source_privacy history
+              LEFT JOIN knowledge.candidate_dependencies proof
+                ON proof.candidate_id = history.candidate_id
+               AND proof.message_id = history.message_id
+              LEFT JOIN knowledge.candidate_sources citation
+                ON citation.candidate_id = history.candidate_id
+               AND citation.message_id = history.message_id
+              LEFT JOIN ingest.messages source
+                ON source.id = history.message_id AND source.conversation_id = %s
+             WHERE history.candidate_id = %s
+            """,
+            (conversation, candidate),
         ).fetchone()
         if total is None or not total["linked"]:
             raise InvalidDecision("The candidate has no available sources")
+        if total["unavailable"]:
+            raise InvalidDecision("The candidate has unavailable sources")
         available = connection.execute(
             """
             SELECT source.id

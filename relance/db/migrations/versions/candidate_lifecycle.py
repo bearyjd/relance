@@ -8,6 +8,27 @@ down_revision = "0010"
 
 def upgrade() -> None:
     op.execute("""
+        ALTER TABLE ingest.conversations
+            ADD COLUMN knowledge_generation bigint NOT NULL DEFAULT 1
+    """)
+    op.execute("""
+        CREATE FUNCTION ingest.advance_knowledge_generation() RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+        BEGIN
+            NEW.knowledge_generation := OLD.knowledge_generation;
+            IF (NEW.enabled, NEW.knowledge_enabled, NEW.channel, NEW.type)
+               IS DISTINCT FROM (OLD.enabled, OLD.knowledge_enabled, OLD.channel, OLD.type) THEN
+                NEW.knowledge_generation := OLD.knowledge_generation + 1;
+            END IF;
+            RETURN NEW;
+        END;
+        $$
+    """)
+    op.execute("""
+        CREATE TRIGGER knowledge_generation BEFORE UPDATE ON ingest.conversations
+        FOR EACH ROW EXECUTE FUNCTION ingest.advance_knowledge_generation()
+    """)
+    op.execute("""
         ALTER TABLE knowledge.candidates
             ADD COLUMN updated_at timestamptz,
             ADD COLUMN original_subject text,

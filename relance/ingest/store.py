@@ -579,13 +579,15 @@ class IngestStore:
         with self._connect() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             scope = connection.execute(
-                "SELECT channel, type, knowledge_enabled, statement_timestamp() AS captured_at "
+                "SELECT channel, type, knowledge_enabled, knowledge_generation, "
+                "statement_timestamp() AS captured_at "
                 "FROM ingest.conversations WHERE id = %s AND enabled",
                 (conversation,),
             ).fetchone()
             if scope is None:
                 return None
             captured_at = scope.pop("captured_at")
+            generation = scope.pop("knowledge_generation")
             fresh = connection.execute(
                 sql.SQL(
                     "SELECT {} FROM ingest.messages WHERE conversation_id = %s "
@@ -628,6 +630,7 @@ class IngestStore:
             return {
                 "conversation_id": conversation,
                 "captured_at": captured_at,
+                "knowledge_generation": generation,
                 "policy": scope,
                 "messages": messages,
                 "quote_targets": quote_targets,

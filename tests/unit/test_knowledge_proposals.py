@@ -1,6 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import psycopg
@@ -10,9 +10,8 @@ from relance.extraction.fake import FakeLLM
 from relance.extraction.output import validate_output
 from relance.extraction.provider import ExtractionInput, LLMProvider
 from relance.extraction.reader import ConversationPolicy, IngestReader, Message, Snapshot
-from relance.extraction.window import SourceVersion, Window
 from relance.knowledge import proposals
-from relance.knowledge.proposals import StaleKnowledgeSources
+from relance.knowledge.proposals import SourceRevision, StaleKnowledgeSources
 
 
 def fetch_one(value: object) -> MagicMock:
@@ -63,17 +62,10 @@ def test_staged_candidate_writes_versions_and_always_checks_current_consent(
         "quote_author_key": None,
         "quote_ts_ms": None,
     }
-    window = Window(
-        scope,
-        frozenset({"m1"}),
-        request,
-        {"m1": SourceVersion(message, None, None, None, None)},
-        {},
-        {},
-    )
+    versions = {"m1": SourceRevision(message, None, None, None)}
     candidates = validate_output(output, request, crm_enabled=False).knowledge
     current = fetch_one({"transaction_isolation": "read committed"})
-    enabled = fetch_one({"enabled": True})
+    enabled = fetch_one({"knowledge_generation": 1})
     connection.execute.side_effect = [
         current,
         enabled,
@@ -83,20 +75,20 @@ def test_staged_candidate_writes_versions_and_always_checks_current_consent(
         MagicMock(),
         MagicMock(),
     ]
-    assert proposals._commit("fixture", window, candidates) == 1
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 1
     record_sources = connection.cursor.return_value.__enter__.return_value.executemany
     assert record_sources.call_args.args[1] == [(candidate, message, None, None, None)]
 
     connection.reset_mock()
     connection.execute.side_effect = [current, fetch_one(None)]
     with pytest.raises(StaleKnowledgeSources, match="consent changed"):
-        proposals._commit("fixture", window, candidates)
+        proposals._commit("fixture", scope, 1, versions, candidates)
     assert connection.execute.call_count == 2
 
     connection.reset_mock()
     connection.execute.side_effect = [current, enabled, fetch_all([])]
     with pytest.raises(StaleKnowledgeSources, match="source changed"):
-        proposals._commit("fixture", window, candidates)
+        proposals._commit("fixture", scope, 1, versions, candidates)
     assert connection.execute.call_count == 3
 
 
@@ -107,16 +99,8 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
     manager.__enter__.return_value = connection
     monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: manager)
     scope, source, candidate = uuid4(), uuid4(), uuid4()
-    window = Window(
-        scope,
-        frozenset({"m1"}),
-        request,
-        {"m1": SourceVersion(source, None, None, None, None)},
-        {},
-        {},
-    )
+    versions = {"m1": SourceRevision(source, None, None, None)}
     candidates = validate_output(output, request, crm_enabled=False).knowledge
-    unchanged_deps = MagicMock(rowcount=0)
     row: dict[str, object] = {
         "id": source,
         "edited_at": None,
@@ -125,28 +109,31 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
     }
     opening = [
         fetch_one({"transaction_isolation": "read committed"}),
-        fetch_one({"enabled": True}),
+        fetch_one({"knowledge_generation": 1}),
         fetch_all([row]),
         fetch_one({"id": candidate, "status": "pending"}),
+        fetch_one({"current": True}),
     ]
     connection.execute.side_effect = [
         *opening,
         fetch_all([row]),
         fetch_one({"count": 1}),
-        unchanged_deps,
+        fetch_all([row]),
     ]
-    assert proposals._commit("fixture", window, candidates) == 0
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 0
     connection.cursor.assert_not_called()
     connection.execute.side_effect = [
         *opening,
         fetch_all([]),
         fetch_one({"count": 1}),
-        unchanged_deps,
+        fetch_all([row]),
+        MagicMock(),
+        MagicMock(),
         MagicMock(),
         MagicMock(),
         MagicMock(),
     ]
-    assert proposals._commit("fixture", window, candidates) == 1
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 1
     connection.cursor.assert_called_once()
 
 
@@ -178,6 +165,7 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
         quote_targets={},
         policy=ConversationPolicy(channel="signal", type="direct", knowledge_enabled=True),
         messages=[row],
+        knowledge_generation=2,
     )
     commit = MagicMock(return_value=1)
     monkeypatch.setattr(proposals, "_commit", commit)
@@ -207,7 +195,13 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
     provider.extract.assert_not_called()
 
     reader.snapshot.return_value = captured
-    reader.policy.return_value = None
+    txn = AsyncMock()
+    manager = AsyncMock()
+    manager.__aenter__.return_value = txn
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", AsyncMock(return_value=manager))
+    cursor = AsyncMock()
+    cursor.fetchone.return_value = {"knowledge_generation": 3}
+    txn.execute.return_value = cursor
     with pytest.raises(StaleKnowledgeSources, match="consent changed"):
         asyncio.run(
             proposals.propose(
@@ -221,7 +215,10 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
         )
     provider.extract.assert_not_called()
 
-    reader.policy.return_value = captured.policy
+    cursor.fetchone.return_value = {"knowledge_generation": 2}
+    cursor.fetchall.return_value = [
+        {"id": message, "edited_at": None, "quote_author_key": None, "quote_ts_ms": None}
+    ]
     assert (
         asyncio.run(
             proposals.propose(
@@ -235,7 +232,7 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
         )
         == 1
     )
-    window = commit.call_args.args[1]
-    assert window.request["new"][0]["text"] == source_text
-    assert window.sources["m1"].message_id == message
-    assert window.conversation_id == conversation
+    _, scope, generation, revisions, candidates = commit.call_args.args
+    assert scope == conversation and generation == 2
+    assert revisions["m1"].id == message
+    assert candidates[0].text == source_text

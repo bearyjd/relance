@@ -73,7 +73,7 @@ def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
     stamp = MagicMock()
     stamp.fetchone.return_value = {"checked_at": now}
     linked = MagicMock()
-    linked.fetchone.return_value = {"linked": 1}
+    linked.fetchone.return_value = {"linked": 1, "unavailable": 0}
     available = MagicMock()
     available.fetchall.return_value = []
     candidate.fetchone.return_value["source_redacted"] = False
@@ -119,7 +119,7 @@ def test_candidate_approval_checks_dependencies_before_enqueuing_vault_write() -
             }
         ),
         cursor(one={"checked_at": now}),
-        cursor(one={"linked": 1}),
+        cursor(one={"linked": 1, "unavailable": 0}),
         cursor(many=[{"id": uuid4()}]),
         cursor(),
         cursor(),

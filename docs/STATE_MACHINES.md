@@ -50,3 +50,19 @@ stateDiagram-v2
 - Retention ageing out a body does **not** retract: the sender did not ask for that.
 - `rejected` text is kept 30 days so it is not proposed again.
 - Manual notes (`note <text>`, web) skip the candidate machine.
+
+### Knowledge dispatch and consent
+
+An authenticated ingest snapshot carries the conversation's consent generation. Under the
+conversation lock used by ingest mutations, the knowledge worker verifies that generation
+and the current revision of every model-visible message before passing the prompt to the
+provider. Because the existing provider interface combines transmission and response, this
+path limits the provider call to four seconds while holding that lock. The writer checks
+the same generation and source revisions before storing output. Turning knowledge off
+and on invalidates earlier snapshots. A production dispatcher with a longer response
+budget needs a separate, acknowledged submission boundary.
+
+A refreshed candidate can replace the revisions used for approval. All previously visible
+source IDs remain available to erasure handling, and an erased historical source prevents
+approval before the collector runs. An active rejection takes precedence over a pending
+match. A pending candidate past its review deadline cannot be revived by extraction.

@@ -12,9 +12,24 @@ from psycopg.rows import DictRow, dict_row
 from relance.extraction.output import Knowledge, validate_output
 from relance.extraction.provider import LLMProvider
 from relance.extraction.reader import IngestReader
-from relance.extraction.window import Window, build_window
+from relance.extraction.window import build_window
 
 Connection = psycopg.Connection[DictRow]
+
+
+# The current adapter is one await for both submission and response. Bound the
+# time it can retain the conversation lock. A live dispatcher needs a separate
+# acknowledged submission boundary to use a longer response budget.
+DISPATCH_SECONDS = 4
+CONNECTION_OPTIONS = "-c statement_timeout=5000"
+CONSENT = (
+    "SELECT knowledge_generation FROM ingest.conversations "
+    "WHERE id = %s AND enabled AND knowledge_enabled"
+)
+SOURCES = (
+    "SELECT id, edited_at, quote_author_key, quote_ts_ms FROM ingest.messages "
+    "WHERE conversation_id = %s AND id = ANY(%s) AND body_enc IS NOT NULL"
+)
 
 
 @dataclass(frozen=True)
@@ -45,45 +60,62 @@ async def propose(
     # Knowledge staging uses no item summaries or examples until those sources can supply
     # their own complete privacy lineage.
     window = build_window(snapshot, fresh_ids, [], timezone=timezone)
-    current = await reader.policy(conversation)
-    if current != snapshot.policy:
-        raise StaleKnowledgeSources("Knowledge consent changed")
-    output = await provider.extract(deepcopy(window.request))
-    proposals = validate_output(output, window.request, crm_enabled=False).knowledge
-    if not proposals:
-        return 0
-    return await asyncio.to_thread(_commit, url, window, proposals)
-
-
-def _commit(url: str, window: Window, proposals: list[Knowledge]) -> int:
-    conversation = window.conversation_id
+    if snapshot.knowledge_generation is None:
+        raise StaleKnowledgeSources("Knowledge consent generation is unavailable")
+    generation = snapshot.knowledge_generation
     versions = {
         alias: SourceRevision(src.message_id, src.edited_at, src.quote_author, src.quote_timestamp)
         for alias, src in window.sources.items()
     }
     by_id = {source.id: source for source in versions.values()}
+    async with await psycopg.AsyncConnection.connect(
+        url, row_factory=dict_row, connect_timeout=3, options=CONNECTION_OPTIONS
+    ) as connection:
+        await connection.set_isolation_level(psycopg.IsolationLevel.READ_COMMITTED)
+        scope = await (
+            await connection.execute(CONSENT + " FOR NO KEY UPDATE", (conversation,))
+        ).fetchone()
+        _check_consent(scope, generation)
+        actual = await (await connection.execute(SOURCES, (conversation, list(by_id)))).fetchall()
+        _check_sources(actual, by_id)
+        async with asyncio.timeout(DISPATCH_SECONDS):
+            output = await provider.extract(deepcopy(window.request))
+    proposals = validate_output(output, window.request, crm_enabled=False).knowledge
+    if not proposals:
+        return 0
+    return await asyncio.to_thread(_commit, url, conversation, generation, versions, proposals)
+
+
+def _check_consent(scope: DictRow | None, generation: int) -> None:
+    if scope is None or scope["knowledge_generation"] != generation:
+        raise StaleKnowledgeSources("Knowledge consent changed")
+
+
+def _check_sources(actual: list[DictRow], expected: dict[UUID, SourceRevision]) -> None:
+    if len(actual) != len(expected) or any(
+        expected.get(row["id"]) != SourceRevision(**row) for row in actual
+    ):
+        raise StaleKnowledgeSources("A knowledge extraction source changed")
+
+
+def _commit(
+    url: str,
+    conversation: UUID,
+    generation: int,
+    versions: dict[str, SourceRevision],
+    proposals: list[Knowledge],
+) -> int:
+    by_id = {source.id: source for source in versions.values()}
     with psycopg.connect(
-        url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
+        url, row_factory=dict_row, connect_timeout=3, options=CONNECTION_OPTIONS
     ) as connection:
         isolation = connection.execute("SHOW transaction_isolation").fetchone()
         if isolation is None or isolation["transaction_isolation"] != "read committed":
             raise StaleKnowledgeSources("Knowledge storage requires read committed isolation")
-        enabled = connection.execute(
-            "SELECT 1 FROM ingest.conversations WHERE id = %s "
-            "AND enabled AND knowledge_enabled FOR UPDATE",
-            (conversation,),
-        ).fetchone()
-        if enabled is None:
-            raise StaleKnowledgeSources("Knowledge consent changed")
-        actual = connection.execute(
-            "SELECT id, edited_at, quote_author_key, quote_ts_ms FROM ingest.messages "
-            "WHERE conversation_id = %s AND id = ANY(%s) AND body_enc IS NOT NULL",
-            (conversation, list(by_id)),
-        ).fetchall()
-        if len(actual) != len(by_id) or any(
-            by_id[row["id"]] != SourceRevision(**row) for row in actual
-        ):
-            raise StaleKnowledgeSources("A knowledge extraction source changed")
+        enabled = connection.execute(CONSENT + " FOR UPDATE", (conversation,)).fetchone()
+        _check_consent(enabled, generation)
+        actual = connection.execute(SOURCES, (conversation, list(by_id))).fetchall()
+        _check_sources(actual, by_id)
         return sum(
             _stage(
                 connection,
@@ -119,6 +151,8 @@ def _stage(
                AND ((existing.original_subject = %s AND existing.original_body = %s)
                     OR (existing.subject = %s AND existing.body = %s)))
              OR (existing.status IN ('pending', 'approved')
+               AND (existing.status <> 'pending'
+                    OR existing.updated_at > clock_timestamp() - interval '30 days')
                AND existing.original_subject IS NOT NULL
                AND existing.subject = %s
                AND existing.body = %s AND EXISTS (
@@ -126,14 +160,21 @@ def _stage(
                   WHERE link.candidate_id = existing.id AND link.message_id = ANY(%s)
                ))
            )
-         ORDER BY existing.created_at, existing.id LIMIT 1 FOR UPDATE OF existing
+         ORDER BY (existing.status = 'rejected') DESC, existing.created_at, existing.id
+         LIMIT 1 FOR UPDATE OF existing
         """,
         (conversation, proposal.kind, subject, body, subject, body, subject, body, ids),
     ).fetchone()
     if existing is not None:
         if existing["status"] != "pending":
             return False
-        return _refresh(connection, existing["id"], sources, dependencies)
+        freshness = connection.execute(
+            "SELECT updated_at > clock_timestamp() - interval '30 days' AS current "
+            "FROM knowledge.candidates WHERE id = %s",
+            (existing["id"],),
+        ).fetchone()
+        if freshness is not None and freshness["current"]:
+            return _refresh(connection, existing["id"], sources, dependencies)
     created = connection.execute(
         """
         INSERT INTO knowledge.candidates
@@ -172,14 +213,26 @@ def _refresh(
         "SELECT count(*) AS count FROM knowledge.candidate_sources WHERE candidate_id = %s",
         (candidate,),
     ).fetchone()
-    added = _save_dependencies(connection, candidate, dependencies)
+    current = connection.execute(
+        "SELECT message_id AS id, source_edited_at AS edited_at, "
+        "source_quote_author_key AS quote_author_key, source_quote_ts_ms AS quote_ts_ms "
+        "FROM knowledge.candidate_dependencies WHERE candidate_id = %s AND source_version_set",
+        (candidate,),
+    ).fetchall()
     if (
-        not added
-        and total is not None
+        total is not None
         and total["count"] == len(sources)
         and {SourceRevision(**row) for row in linked} == set(sources)
+        and {SourceRevision(**row) for row in current} == set(dependencies)
     ):
         return False
+    connection.execute(
+        "UPDATE knowledge.candidate_dependencies SET source_version_set = false, "
+        "source_edited_at = NULL, source_quote_author_key = NULL, source_quote_ts_ms = NULL "
+        "WHERE candidate_id = %s AND source_version_set",
+        (candidate,),
+    )
+    _save_dependencies(connection, candidate, dependencies)
     connection.execute(
         "DELETE FROM knowledge.candidate_sources WHERE candidate_id = %s", (candidate,)
     )
@@ -228,7 +281,11 @@ def _save_dependencies(
         SELECT %s, dep.message_id, true, dep.edited_at, dep.quote_author, dep.quote_at
           FROM unnest(%s::uuid[], %s::timestamptz[], %s::text[], %s::bigint[])
                AS dep(message_id, edited_at, quote_author, quote_at)
-        ON CONFLICT (candidate_id, message_id) DO NOTHING
+        ON CONFLICT (candidate_id, message_id) DO UPDATE SET
+            source_version_set = true,
+            source_edited_at = EXCLUDED.source_edited_at,
+            source_quote_author_key = EXCLUDED.source_quote_author_key,
+            source_quote_ts_ms = EXCLUDED.source_quote_ts_ms
         """,
         (
             candidate,
