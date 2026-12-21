@@ -73,9 +73,13 @@ async def relay(
 
 async def close(writer: asyncio.StreamWriter) -> None:
     writer.close()
-    with suppress(OSError, TimeoutError):
+    try:
         async with asyncio.timeout(1):
             await writer.wait_closed()
+    except (OSError, TimeoutError, asyncio.CancelledError) as error:
+        writer.transport.abort()
+        if isinstance(error, asyncio.CancelledError):
+            raise
 
 
 async def tunnel(
@@ -120,6 +124,7 @@ async def listener(provider: Provider, path: Path) -> AsyncIterator[None]:
     if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
         raise ValueError("Use a private, owner-only directory for the proxy socket")
     clients: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
+    stopping = False
 
     def finished(task: asyncio.Task[None]) -> None:
         del clients[task]
@@ -128,7 +133,10 @@ async def listener(provider: Provider, path: Path) -> AsyncIterator[None]:
             task.exception()
 
     def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if len(clients) >= MAX_CONNECTIONS_PER_RUN or not _process_slots.acquire(blocking=False):
+        if stopping or len(clients) >= MAX_CONNECTIONS_PER_RUN:
+            writer.transport.abort()
+            return
+        if not _process_slots.acquire(blocking=False):
             writer.transport.abort()
             return
         task = asyncio.create_task(tunnel(provider, reader, writer))
@@ -145,6 +153,7 @@ async def listener(provider: Provider, path: Path) -> AsyncIterator[None]:
             try:
                 yield
             finally:
+                stopping = True
                 server.close()
                 active = tuple(clients.items())
                 for task, writer in active:

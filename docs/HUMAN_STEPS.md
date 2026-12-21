@@ -144,7 +144,7 @@ provider credentials.
 
 ```sh
 podman build -f Containerfile.llm -t localhost/relance-llm:dev .
-podman run --rm --network none --log-driver none --read-only \
+podman run --rm --network none --ipc none --log-driver none --read-only \
   --read-only-tmpfs=false --cap-drop ALL \
   --security-opt no-new-privileges \
   --tmpfs /run/relance-llm:rw,nodev,nosuid,noexec,mode=1777,size=64m \

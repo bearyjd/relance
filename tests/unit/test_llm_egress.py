@@ -2,7 +2,7 @@ import asyncio
 import socket
 from pathlib import Path
 from threading import BoundedSemaphore
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -161,3 +161,20 @@ def test_listener_shuts_down_with_a_client_still_connected(
             assert not path.exists()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, OSError, asyncio.CancelledError])
+def test_relay_aborts_a_transport_when_graceful_close_fails(failure: type[BaseException]) -> None:
+    writer = MagicMock()
+    writer.wait_closed = AsyncMock(side_effect=failure)
+
+    async def exercise() -> None:
+        if failure is asyncio.CancelledError:
+            with pytest.raises(asyncio.CancelledError):
+                await egress.close(writer)
+        else:
+            await egress.close(writer)
+
+    asyncio.run(exercise())
+    writer.close.assert_called_once()
+    writer.transport.abort.assert_called_once()
