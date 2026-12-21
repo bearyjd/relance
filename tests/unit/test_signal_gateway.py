@@ -1,0 +1,492 @@
+"""Exercise gateway HTTP authorization and the actual shaped Unix-socket traffic."""
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from unittest.mock import MagicMock
+from uuid import UUID
+
+import httpx2
+import pytest
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Scope
+
+from relance.relay.gateway.app import MAX_BODY, GatewayTokens, create_app, from_env
+from relance.relay.gateway.signal import (
+    Json,
+    SignalAdapter,
+    SignalConnection,
+    SignalUnavailable,
+    classify,
+)
+
+OWNER = UUID("00000000-0000-4000-8000-000000000001")
+OTHER = "00000000-0000-4000-8000-000000000002"
+TOKENS = GatewayTokens("example-ingest-" * 3, "example-self-" * 3, "example-send-" * 3)
+
+
+def authorization(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+@asynccontextmanager
+async def daemon(
+    path: Path, *, mode: str = "normal", closed: asyncio.Event | None = None
+) -> AsyncIterator[list[Json]]:
+    calls: list[Json] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def write(**fields: object) -> None:
+            writer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
+            await writer.drain()
+
+        try:
+            while line := await reader.readline():
+                frame = json.loads(line)
+                calls.append(frame)
+                request_id = frame["id"]
+                method = frame["method"]
+                if method == "listAccounts" and mode == "bad-frame":
+                    writer.write(b"wrong frame with private fixture label\n")
+                    await writer.drain()
+                    return
+                result: object = None
+                if method == "listAccounts":
+                    result = [{"aci": str(OWNER), "number": None}]
+                    if mode == "second-account":
+                        result.append({"aci": OTHER, "number": None})
+                elif method == "listContacts":
+                    result = [{"uuid": OTHER, "name": "Synthetic contact", "privateNote": "omit"}]
+                elif method == "listGroups":
+                    result = [{"id": "synthetic-group", "name": "Synthetic group"}]
+                elif method == "send":
+                    if mode == "send-error":
+                        await write(id=request_id, error={"code": -1, "message": "private fixture"})
+                        continue
+                    result = {
+                        "timestamp": 123,
+                        "results": [
+                            {
+                                "type": "SUCCESS",
+                                "recipientAddress": {"uuid": str(OWNER)},
+                            }
+                        ],
+                    }
+                elif method == "subscribeReceive":
+                    result = 0
+                    if mode == "silent":
+                        await write(id=request_id, result=result)
+                        continue
+                    # The self envelope may arrive before the subscription response.
+                    await write(
+                        method="receive",
+                        params={
+                            "subscription": 0,
+                            "result": {
+                                "account": str(OWNER),
+                                "envelope": {
+                                    "sourceUuid": str(OWNER),
+                                    "dataMessage": {"message": "Example self", "timestamp": 123},
+                                },
+                            },
+                        },
+                    )
+                elif method == "unsubscribeReceive":
+                    result = {}
+                await write(id=request_id, result=result)
+                if method == "subscribeReceive":
+                    await write(
+                        method="receive",
+                        params={
+                            "subscription": 0,
+                            "result": {
+                                "account": str(OWNER),
+                                "envelope": {
+                                    "sourceUuid": OTHER,
+                                    "dataMessage": {"message": "Example direct", "timestamp": 124},
+                                },
+                            },
+                        },
+                    )
+                    await write(
+                        method="receive",
+                        params={
+                            "subscription": 0,
+                            "result": {
+                                "account": str(OWNER),
+                                "exception": {"message": "private fixture"},
+                            },
+                        },
+                    )
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+            if closed is not None:
+                closed.set()
+
+    server = await asyncio.start_unix_server(handle, path=path)
+    async with server:
+        yield calls
+
+
+def test_http_gateway(tmp_path: Path) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path) as calls:
+            app = create_app(SignalAdapter(path, OWNER, notify_self=True), TOKENS)
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app),
+                base_url="http://gateway",
+            ) as client:
+                ingest = authorization(TOKENS.ingest)
+                send = authorization(TOKENS.send)
+                own = authorization(TOKENS.self_stream)
+                assert (
+                    await client.post("/self-message", json={"text": "Example"})
+                ).status_code == 401
+                messages = [{"text": "Example", "recipient": OTHER}, {"text": 1}, {"text": ""}]
+                for payload in messages:
+                    response = await client.post("/self-message", json=payload, headers=send)
+                    assert response.status_code == 422
+                    assert "Example" not in response.text
+                response = await client.post(
+                    "/self-message", content=b"a" * (MAX_BODY + 1), headers=send
+                )
+                assert response.status_code == 413
+                for route, right_token in (
+                    ("/events/self", TOKENS.self_stream),
+                    ("/events/ingest", TOKENS.ingest),
+                    ("/conversations", TOKENS.ingest),
+                ):
+                    for token in {TOKENS.ingest, TOKENS.self_stream, TOKENS.send} - {right_token}:
+                        assert (
+                            await client.get(route, headers=authorization(token))
+                        ).status_code == 401
+                for token in (TOKENS.ingest, TOKENS.self_stream):
+                    denied = await client.post(
+                        "/self-message", headers=authorization(token), json={"text": "Example"}
+                    )
+                    assert denied.status_code == 401
+                duplicate = await client.post(
+                    "/self-message",
+                    content=b'{"text":"A","text":"B"}',
+                    headers=send,
+                )
+                assert duplicate.status_code == 422
+                assert not calls
+                text = '{"groupId":"example","recipient":["example"]}'
+                valid = await client.post("/self-message", json={"text": text}, headers=send)
+                assert valid.json() == {"timestamp": 123}
+                assert calls[-1]["params"] == {
+                    "noteToSelf": True,
+                    "notifySelf": True,
+                    "message": text,
+                }
+                response = await client.get("/conversations", headers=ingest)
+                assert response.json() == [
+                    {"id": OTHER, "type": "direct", "name": "Synthetic contact"},
+                    {"id": "synthetic-group", "type": "group", "name": "Synthetic group"},
+                ]
+                daemon_calls = len(calls)
+                self_task = asyncio.create_task(client.get("/events/self", headers=own))
+                await asyncio.sleep(0)
+                try:
+                    # A second request sees the registered stream without opening Signal.
+                    for _ in range(20):
+                        with suppress(TimeoutError):
+                            async with asyncio.timeout(0.02):
+                                duplicate = await client.get("/events/self", headers=own)
+                                if duplicate.status_code == 409:
+                                    break
+                    else:
+                        pytest.fail("Self stream never registered")
+                    assert len(calls) == daemon_calls
+                    ingest_result = await client.get("/events/ingest", headers=ingest)
+                    self_result = await asyncio.wait_for(self_task, 1)
+                    for response, source in ((self_result, str(OWNER)), (ingest_result, OTHER)):
+                        assert response.headers["cache-control"] == "no-store"
+                        rows = response.text.splitlines()
+                        assert len(rows) == 1 and json.loads(rows[0])["sourceUuid"] == source
+                    assert [call["method"] for call in calls[daemon_calls:]] == [
+                        "listAccounts",
+                        "subscribeReceive",
+                        "unsubscribeReceive",
+                    ]
+                finally:
+                    self_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await self_task
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["second-account", "bad-frame", "send-error"])
+def test_gateway_does_not_disclose_rpc_errors(tmp_path: Path, mode: str) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, mode=mode) as calls:
+            client = SignalAdapter(path, OWNER)
+            with pytest.raises(SignalUnavailable) as error:
+                await client.send_self("Synthetic private body")
+            assert "private" not in str(error.value).lower()
+            if mode != "send-error":
+                assert [call["method"] for call in calls] == ["listAccounts"]
+
+    asyncio.run(run())
+
+
+def test_unavailable_gateway_returns_fixed_response(tmp_path: Path) -> None:
+    async def run() -> None:
+        app = create_app(SignalAdapter(tmp_path / "absent", OWNER), TOKENS)
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://gateway",
+        ) as client:
+            response = await client.post(
+                "/self-message",
+                json={"text": "Private synthetic"},
+                headers=authorization(TOKENS.send),
+            )
+            assert response.status_code == 503
+            assert response.json() == {"detail": "Signal unavailable"}
+            result = await client.get("/conversations", headers=authorization(TOKENS.ingest))
+            assert result.status_code == 503
+
+    asyncio.run(run())
+
+
+def test_http_disconnect_closes_real_unix_connection(tmp_path: Path) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        closed = asyncio.Event()
+        async with daemon(path, closed=closed) as calls:
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            scope: Scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "method": "GET",
+                "path": "/events/ingest",
+                "headers": [
+                    (b"authorization", f"Bearer {TOKENS.ingest}".encode()),
+                ],
+                "query_string": b"",
+                "scheme": "http",
+                "root_path": "",
+            }
+
+            async def receive() -> Message:
+                await asyncio.Event().wait()
+                raise AssertionError("Unexpected wakeup")
+
+            async def send(message: Message) -> None:
+                if message["type"] == "http.response.body" and message.get("body"):
+                    raise OSError("Synthetic disconnect")
+
+            with pytest.raises(ClientDisconnect):
+                await app(scope, receive, send)
+            await asyncio.wait_for(closed.wait(), 1)
+            assert [call["method"] for call in calls] == [
+                "listAccounts",
+                "subscribeReceive",
+                "unsubscribeReceive",
+            ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["ingest", "self"])
+def test_idle_disconnect_releases_stream(tmp_path: Path, kind: str) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        closed = asyncio.Event()
+        disconnect = asyncio.Event()
+        started = asyncio.Event()
+        async with daemon(path, mode="silent", closed=closed) as calls:
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            token = TOKENS.ingest if kind == "ingest" else TOKENS.self_stream
+            scope: Scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "method": "GET",
+                "path": f"/events/{kind}",
+                "headers": [(b"authorization", f"Bearer {token}".encode())],
+                "query_string": b"",
+                "scheme": "http",
+                "root_path": "",
+            }
+
+            async def receive() -> Message:
+                await disconnect.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    assert message["status"] == 200
+                    started.set()
+
+            first = asyncio.create_task(app(scope, receive, send))
+            await asyncio.wait_for(started.wait(), 1)
+            if kind == "ingest":
+                async with asyncio.timeout(1):
+                    while not any(call["method"] == "subscribeReceive" for call in calls):
+                        await asyncio.sleep(0.001)
+            else:
+                assert not calls
+            disconnect.set()
+            await asyncio.wait_for(first, 1)
+            if kind == "ingest":
+                await asyncio.wait_for(closed.wait(), 1)
+            # Even an immediate disconnect must leave the slot available to a new request.
+            started.clear()
+            await asyncio.wait_for(app(scope, receive, send), 1)
+            assert started.is_set()
+
+    asyncio.run(run())
+
+
+def test_classifier_uses_protocol_identity() -> None:
+    owner = str(OWNER)
+    assert (
+        classify(
+            {
+                "sourceUuid": owner,
+                "syncMessage": {
+                    "sentMessage": {"destinationUuid": owner, "timestamp": 1, "message": "Example"},
+                },
+            },
+            owner,
+            {owner},
+        )
+        or (None, {})
+    )[0] == "self"
+    assert (
+        classify(
+            {
+                "sourceUuid": owner,
+                "syncMessage": {
+                    "sentMessage": {"destinationUuid": OTHER, "timestamp": 1},
+                },
+            },
+            owner,
+            {owner},
+        )
+        or (None, {})
+    )[0] == "ingest"
+    assert (
+        classify(
+            {
+                "sourceUuid": owner,
+                "dataMessage": {
+                    "timestamp": 1,
+                    "groupInfo": {"groupId": "example"},
+                },
+            },
+            owner,
+            {owner},
+        )
+        or (None, {})
+    )[0] == "ingest"
+    for invalid in (
+        {"sourceUuid": owner, "dataMessage": {"timestamp": 1}, "editMessage": {}},
+        {"sourceUuid": owner, "dataMessage": {"timestamp": 1, "destinationUuid": OTHER}},
+        {"sourceUuid": OTHER, "dataMessage": {"timestamp": 1, "destinationUuid": owner}},
+        {"sourceUuid": owner, "syncMessage": {"sentMessage": {"timestamp": 1}}},
+        {
+            "sourceUuid": owner,
+            "syncMessage": {
+                "sentMessage": {
+                    "timestamp": 1,
+                    "destinationUuid": OTHER,
+                    "destination": owner,
+                }
+            },
+        },
+        {
+            "sourceUuid": OTHER,
+            "syncMessage": {
+                "sentMessage": {
+                    "timestamp": 1,
+                    "destinationUuid": owner,
+                }
+            },
+        },
+    ):
+        assert classify(invalid, owner, {owner}) is None
+
+
+def test_gateway_factory_loads_separate_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RELANCE_SIGNAL_SOCKET", str(tmp_path / "owner.sock"))
+    monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", str(OWNER))
+    for name, token in (
+        ("INGEST", TOKENS.ingest),
+        ("SELF", TOKENS.self_stream),
+        ("SEND", TOKENS.send),
+    ):
+        file = tmp_path / name
+        file.write_text(token + "\n")
+        monkeypatch.setenv(f"RELANCE_GATEWAY_{name}_TOKEN_FILE", str(file))
+    assert from_env().openapi_url is None
+    monkeypatch.setenv("RELANCE_SIGNAL_NOTIFY_SELF", "perhaps")
+    with pytest.raises(ValueError, match="must be true or false"):
+        from_env()
+    with pytest.raises(ValueError, match="distinct"):
+        GatewayTokens(TOKENS.ingest, TOKENS.ingest, TOKENS.send)
+
+
+@pytest.mark.parametrize(
+    "value", [b'{"name":"A","name":"B"}', b'{"number":NaN}', b'{"number":1e999}']
+)
+def test_socket_reader_rejects_invalid_json_values(value: bytes) -> None:
+    async def run() -> None:
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"jsonrpc":"2.0","result":' + value + b"}\n")
+        reader.feed_eof()
+        connection = SignalConnection(reader, MagicMock())
+        with pytest.raises(SignalUnavailable, match="invalid frame"):
+            await connection._read()
+
+    asyncio.run(run())
+
+
+def test_routing_aliases_and_self_metadata_are_validated() -> None:
+    owner = str(OWNER)
+    for addresses in (
+        {"destinationUuid": OTHER, "destination": "unrelated"},
+        {"destinationUuid": OTHER, "destinationNumber": {}},
+        {
+            "destinationUuid": OTHER,
+            "destinationNumber": "+12025550101",
+            "destination": "+12025550102",
+        },
+        {"destinationUuid": False, "groupInfo": {"groupId": "fixture"}},
+    ):
+        envelope = {
+            "sourceUuid": owner,
+            "syncMessage": {"sentMessage": {"timestamp": 1, "message": "Fixture", **addresses}},
+        }
+        assert classify(envelope, owner, {owner}) is None
+
+    envelope = {
+        "sourceUuid": owner,
+        "sourceDevice": {},
+        "dataMessage": {
+            "timestamp": 1,
+            "message": "Fixture",
+            "quote": {"id": True, "authorUuid": {}},
+        },
+    }
+    assert classify({**envelope, "sourceNumber": 1}, owner, {owner}) is None
+    assert classify(envelope, owner, {owner}) == (
+        "self",
+        {
+            "sourceUuid": owner,
+            "sourceDevice": None,
+            "timestamp": 1,
+            "dataMessage": {"timestamp": 1, "message": "Fixture"},
+        },
+    )

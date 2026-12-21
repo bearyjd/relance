@@ -58,9 +58,33 @@ parameter is supplied and accepts only the self-addressed form of `send`.
 
 `uv run pytest tests/integration/test_signal_contract.py` runs against local
 simulator processes even if `SIGNAL_CLI_SOCKET` is already set. After linking,
-the owner can point that variable at the single-account daemon socket and run
+the owner can point that variable at a daemon socket with one linked account and run
 `uv run python tests/integration/test_signal_contract.py --live`. The live check
 reads the version and verifies contact and group response shapes without sending
 messages, subscribing, or saving returned content. An empty list verifies the
 list response type alone. Delivery of
 real messages and notifications still requires the linked-device runbook.
+
+
+## Gateway service
+
+The gateway expects a dedicated signal-cli data directory with exactly one
+linked account. Run the daemon without the account-selector flag so
+`listAccounts` is available. The gateway confirms its sole account matches
+`RELANCE_SIGNAL_OWNER_ACI` before receiving or sending. The daemon command
+and socket mount will be in the link runbook.
+
+Start the private HTTP service using the factory
+`uvicorn relance.relay.gateway.app:from_env --factory --no-access-log`.
+The factory reads `RELANCE_SIGNAL_SOCKET` and three separate bearer tokens
+from files named by `RELANCE_GATEWAY_INGEST_TOKEN_FILE`,
+`RELANCE_GATEWAY_SELF_TOKEN_FILE`, and `RELANCE_GATEWAY_SEND_TOKEN_FILE`.
+Use generated tokens of at least 32 characters. Set
+`RELANCE_SIGNAL_NOTIFY_SELF=true` to request normal self notification.
+
+The ingest token enables `GET /conversations` and `GET /events/ingest`. The
+self token enables `GET /events/self`. Only the ingest stream starts a daemon
+subscription. It forwards self messages to the separate in-memory stream.
+Sources are classified by account and envelope identity. A disconnected or slow
+self consumer may miss queued self messages. The send token enables
+`POST /self-message` with a JSON object containing only `text`.

@@ -1,7 +1,6 @@
 """Persist gateway events only while PostgreSQL is available."""
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from uuid import UUID
@@ -10,6 +9,7 @@ import httpx2
 import psycopg
 
 from relance.db.fields import InvalidProtectedField
+from relance.json_wire import decode_wire
 
 from .envelope import Json
 from .store import IngestStore
@@ -22,15 +22,6 @@ class IngestUnavailable(RuntimeError):
     """The source connection or database is temporarily unavailable."""
 
 
-def unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    values: dict[str, object] = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("Duplicate gateway object key")
-        values[key] = value
-    return values
-
-
 async def stream_frames(response: httpx2.Response) -> AsyncIterator[Json]:
     pending = bytearray()
     async for chunk in response.aiter_bytes():
@@ -39,7 +30,7 @@ async def stream_frames(response: httpx2.Response) -> AsyncIterator[Json]:
             if end > MAX_FRAME:
                 raise IngestUnavailable("Gateway frame exceeded its size limit")
             try:
-                frame = json.loads(pending[:end].decode("utf-8"), object_pairs_hook=unique_keys)
+                frame = decode_wire(pending[:end])
             except (ValueError, RecursionError):
                 raise IngestUnavailable("Gateway stream contained an invalid record") from None
             del pending[: end + 1]
