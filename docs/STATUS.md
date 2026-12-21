@@ -4,8 +4,8 @@
 
 The 21 December 2026 run started at 02:19 UTC with an eight-hour deadline at 10:19 UTC.
 Paseo heartbeat `8b3246b9` was set for 20-minute checks through the deadline. The host passed
-preflight and all application tests used synthetic data. Fourteen Phase 2 PRs merged. Each passed
-defensive review and all GitHub-required checks on the same head. The provider sandbox used
+preflight and all application tests used synthetic data. Fourteen Phase 2 PRs merged during the
+run. PR #29 merged earlier at 02:16 UTC and was the starting point. The provider sandbox used
 fictional credentials and an offline relay. Live provider dispatch and the production extraction
 writer remain disabled.
 
@@ -39,8 +39,37 @@ production writer still needs current-consent checks, verified input provenance 
 atomic acknowledgement with its derivative writes. Further review rounds on the blocked PRs need
 the owner's authorization before they continue. End-to-end extraction smoke, automatic resolution
 and correction use in subsequent prompts depend on that work. The eval check publishes an artifact.
-Automated PR comments for eval are still pending. All independent Phase 2 work identified in
-this run is complete. The heartbeat remains scheduled through the eight-hour deadline.
+Automated PR comments for eval are still pending. The remaining Phase 2 work has dependency and review blockers. The heartbeat remains scheduled through the eight-hour deadline.
+
+
+The merge rule remains in force. Merge only when defensive review passes and all GitHub-required
+checks pass on the same current PR commit. Check both again before merging if the head changes.
+This handoff follows the same rule, with GitHub CI running after the reviewed commit is published.
+
+### Overnight merges and reviewed heads
+
+For each PR below, the passing review SHA matches GitHub's recorded PR head. The run checked
+the required CI before each merge. The pull request records the final review and GitHub retains
+the check results.
+
+| PR | Reviewed head | Squash commit |
+|---|---|---|
+| [#31](https://github.com/bearyjd/relance/pull/31) | `189aded404` | `6ec1992745` |
+| [#32](https://github.com/bearyjd/relance/pull/32) | `623bd8795f` | `aaa97b05fa` |
+| [#33](https://github.com/bearyjd/relance/pull/33) | `3036e10010` | `613a7b5340` |
+| [#34](https://github.com/bearyjd/relance/pull/34) | `89021b69ef` | `ad43427095` |
+| [#35](https://github.com/bearyjd/relance/pull/35) | `39638fdebe` | `bdfabaed28` |
+| [#37](https://github.com/bearyjd/relance/pull/37) | `e998bc34e2` | `5bd1bf1b1d` |
+| [#38](https://github.com/bearyjd/relance/pull/38) | `d61704c045` | `e8ddb1f74c` |
+| [#39](https://github.com/bearyjd/relance/pull/39) | `73098d2b4a` | `19ff7fc133` |
+| [#41](https://github.com/bearyjd/relance/pull/41) | `ed47283540` | `a3c12a4015` |
+| [#42](https://github.com/bearyjd/relance/pull/42) | `5130265322` | `368f1d5926` |
+| [#43](https://github.com/bearyjd/relance/pull/43) | `b530f2ecd1` | `b398cc0458` |
+| [#45](https://github.com/bearyjd/relance/pull/45) | `80fbd7b2ba` | `8d9d128b32` |
+| [#46](https://github.com/bearyjd/relance/pull/46) | `88633d9511` | `3ad826f474` |
+| [#48](https://github.com/bearyjd/relance/pull/48) | `1a73d10e42` | `b1846140dd` |
+
+## Project status
 
 | Item | State |
 |---|---|
@@ -55,7 +84,7 @@ this run is complete. The heartbeat remains scheduled through the eight-hour dea
 | P1 PR 8, Signal identity | merged (#25); encrypted number observations, merge and undo verified |
 | P1 PR 9, browser | merged (#26); owner authentication and settings tested against synthetic input and Postgres |
 | P1 PR 10, deployment and link health | merged (#27); Compose replay and live-mode startup account verification tested with the simulator |
-| P2 redaction | offline helper and fictional test cases; provider integration pending |
+| P2 redaction | offline helper and synthetic tests; live provider dispatch pending |
 | P2 subscription adapters | merged (#29); Claude and Codex event parsing, redaction, result validation, and fallback tested offline |
 | P2 isolated runner | draft [#30](https://github.com/bearyjd/relance/pull/30), `needs-human`; third review requires limits on host relay connections |
 | P2 extraction validation | merged (#31); 400 synthetic segments, new-message evidence, independent consumers, and bounded retry |
