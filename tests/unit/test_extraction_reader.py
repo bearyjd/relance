@@ -126,6 +126,7 @@ def test_reader_rejects_nonorigin_urls_and_invalid_tokens() -> None:
         ("http://user@ingest", "fixture-token"),
         ("http://ingest/custom", "fixture-token"),
         ("http://ingest", "bad token"),
+        ("http://example.test", "fixture-token"),
         ("file:///etc", "fixture-token"),
     ):
         with pytest.raises(ValueError, match="Invalid ingest origin or bearer token"):

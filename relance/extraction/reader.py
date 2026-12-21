@@ -12,6 +12,7 @@ from relance.json_wire import decode_wire
 
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_CURSOR = 2**63 - 1
+PRIVATE_HTTP = frozenset({"ingest", "localhost", "127.0.0.1", "::1"})
 T = TypeVar("T")
 
 
@@ -66,6 +67,7 @@ class IngestReader:
         if (
             url.scheme not in {"http", "https"}
             or not url.host
+            or (url.scheme == "http" and url.host not in PRIVATE_HTTP)
             or url.userinfo
             or url.path not in {"", "/"}
             or url.query
