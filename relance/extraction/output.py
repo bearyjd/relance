@@ -67,21 +67,29 @@ class ExtractionOutput(StrictOutput):
     resolutions: Annotated[list[Resolution], Field(max_length=20)]
 
 
+class OutputSections(StrictOutput):
+    items: object
+    knowledge: object
+    resolutions: object
+
+
 def validate_output(
     value: object, request: ExtractionInput, *, crm_enabled: bool = True
 ) -> ExtractionOutput:
     try:
-        result = ExtractionOutput.model_validate(value)
+        sections = OutputSections.model_validate(value)
+        result = ExtractionOutput.model_validate(
+            {
+                "items": sections.items if crm_enabled else [],
+                "resolutions": sections.resolutions if crm_enabled else [],
+                "knowledge": sections.knowledge if request["conversation"]["knowledge"] else [],
+            }
+        )
     except ValidationError:
         raise InvalidProviderOutput(
             "Invalid extraction output structure or display length"
         ) from None
 
-    if not crm_enabled:
-        result.items = []
-        result.resolutions = []
-    if not request["conversation"]["knowledge"]:
-        result.knowledge = []
     new = {row["mid"] for row in request["new"]}
     messages = new | {row["mid"] for row in request["context"]}
     open_refs = {item["ref"] for item in request["open_items"]}
@@ -98,10 +106,10 @@ def validate_output(
 
 
 def restore_output(
-    value: object, request: ExtractionInput, redactions: Redactions
+    value: object, request: ExtractionInput, redactions: Redactions, *, crm_enabled: bool = True
 ) -> dict[str, object]:
     """Restore only checked display fields and validate the resulting lengths."""
-    result = validate_output(value, request)
+    result = validate_output(value, request, crm_enabled=crm_enabled)
     try:
         for item in result.items:
             item.summary = redactions.restore_text("summary", item.summary)

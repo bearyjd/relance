@@ -1,4 +1,5 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,7 +8,12 @@ from relance.extraction.fake import FakeLLM
 from relance.extraction.output import InvalidProviderOutput, InvalidProviderProtocol
 from relance.extraction.pipeline import ExtractionPipeline
 from relance.extraction.provider import ExtractionInput
-from relance.extraction.subscription import ProviderUnavailable
+from relance.extraction.subscription import (
+    CLIRequest,
+    CLIResponse,
+    ProviderUnavailable,
+    SubscriptionProvider,
+)
 
 
 def window() -> ExtractionInput:
@@ -125,3 +131,43 @@ def test_tool_activity_is_not_retried() -> None:
     with pytest.raises(InvalidProviderProtocol):
         asyncio.run(ExtractionPipeline(provider).extract(window()))
     provider.extract.assert_awaited_once()
+
+
+@pytest.mark.parametrize("crm,knowledge", [(False, True), (True, False)])
+def test_invalid_disabled_output_cannot_block_the_other_consumer(
+    crm: bool, knowledge: bool
+) -> None:
+    async def extract(invocation: CLIRequest) -> CLIResponse:
+        outgoing = json.loads(invocation.input_json)
+        assert "crm_enabled" not in outgoing
+        baseline = await FakeLLM().extract(window())
+        assert isinstance(baseline, dict)
+        if not crm:
+            baseline["items"] = [{"invalid": "Disabled item"}]
+            baseline["resolutions"] = "Disabled resolutions"
+        if not knowledge:
+            baseline["knowledge"] = [{"invalid": "Disabled knowledge"}]
+        rows = [
+            {
+                "type": "system",
+                "subtype": "init",
+                "tools": [],
+                "mcp_servers": [],
+                "session_id": "fixture",
+            },
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": json.dumps(baseline),
+                "session_id": "fixture",
+            },
+        ]
+        return CLIResponse(0, "\n".join(map(json.dumps, rows)).encode())
+
+    provider = SubscriptionProvider("claude", extract)
+    result = asyncio.run(
+        ExtractionPipeline(provider).extract(window(), crm_enabled=crm, knowledge_enabled=knowledge)
+    )
+    assert bool(result.items) == crm
+    assert bool(result.knowledge) == knowledge

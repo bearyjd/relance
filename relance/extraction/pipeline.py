@@ -19,6 +19,7 @@ class ExtractionPipeline:
         self, request: ExtractionInput, *, crm_enabled: bool = True, knowledge_enabled: bool = True
     ) -> ExtractionOutput:
         window = deepcopy(request)
+        window["crm_enabled"] = crm_enabled
         window["conversation"]["knowledge"] &= knowledge_enabled
         if not window["new"] or (not crm_enabled and not window["conversation"]["knowledge"]):
             return ExtractionOutput(items=[], knowledge=[], resolutions=[])

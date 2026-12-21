@@ -228,6 +228,7 @@ class SubscriptionProvider:
         self._timeout = timeout
 
     async def extract(self, request: ExtractionInput) -> object:
+        crm_enabled = request.get("crm_enabled", True)
         safe_request, redactions = redact(request)
         payload = json.dumps(safe_request, ensure_ascii=True, allow_nan=False).encode("ascii")
         if len(payload) > MAX_INPUT:
@@ -254,7 +255,7 @@ class SubscriptionProvider:
         if clock() >= expires_at:
             raise ProviderInterrupted("Provider request timed out before verification")
         result = claude_output(response) if self._provider == "claude" else codex_output(response)
-        return restore_output(result, safe_request, redactions)
+        return restore_output(result, safe_request, redactions, crm_enabled=crm_enabled)
 
 
 class FallbackProvider:
