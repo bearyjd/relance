@@ -95,9 +95,12 @@ def test_unaliased_identifiers_and_invalid_metadata_fail_closed() -> None:
 
 
 def test_adjacent_date_stays_visible() -> None:
-    text = "Callback 202–555–0100 2026-02-03"
+    number = "202–555–0100"
+    text = f"Callback {number} 2026-02-03"
     result, redactions = redact(request_with_text(text))
     outgoing = result["new"][0]["text"]
-    assert "555" not in outgoing
-    assert outgoing.endswith(" 2026-02-03")
+    assert number not in outgoing
+    prefix, placeholder, date = outgoing.split()
+    assert (prefix, date) == ("Callback", "2026-02-03")
+    assert redactions.restore_text("summary", placeholder) == number
     assert redactions.restore_text("summary", outgoing) == text
