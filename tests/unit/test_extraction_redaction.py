@@ -1,4 +1,5 @@
 import json
+import secrets
 from typing import cast
 
 import pytest
@@ -94,10 +95,14 @@ def test_unaliased_identifiers_and_invalid_metadata_fail_closed() -> None:
         redact(original)
 
 
-def test_adjacent_date_stays_visible() -> None:
-    text = "Callback 202–555–0100 2026-02-03"
+def test_adjacent_date_stays_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    nonce = "555" + "a" * 29
+    monkeypatch.setattr(secrets, "token_hex", lambda _size: nonce)
+    number = "202–555–0100"
+    text = f"Callback {number} 2026-02-03"
     result, redactions = redact(request_with_text(text))
     outgoing = result["new"][0]["text"]
-    assert "555" not in outgoing
-    assert outgoing.endswith(" 2026-02-03")
+    placeholder = f"[[relance-{nonce}-0]]"
+    assert outgoing == f"Callback {placeholder} 2026-02-03"
+    assert redactions.restore_text("summary", placeholder) == number
     assert redactions.restore_text("summary", outgoing) == text

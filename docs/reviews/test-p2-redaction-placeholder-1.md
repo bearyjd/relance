@@ -1,0 +1,3 @@
+1. **Medium** — `tests/unit/test_extraction_redaction.py:103`. The test removes the flaky check for `555`, preserves the adjacent date check, and verifies the full round trip. It still allows partial phone redaction. If the redactor replaces only the final four digits, the leaked `202–555–` prefix and the placeholder occupy the same whitespace-delimited field. Both restoration assertions pass, and the intact number is absent from the outgoing text. Require the entire middle field to equal one issued placeholder whose recorded source value is the complete phone number.
+
+VERDICT: pass
