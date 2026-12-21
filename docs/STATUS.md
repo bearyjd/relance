@@ -1,6 +1,75 @@
 # Status
 
-**Overnight build, 21 December 2026, 02:19–10:19 UTC.** The isolated runner is blocked on host relay resource limits. Extraction validation, item storage and resolution, knowledge, eval, and UI can proceed against synthetic data without it. A PR merges only after its exact head passes defensive review and all required GitHub checks.
+## Overnight handoff
+
+The 21 December 2026 run started at 02:19 UTC with an eight-hour deadline at 10:19 UTC.
+Paseo heartbeat `8b3246b9` was set for 20-minute checks through the deadline. The host passed
+preflight and all application tests used synthetic data. Fourteen Phase 2 PRs merged during the
+run. PR #29 merged earlier at 02:16 UTC and was the starting point. The provider sandbox used
+fictional credentials and an offline relay. Live provider dispatch and the production extraction
+writer remain disabled.
+
+The CRM checks item and citation revisions on owner actions. The synthetic eval job is now a
+required check. GitHub returned no open issues. Older repository setup and dependency PRs #13,
+#15, #17 and #21 were outside the overnight Phase 2 scope. The draft PRs below track the
+remaining overnight work.
+
+- [Runner PR #30](https://github.com/bearyjd/relance/pull/30) remained a draft after three reviews.
+  The host relay needs both per-run and global limits before real subscription credentials are used.
+- [Window PR #36](https://github.com/bearyjd/relance/pull/36) passed defensive review on
+  `1f18a8e`. Its required unit job measured 84.05% coverage against the 85% floor. The branch
+  needs a fresh review after any coverage changes.
+- [Knowledge PR #40](https://github.com/bearyjd/relance/pull/40) remained a draft after the third
+  review. It needs an exact binding between the captured input and declared source revisions.
+  Derivative approval and erasure must follow the full set of model-visible sources, including
+  inputs that were omitted from citations. PR #43 provides independent storage and redaction for
+  those dependencies. Preserve that history through refresh.
+- [Feedback PR #44](https://github.com/bearyjd/relance/pull/44) remained a draft after the
+  third review. Feedback capture records current source revisions and erases stale excerpts, but
+  needs the revisions that produced the item to avoid attaching newer evidence to an older classification.
+
+- [Search hardening PR #47](https://github.com/bearyjd/relance/pull/47) remained a draft after
+  the third review. The local suite and all required GitHub checks passed on the reviewed head.
+  The final review withheld approval and identified
+  follow-up work on DNS during connection setup and the coverage of failures between scan batches.
+  The owner search in PR #45 is already merged and retains its final consent and erasure recheck.
+
+Local branches contain the proposal writer and knowledge review UI exercised with fixtures. A
+production writer still needs current-consent checks, verified input provenance at dispatch and commit, and an
+atomic acknowledgement with its derivative writes. Further review rounds on the blocked PRs need
+the owner's authorization before they continue. End-to-end extraction smoke, automatic resolution
+and correction use in subsequent prompts depend on that work. The eval check publishes an artifact.
+Automated PR comments for eval are still pending. The remaining Phase 2 work has dependency and review blockers. The heartbeat remains scheduled through the eight-hour deadline.
+
+
+The merge rule remains in force. Merge only when defensive review passes and all GitHub-required
+checks pass on the same current PR commit. Check both again before merging if the head changes.
+This handoff follows the same rule, with GitHub CI running after the reviewed commit is published.
+
+### Overnight merges and reviewed heads
+
+For each PR below, the passing review SHA matches GitHub's recorded PR head. The run checked
+the required CI before each merge. The pull request records the final review and GitHub retains
+the check results.
+
+| PR | Reviewed head | Squash commit |
+|---|---|---|
+| [#31](https://github.com/bearyjd/relance/pull/31) | `189aded404` | `6ec1992745` |
+| [#32](https://github.com/bearyjd/relance/pull/32) | `623bd8795f` | `aaa97b05fa` |
+| [#33](https://github.com/bearyjd/relance/pull/33) | `3036e10010` | `613a7b5340` |
+| [#34](https://github.com/bearyjd/relance/pull/34) | `89021b69ef` | `ad43427095` |
+| [#35](https://github.com/bearyjd/relance/pull/35) | `39638fdebe` | `bdfabaed28` |
+| [#37](https://github.com/bearyjd/relance/pull/37) | `e998bc34e2` | `5bd1bf1b1d` |
+| [#38](https://github.com/bearyjd/relance/pull/38) | `d61704c045` | `e8ddb1f74c` |
+| [#39](https://github.com/bearyjd/relance/pull/39) | `73098d2b4a` | `19ff7fc133` |
+| [#41](https://github.com/bearyjd/relance/pull/41) | `ed47283540` | `a3c12a4015` |
+| [#42](https://github.com/bearyjd/relance/pull/42) | `5130265322` | `368f1d5926` |
+| [#43](https://github.com/bearyjd/relance/pull/43) | `b530f2ecd1` | `b398cc0458` |
+| [#45](https://github.com/bearyjd/relance/pull/45) | `80fbd7b2ba` | `8d9d128b32` |
+| [#46](https://github.com/bearyjd/relance/pull/46) | `88633d9511` | `3ad826f474` |
+| [#48](https://github.com/bearyjd/relance/pull/48) | `1a73d10e42` | `b1846140dd` |
+
+## Project status
 
 | Item | State |
 |---|---|
@@ -14,23 +83,28 @@
 | P1 PR 7, message types | merged (#24); simulated message handling and PostgreSQL cutover verified |
 | P1 PR 8, Signal identity | merged (#25); encrypted number observations, merge and undo verified |
 | P1 PR 9, browser | merged (#26); owner authentication and settings tested against synthetic input and Postgres |
-| P1 PR 10, deployment and link health | #27; Compose replay and live-mode startup account verification tested with the simulator |
-| P2 redaction | offline helper and fictional test cases; provider integration pending |
+| P1 PR 10, deployment and link health | merged (#27); Compose replay and live-mode startup account verification tested with the simulator |
+| P2 redaction | offline helper and synthetic tests; live provider dispatch pending |
 | P2 subscription adapters | merged (#29); Claude and Codex event parsing, redaction, result validation, and fallback tested offline |
 | P2 isolated runner | draft [#30](https://github.com/bearyjd/relance/pull/30), `needs-human`; third review requires limits on host relay connections |
 | P2 extraction validation | merged (#31); 400 synthetic segments, new-message evidence, independent consumers, and bounded retry |
 | P2 CRM items | merged (#32); transactional owner state changes and audit events. Proposal persistence, corrections, and automatic resolution are separate work. |
 | P2 eval baseline | merged (#33); 400 synthetic segments, baseline comparison, and CI report artifact |
-| P2 source redactions | merged (#34); atomic, idempotent redaction of CRM and knowledge from scoped ingest events; durable consumption pending |
-| P2 ingest reader | bounded read-only event and message requests, plus current policy for enabled conversations |
+| P2 source redactions | merged (#34); atomic, idempotent redaction of CRM and knowledge from scoped ingest events; the queue in #38 consumes these events |
+| P2 ingest reader | merged (#35); bounded read-only event and message requests, plus current policy for enabled conversations |
 | P2 extraction window | draft [#36](https://github.com/bearyjd/relance/pull/36), `needs-human`; final review passed, coverage failed at 84.05% against an 85% floor |
 | P2 extraction boundary tests | merged (#37); checks scoped authorization, generic ingest errors, and synthetic evaluation outputs |
 | P2 durable extraction queue | merged (#38); atomic cursor, pending work and source redactions. No scheduled dispatcher yet. |
-| P2 CRM resolution policy | evidence checks produce an owner review suggestion. Automatic close requires a fresh, explicitly linked source and a write-time revision check. |
+| P2 CRM resolution policy | merged (#39); evidence checks produce an owner review suggestion. Automatic close requires a fresh, explicitly linked source and a write-time revision check. |
 | P2 knowledge lifecycle | draft [#40](https://github.com/bearyjd/relance/pull/40), `needs-human`; the final review requires binding exact prompt text and retaining every model-visible source as a privacy dependency |
-| P2 CRM browser | merged (#41); owner views, direct citations, revised-state checks and owner actions on the authenticated browser |
-| P2 extraction leases | merged (#42); metadata-only claims, retry delays, permission revision checks and token releases |
-| P2 encrypted corrections | draft [#44](https://github.com/bearyjd/relance/pull/44), `needs-human`; correction capture needs the actual source revisions that produced the earlier item |
+| P2 owner CRM views | merged (#41); scoped citation access and stale item or evidence rejection |
+| P2 queue leases | merged (#42); metadata-only claims and token releases with durable retries |
+| P2 privacy dependencies | merged (#43); an uncited source erasure hides and redacts affected derivatives |
+| P2 encrypted corrections | draft [#44](https://github.com/bearyjd/relance/pull/44), `needs-human`; needs the source revisions that produced the classified item |
+| P2 private search | merged (#45); scoped text and message search, with a real synthetic erasure regression |
+| P2 redaction regression | merged (#46); deterministic check that the full synthetic phone span is replaced and the adjacent date is preserved |
+| P2 search hardening | draft [#47](https://github.com/bearyjd/relance/pull/47), `needs-human`; the third review withheld approval, with remaining connection and test coverage findings |
+| P2 contact pages | merged (#48); private contact and CRM links, scoped manual notes, VIP controls, and atomic vault queue writes |
 | `main` protection | 11 required checks including `guard` and `eval`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
