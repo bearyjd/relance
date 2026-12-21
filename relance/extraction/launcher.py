@@ -123,7 +123,7 @@ class PodmanTransport:
                                 timeout=5,
                             )
                         except (OSError, runner.RunnerError, TimeoutError):
-                            # Podman's independent lifetime limit also applies if cleanup cannot run.
+                            # The container lifetime limit applies if cleanup fails.
                             pass
                         raise
         except (OSError, runner.RunnerError, TimeoutError):
