@@ -1,6 +1,7 @@
 """Host-side entry point for the bounded one-request Podman worker."""
 
 import asyncio
+import logging
 import os
 import re
 import stat
@@ -17,6 +18,7 @@ from .subscription import (
     ProviderUnavailable,
 )
 
+LOG = logging.getLogger(__name__)
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 
 
@@ -102,19 +104,22 @@ class PodmanTransport:
                 name = f"relance-llm-{uuid4().hex}"
                 argv = launch_command(self._image, request.provider, secret, proxy, name)
                 async with egress.listener(request.provider, proxy):
+                    exchange = asyncio.create_task(
+                        runner.invoke(argv, env, scratch, request.input_json, timeout=88)
+                    )
                     try:
-                        return await runner.invoke(
-                            argv, env, scratch, request.input_json, timeout=88
-                        )
+                        async with asyncio.timeout(82):
+                            return await asyncio.shield(exchange)
                     except (OSError, runner.RunnerError, TimeoutError, asyncio.CancelledError):
                         try:
-                            await runner.invoke(
+                            result = await runner.invoke(
                                 [
                                     "/usr/bin/podman",
                                     "--remote=false",
                                     "rm",
                                     "--force",
                                     "--ignore",
+                                    "--time=1",
                                     name,
                                 ],
                                 env,
@@ -122,9 +127,13 @@ class PodmanTransport:
                                 b"",
                                 timeout=5,
                             )
+                            if result.exit_code != 0:
+                                LOG.warning("Could not confirm isolated worker removal")
                         except (OSError, runner.RunnerError, TimeoutError):
-                            # The container lifetime limit applies if cleanup fails.
-                            pass
+                            LOG.warning("Could not confirm isolated worker removal")
+                        finally:
+                            exchange.cancel()
+                            await asyncio.gather(exchange, return_exceptions=True)
                         raise
         except (OSError, runner.RunnerError, TimeoutError):
             raise ProviderInterrupted(

@@ -96,6 +96,43 @@ def test_cancelling_an_exchange_removes_its_named_container(
         "rm",
         "--force",
         "--ignore",
+        "--time=1",
         name,
     ]
     assert removal.kwargs["timeout"] == 5
+
+
+def test_host_cancellation_removes_worker_before_stopping_its_controller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential = tmp_path / "fixture"
+    credential.write_text("synthetic credential")
+    credential.chmod(0o400)
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        order: list[str] = []
+
+        async def invoke(*args: object, **_kwargs: object) -> CLIResponse:
+            command = args[0]
+            assert isinstance(command, list)
+            if command[2] == "rm":
+                order.append("remove")
+                return CLIResponse(0, b"")
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                order.append("controller stopped")
+            raise AssertionError("The controller was expected to be cancelled")
+
+        monkeypatch.setattr(runner, "invoke", invoke)
+        transport = launcher.PodmanTransport(IMAGE, {"claude": credential})
+        task = asyncio.create_task(transport(REQUEST))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert order == ["remove", "controller stopped"]
+
+    asyncio.run(exercise())
