@@ -61,7 +61,9 @@ class DerivedRedactions:
              WHERE correction.conversation_id = %s
                AND (correction.source_message_ids @> ARRAY[%s]::uuid[] OR EXISTS (
                    SELECT 1 FROM crm.item_sources source
+                    JOIN crm.items item ON item.id = source.item_id
                     WHERE source.item_id = correction.item_id AND source.message_id = %s
+                      AND item.conversation_id = correction.conversation_id
                ))
             """,
             (conversation, message, message),
@@ -102,6 +104,7 @@ class DerivedRedactions:
             UPDATE knowledge.notes note
                SET subject = %s, body = '', source_redacted = true, updated_at = now()
              WHERE NOT note.source_redacted AND note.origin = 'candidate'
+               AND note.conversation_id = %s
                AND EXISTS (
                    SELECT 1 FROM knowledge.candidates candidate
                    JOIN knowledge.candidate_sources source ON source.candidate_id = candidate.id
@@ -109,5 +112,5 @@ class DerivedRedactions:
                       AND source.message_id = %s
                )
             """,
-            (REDACTED, conversation, message),
+            (REDACTED, conversation, conversation, message),
         )

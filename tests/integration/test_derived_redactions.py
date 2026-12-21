@@ -70,6 +70,29 @@ def test_remote_erasure_redacts_only_matching_derivatives_and_is_idempotent(
     item, candidate, note = seed_derivatives(url, conversation, message)
     other = uuid4()
     other_item, other_candidate, other_note = seed_derivatives(url, other, message)
+    mismatched_correction = uuid4()
+    with psycopg.connect(url) as connection:
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), connection.transaction():
+            connection.execute(
+                "INSERT INTO knowledge.notes "
+                "(candidate_id, conversation_id, origin, subject, body) "
+                "VALUES (%s, %s, 'candidate', %s, %s)",
+                (candidate, other, CANARY, CANARY),
+            )
+        connection.execute(
+            "INSERT INTO crm.corrections "
+            "(id, action, item_id, conversation_id, source_message_ids, "
+            "input_enc, wrong_enc, right_enc) VALUES (%s, 'wrong', %s, %s, %s, %s, %s, %s)",
+            (
+                mismatched_correction,
+                other_item,
+                conversation,
+                [uuid4()],
+                b"fixture",
+                b"fixture",
+                b"fixture",
+            ),
+        )
     store = DerivedRedactions(url)
 
     try:
@@ -125,7 +148,8 @@ def test_remote_erasure_redacts_only_matching_derivatives_and_is_idempotent(
                 "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (item,)
             ).fetchone() == (0,)
             assert connection.execute(
-                "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (other_item,)
+                "SELECT count(*) FROM crm.corrections WHERE conversation_id = %s AND item_id = %s",
+                (other, other_item),
             ).fetchone() == (1,)
             assert connection.execute(
                 "SELECT status, subject, body FROM knowledge.candidates WHERE id = %s", (candidate,)
@@ -139,6 +163,9 @@ def test_remote_erasure_redacts_only_matching_derivatives_and_is_idempotent(
             assert connection.execute(
                 "SELECT subject FROM knowledge.notes WHERE id = %s", (other_note,)
             ).fetchone() == (CANARY,)
+            assert connection.execute(
+                "SELECT count(*) FROM crm.corrections WHERE id = %s", (mismatched_correction,)
+            ).fetchone() == (1,)
             assert connection.execute(
                 "SELECT from_status, to_status FROM knowledge.candidate_events "
                 "WHERE candidate_id = %s",
