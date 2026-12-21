@@ -82,8 +82,10 @@ def connect(path: str | Path, *, allow_events: bool = True) -> Iterator[Rpc]:
 
 
 @pytest.fixture
-def start_fake(tmp_path: Path, request: pytest.FixtureRequest) -> Callable[[str], Path]:
-    def start(mode: str) -> Path:
+def launch_fake(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Callable[[str], tuple[Path, subprocess.Popen[bytes]]]:
+    def start(mode: str) -> tuple[Path, subprocess.Popen[bytes]]:
         path = tmp_path / "signal.sock"
         process = subprocess.Popen(
             [sys.executable, str(SERVER), "--socket", str(path), "--mode", mode],
@@ -96,12 +98,19 @@ def start_fake(tmp_path: Path, request: pytest.FixtureRequest) -> Callable[[str]
                 pytest.fail("fake-signal exited before listening")
             try:
                 with connect(path):
-                    return path
+                    return path, process
             except (FileNotFoundError, ConnectionRefusedError):
                 time.sleep(0.02)
         pytest.fail("fake-signal socket did not become ready")
 
     return start
+
+
+@pytest.fixture
+def start_fake(
+    launch_fake: Callable[[str], tuple[Path, subprocess.Popen[bytes]]],
+) -> Callable[[str], Path]:
+    return lambda mode: launch_fake(mode)[0]
 
 
 def stop(process: subprocess.Popen[bytes]) -> None:
@@ -111,6 +120,17 @@ def stop(process: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=3)
+
+
+def test_simulator_stops_with_an_active_receive_client(
+    launch_fake: Callable[[str], tuple[Path, subprocess.Popen[bytes]]],
+) -> None:
+    path, process = launch_fake("silent")
+    with connect(path) as rpc:
+        assert type(rpc.request("subscribeReceive")["result"]) is int
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=3) == 0
+        assert not path.exists()
 
 
 def test_replay(start_fake: Callable[[str], Path]) -> None:
