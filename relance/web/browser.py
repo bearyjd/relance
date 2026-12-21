@@ -30,7 +30,7 @@ from relance.ingest.store import IngestStore
 
 from .auth import LIFETIME, InactiveSession, Sessions
 from .item_views import VIEWS, ItemViews
-from .search import Matches, SearchStore, SearchUnavailable, normalize
+from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
@@ -348,23 +348,23 @@ def create_app(
             raise HTTPException(status_code=409, detail="Item state changed") from None
         return RedirectResponse("/items", 303)
 
-    async def show_search(
+    def show_search(
         request: Request,
         token: str,
         *,
         term: str = "",
         selected: UUID | None = None,
         results: Matches | None = None,
+        conversations: list[dict[str, object]],
     ) -> Response:
         if search is None:
             raise HTTPException(status_code=404, detail="Search unavailable")
-        contacts = await asyncio.to_thread(store.configured_conversations)
         return display(
             request,
             "search.html",
             title="Search",
             csrf=sessions.csrf(token),
-            conversations=[row for row in contacts if row["enabled"]],
+            conversations=[row for row in conversations if row["enabled"]],
             term=term,
             selected=selected,
             results=results,
@@ -375,7 +375,8 @@ def create_app(
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
-        return await show_search(request, token)
+        conversations = await asyncio.to_thread(store.configured_conversations)
+        return show_search(request, token, conversations=conversations)
 
     @app.post("/search")
     async def search_submit(request: Request) -> Response:
@@ -389,12 +390,20 @@ def create_app(
             raise HTTPException(
                 status_code=422, detail="Invalid search term or conversation"
             ) from None
+        conversations = await asyncio.to_thread(store.configured_conversations)
         try:
             results = await asyncio.to_thread(search.find, term, selected)
         except SearchUnavailable:
             raise HTTPException(status_code=404, detail="Conversation unavailable") from None
-        return await show_search(
-            request, token, term=values["term"], selected=selected, results=results
+        except SearchTimedOut:
+            raise HTTPException(status_code=503, detail="Search timed out") from None
+        return show_search(
+            request,
+            token,
+            term=values["term"],
+            selected=selected,
+            results=results,
+            conversations=conversations,
         )
 
     @app.get("/settings")

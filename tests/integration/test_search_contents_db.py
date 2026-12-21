@@ -1,27 +1,32 @@
 import os
 import secrets
+from time import monotonic
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
+from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
 from relance.web.search import SearchStore, SearchUnavailable
 
 
-def test_search_scopes_body_decryption_and_excludes_disabled_derivatives() -> None:
+def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     url = os.environ["DATABASE_URL"]
     migrate(url)
     protector = FieldProtector(secrets.token_bytes(32))
     ingest = IngestStore(url, protector, UUID("00000000-0000-4000-8000-000000000001"))
-    visible, disabled = str(uuid4()), str(uuid4())
-    first = ingest.enable(visible, "direct", "Synthetic visible", knowledge=True)
+    active_sender, disabled = str(uuid4()), str(uuid4())
+    first = ingest.enable(active_sender, "direct", "Synthetic visible", knowledge=True)
     second = ingest.enable(disabled, "direct", "Synthetic disabled", knowledge=True)
     active_id = ingest.ingest(
         {
-            "sourceUuid": visible,
+            "sourceUuid": active_sender,
             "dataMessage": {
                 "timestamp": 1760000000000,
                 "message": "Earlier " * 80 + "Fixture needle",
@@ -39,7 +44,7 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives() -> No
     )
     context = ingest.ingest(
         {
-            "sourceUuid": visible,
+            "sourceUuid": active_sender,
             "dataMessage": {"timestamp": 1760000000001, "message": "Hidden when deleted"},
         }
     )
@@ -86,15 +91,62 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives() -> No
         scoped = search.find("FIXTURE NEEDLE", first)
         assert [row["id"] for row in scoped.messages] == [active_id]
         assert "Fixture needle" in scoped.messages[0]["excerpt"]
-        ingest.ingest(
-            {
-                "sourceUuid": visible,
-                "dataMessage": {
-                    "timestamp": 1760000000002,
-                    "remoteDelete": {"timestamp": 1760000000002, "targetTimestamp": 1760000000001},
-                },
-            }
-        )
+        with psycopg.connect(url, row_factory=dict_row) as role_connection:
+            role_connection.execute("CREATE ROLE relance_search_fixture NOLOGIN")
+            role_connection.execute(
+                "CREATE OR REPLACE VIEW core.compose_deployment AS SELECT '{}'::jsonb AS value"
+            )
+            for grant in GRANTS:
+                if "relance_web" in grant:
+                    role_connection.execute(
+                        grant.replace(
+                            "relance_ingest, relance_web", "relance_search_fixture"
+                        ).replace("relance_web", "relance_search_fixture")
+                    )
+            role_connection.execute("SET LOCAL ROLE relance_search_fixture")
+            restricted = search._find(role_connection, "fixture needle", first, monotonic() + 4)
+            assert [row["id"] for row in restricted.messages] == [active_id]
+            role_connection.rollback()
+        original = search._derived
+
+        def erase_during_search(
+            connection: psycopg.Connection[DictRow],
+            term: str,
+            conversation: UUID | None,
+            deadline: float,
+            *,
+            item_ids: list[UUID] | None = None,
+            note_ids: list[UUID] | None = None,
+            visible: list[UUID] | None = None,
+        ) -> tuple[list[DictRow], list[DictRow]]:
+            result = original(
+                connection,
+                term,
+                conversation,
+                deadline,
+                item_ids=item_ids,
+                note_ids=note_ids,
+                visible=visible,
+            )
+            if item_ids is None:
+                monkeypatch.undo()
+                ingest.ingest(
+                    {
+                        "sourceUuid": active_sender,
+                        "dataMessage": {
+                            "timestamp": 1760000000002,
+                            "remoteDelete": {
+                                "timestamp": 1760000000002,
+                                "targetTimestamp": 1760000000001,
+                            },
+                        },
+                    }
+                )
+            return result
+
+        monkeypatch.setattr(search, "_derived", erase_during_search)
+        interrupted = search.find("fixture needle")
+        assert interrupted.items == [] and [row["subject"] for row in interrupted.notes] == ["Note"]
         after = search.find("fixture needle", first)
         assert after.items == []
         assert [row["subject"] for row in after.notes] == ["Note"]

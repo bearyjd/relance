@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from relance.ingest.store import IngestStore
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
-from relance.web.search import Matches, SearchStore, SearchUnavailable
+from relance.web.search import Matches, SearchStore, SearchTimedOut, SearchUnavailable
 
 
 def test_search_requires_owner_and_csrf_and_does_not_redirect_the_query() -> None:
@@ -52,3 +52,6 @@ def test_search_requires_owner_and_csrf_and_does_not_redirect_the_query() -> Non
         search.find.assert_called_once_with("synthetic request", scope)
         search.find.side_effect = SearchUnavailable
         assert web.post("/search", data=form).status_code == 404
+
+        search.find.side_effect = SearchTimedOut
+        assert web.post("/search", data=form).json() == {"detail": "Search timed out"}
