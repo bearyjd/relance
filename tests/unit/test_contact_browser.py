@@ -20,15 +20,17 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
     sessions.active.side_effect = lambda supplied: supplied == token
     sessions.csrf.return_value = "fixture-csrf"
     sessions.authorized_write.side_effect = lambda supplied, write: write(txn)
-    contacts.render_index.side_effect = lambda draw: draw(
+    sessions.authorized_read.side_effect = lambda supplied, read: read(txn)
+    contacts.render_index.side_effect = lambda _tx, draw: draw(
         [{"id": contact, "display_name": "<synthetic fixture>", "vip": False}]
     )
     fixture_page = ContactPage(
-        {"display_name": "<synthetic contact>", "vip": True},
+        {"id": contact, "display_name": "<synthetic contact>", "vip": True},
         [{"id": conversation, "title": "Fixture conversation"}],
         [{"subject": "<synthetic note>", "body": "Synthetic"}],
     )
-    contacts.render.side_effect = lambda contact, draw: draw(fixture_page)
+    contacts.render.side_effect = lambda _tx, contact, draw: draw(fixture_page)
+    contacts.contact_for_item.return_value = contact
     app = create_app(ingest, sessions, MagicMock(), ["relance.example.test"], contacts=contacts)
     with TestClient(app, base_url="https://relance.example.test", follow_redirects=False) as web:
         scope = f"/contacts/{contact}"
@@ -45,6 +47,8 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
         web.cookies.set(SESSION, token, domain="relance.example.test")
         assert "&lt;synthetic fixture&gt;" in web.get("/contacts").text
         assert "&lt;synthetic note&gt;" in web.get(scope).text
+        assert "&lt;synthetic note&gt;" in web.get("/contacts/by-item/1").text
+        contacts.contact_for_item.assert_called_once_with(txn, 1)
         assert web.post(f"{scope}/vip", data={**form, "csrf": "wrong"}).status_code == 403
         assert web.post(f"{scope}/vip", data={**form, "vip": "wrong"}).status_code == 422
         contacts.set_vip.assert_not_called()

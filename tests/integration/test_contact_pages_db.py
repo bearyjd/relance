@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 from argon2 import PasswordHasher
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
@@ -13,6 +13,7 @@ from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
 from relance.web.auth import InactiveSession, Sessions
 from relance.web.contacts import Contacts, ContactUnavailable
+from relance.web.item_views import ItemViews
 
 
 def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
@@ -43,7 +44,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
         item = connection.execute(
             "INSERT INTO crm.items "
             "(kind, channel, conversation_id, identity_id, summary, confidence) "
-            "VALUES ('ask', 'signal', %s, %s, 'Synthetic linked item', 0.9) RETURNING id",
+            "VALUES ('ask', 'signal', %s, %s, 'Synthetic linked item', 0.9) RETURNING id, ref",
             (scope, identity),
         ).fetchone()
         assert item is not None
@@ -58,11 +59,23 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
         connection.execute(
             "INSERT INTO crm.item_dependencies VALUES (%s, %s)", (uncited[0], message)
         )
-    views = Contacts(url)
+    views = Contacts()
+    sessions = Sessions(url, PasswordHasher().hash(secrets.token_urlsafe(32)))
+    token = sessions.create()
     try:
-        page = views.render(contact, lambda page: page)
+        page = sessions.authorized_read(
+            token, lambda tx: views.render(tx, contact, lambda page: page)
+        )
         assert [row["id"] for row in page.conversations] == [scope]
         assert not page.contact["vip"]
+        assert (
+            sessions.authorized_read(token, lambda tx: views.contact_for_item(tx, item[1]))
+            == contact
+        )
+        assert any(
+            row["ref"] == item[1] and row["has_contact"]
+            for row in ItemViews(url).list_rows("today")
+        )
         assert {row["summary"] for row in page.items} == {
             "Synthetic linked item",
             "Uncited context item",
@@ -80,7 +93,14 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
                 },
             }
         )
-        assert views.render(contact, lambda current: current.items) == []
+        assert (
+            sessions.authorized_read(
+                token, lambda tx: views.render(tx, contact, lambda current: current.items)
+            )
+            == []
+        )
+        with pytest.raises(ContactUnavailable):
+            sessions.authorized_read(token, lambda tx: views.contact_for_item(tx, item[1]))
 
         def verify_locked_index(rows: list[dict[str, object]]) -> list[dict[str, object]]:
             with (
@@ -100,9 +120,24 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
                 )
             return rows
 
-        assert any(row["id"] == contact for row in views.render_index(verify_locked_index))
-        sessions = Sessions(url, PasswordHasher().hash(secrets.token_urlsafe(32)))
-        token = sessions.create()
+        assert any(
+            row["id"] == contact
+            for row in sessions.authorized_read(
+                token, lambda tx: views.render_index(tx, verify_locked_index)
+            )
+        )
+
+        def expire_while_rendering(tx: psycopg.Connection[DictRow]) -> str:
+            tx.execute(
+                "UPDATE core.web_sessions SET expires_at = clock_timestamp() "
+                "WHERE token_sha256 = %s",
+                (sessions._digest(b"session", token),),
+            )
+            return "Synthetic response must be suppressed"
+
+        with pytest.raises(InactiveSession):
+            sessions.authorized_read(token, expire_while_rendering)
+        assert sessions.active(token)
         sessions.authorized_write(token, lambda tx: views.set_vip(tx, contact, True))
         sessions.authorized_write(
             token, lambda tx: views.note(tx, contact, scope, "Synthetic title", "A private fixture")
@@ -113,10 +148,15 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             )
         sessions.revoke(token)
         with pytest.raises(InactiveSession):
+            sessions.authorized_read(token, lambda tx: views.render(tx, contact, lambda page: page))
+        with pytest.raises(InactiveSession):
             sessions.authorized_write(
                 token, lambda tx: views.note(tx, contact, scope, "Revoked", "No fixture")
             )
-        page = views.render(contact, lambda page: page)
+        token = sessions.create()
+        page = sessions.authorized_read(
+            token, lambda tx: views.render(tx, contact, lambda page: page)
+        )
         assert page.contact["vip"]
         assert page.notes == [{"subject": "Synthetic title", "body": "A private fixture"}]
         with psycopg.connect(url) as connection:
@@ -147,6 +187,13 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
                 "has_table_privilege('crm.contact_prefs', 'UPDATE') AS preference"
             ).fetchone()
             assert privileges == {"note": False, "sink": False, "preference": False}
+            assert (
+                views.render(role_connection, contact, lambda page: page.contact["id"]) == contact
+            )
+            assert any(
+                row["id"] == contact
+                for row in views.render_index(role_connection, lambda rows: rows)
+            )
             views.set_vip(role_connection, contact, False)
             views.note(role_connection, contact, scope, "Restricted role", "A second fixture")
             role_connection.rollback()
@@ -166,13 +213,18 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             writer.rollback()
         assert ingest.disable(scope)
         with pytest.raises(ContactUnavailable):
-            views.render(contact, lambda page: page)
+            sessions.authorized_read(token, lambda tx: views.render(tx, contact, lambda page: page))
         with psycopg.connect(url, row_factory=dict_row) as writer:
             with pytest.raises(ContactUnavailable):
                 views.set_vip(writer, contact, False)
             with pytest.raises(ContactUnavailable):
                 views.note(writer, contact, scope, "Synthetic title", "A different private fixture")
-        assert not any(row["id"] == contact for row in views.render_index(lambda rows: rows))
+        assert not any(
+            row["id"] == contact
+            for row in sessions.authorized_read(
+                token, lambda tx: views.render_index(tx, lambda x: x)
+            )
+        )
     finally:
         with psycopg.connect(url) as connection:
             connection.execute(

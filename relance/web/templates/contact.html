@@ -36,6 +36,7 @@
   <p>Notes and VIP status stay with this contact record when identities move.</p>
   <label>Conversation
     <select name="conversation" required>
+      <option value="" selected disabled>Choose a conversation</option>
       {% for conversation in page.conversations %}
         <option value="{{ conversation.id }}">{{ conversation.title }}</option>
       {% endfor %}

@@ -29,7 +29,7 @@ from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
 
 from .auth import LIFETIME, InactiveSession, Sessions
-from .contacts import Contacts, ContactUnavailable
+from .contacts import Connection, Contacts, ContactUnavailable
 from .item_views import VIEWS, ItemViews
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 
@@ -424,19 +424,24 @@ def create_app(
         if contacts is None:
             raise HTTPException(status_code=404, detail="Contacts unavailable")
         return await asyncio.to_thread(
-            contacts.render_index,
-            lambda rows: display(
-                request,
-                "contacts.html",
-                title="Contacts",
-                csrf=sessions.csrf(token),
-                contacts=rows[:100],
-                overflow=len(rows) > 100,
+            sessions.authorized_read,
+            token,
+            lambda tx: contacts.render_index(
+                tx,
+                lambda rows: display(
+                    request,
+                    "contacts.html",
+                    title="Contacts",
+                    csrf=sessions.csrf(token),
+                    contacts=rows[:100],
+                    overflow=len(rows) > 100,
+                ),
             ),
         )
 
-    @app.get("/contacts/{contact}")
-    async def contact_page(request: Request, contact: UUID) -> Response:
+    async def show_contact(
+        request: Request, lookup: Callable[[Contacts, Connection], UUID]
+    ) -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
@@ -444,19 +449,31 @@ def create_app(
             raise HTTPException(status_code=404, detail="Contact unavailable")
         try:
             return await asyncio.to_thread(
-                contacts.render,
-                contact,
-                lambda page: display(
-                    request,
-                    "contact.html",
-                    title=page.contact["display_name"],
-                    csrf=sessions.csrf(token),
-                    contact_id=contact,
-                    page=page,
+                sessions.authorized_read,
+                token,
+                lambda tx: contacts.render(
+                    tx,
+                    lookup(contacts, tx),
+                    lambda page: display(
+                        request,
+                        "contact.html",
+                        title=page.contact["display_name"],
+                        csrf=sessions.csrf(token),
+                        contact_id=page.contact["id"],
+                        page=page,
+                    ),
                 ),
             )
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None
+
+    @app.get("/contacts/by-item/{ref}")
+    async def item_contact(request: Request, ref: int) -> Response:
+        return await show_contact(request, lambda views, tx: views.contact_for_item(tx, ref))
+
+    @app.get("/contacts/{contact}")
+    async def contact_page(request: Request, contact: UUID) -> Response:
+        return await show_contact(request, lambda _views, _tx: contact)
 
     @app.post("/contacts/{contact}/vip")
     async def contact_vip(request: Request, contact: UUID) -> Response:
@@ -600,5 +617,5 @@ def from_env() -> FastAPI:
         item_views=ItemViews(database),
         items=ItemStore(database),
         search=SearchStore(database, protector),
-        contacts=Contacts(database),
+        contacts=Contacts(),
     )

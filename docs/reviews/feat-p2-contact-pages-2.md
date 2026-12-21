@@ -1,0 +1,13 @@
+1. **High · `relance/web/browser.py:436`**. The contact detail route checks the session before opening the transaction that reads private notes and item summaries. A request can pass that check, wait for a contact or conversation lock, and read private content after session revocation or expiry. The contact index has the same gap for names and VIP flags. Validate and lock the session row in the read transaction before acquiring contact and conversation locks, then recheck expiry before returning the rendered response.
+
+2. **Medium · `relance/web/templates/contact.html:38`**. The browser preselects the first conversation, so `required` allows a note to be saved without the owner choosing its scope. On a contact with several conversations, a note can inherit the wrong visibility rules and receive a vault queue entry under that scope. Start with an empty required option so the owner must select a conversation. Keep the database check for the submitted scope.
+
+3. **Medium · `relance/web/item_views.py:34`**. The item list reads `identity.contact_id` without the contact locking used by the contact pages. A concurrent merge or undo can leave the rendered item pointing to a former contact that remains visible through other identities. If the item page includes a contact link, lock the relevant contact rows in UUID order before conversation locks and reread the identity mapping under those locks.
+
+4. **Low · `tests/integration/test_contact_pages_db.py:117`**. The restricted-role test exercises the write functions, while the page queries run with the fixture’s database credentials. This leaves the production role’s read and row-lock privileges unverified, including the privileges required by `FOR SHARE` on conversations. Exercise both page queries and the item-list join under the role assembled from the Compose grants.
+
+The supplied `item_source_privacy` view unions citations and uncited dependencies. The contact query checks both for missing and remotely erased messages, and the integration test checks both after ingesting a remote delete, before consumer redaction. The visible erase coverage ends at browser suppression. The downstream consumer and vault worker are outside the supplied code.
+
+Migration `0009` follows `0008`. Its definer functions use `pg_catalog`, schema-qualified relations and helper calls, and explicit revocation from `PUBLIC`. Compose grants the web role the contact lock and the two scoped mutation functions. Both POST routes use the session-locked write transaction, and a vault enqueue failure rolls back the note insert. The supplied merge and undo paths take contact locks in UUID order, consistent with the browser’s contact locks before conversation locks.
+
+VERDICT: block
