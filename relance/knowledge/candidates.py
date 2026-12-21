@@ -1,12 +1,13 @@
 """Owner-controlled knowledge decisions and transactional vault delivery records."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 
 Status = Literal["pending", "approved", "rejected", "expired", "retracted"]
 MAX_SUBJECT = 200
@@ -68,13 +69,34 @@ class CandidateStore:
         self._url = url
 
     def decide(
-        self, conversation: UUID, ref: int, action: Action, *, text: CandidateText | None = None
+        self,
+        conversation: UUID,
+        ref: int,
+        action: Action,
+        *,
+        text: CandidateText | None = None,
+        transaction: psycopg.Connection[DictRow] | None = None,
     ) -> Decision:
         if (action == Action.EDIT) != (text is not None):
             raise InvalidDecision("Only editing requires candidate text")
-        with psycopg.connect(
-            self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
+        context = (
+            nullcontext(transaction)
+            if transaction is not None
+            else psycopg.connect(
+                self._url,
+                row_factory=dict_row,
+                connect_timeout=3,
+                options="-c statement_timeout=5000",
+            )
+        )
+        with context as connection:
+            policy = connection.execute(
+                "SELECT 1 FROM ingest.conversations WHERE id = %s "
+                "AND enabled AND knowledge_enabled FOR SHARE",
+                (conversation,),
+            ).fetchone()
+            if policy is None:
+                raise CandidateNotFound("No candidate matches this conversation and reference")
             row = connection.execute(
                 "SELECT id, subject, body, status, source_redacted FROM knowledge.candidates "
                 "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
@@ -92,6 +114,21 @@ class CandidateStore:
                 else CandidateText(row["subject"], row["body"])
             )
             candidate = row["id"]
+            if status == "approved":
+                sources = connection.execute(
+                    """
+                    SELECT count(*) AS linked, count(source.id) AS available
+                      FROM knowledge.candidate_sources link
+                      LEFT JOIN ingest.messages source ON source.id = link.message_id
+                       AND source.conversation_id = %s AND source.body_enc IS NOT NULL
+                     WHERE link.candidate_id = %s
+                    """,
+                    (conversation, candidate),
+                ).fetchone()
+                if sources is None or not sources["linked"]:
+                    raise InvalidDecision("The candidate has no available sources")
+                if sources["linked"] != sources["available"]:
+                    raise InvalidDecision("The candidate has unavailable sources")
             connection.execute(
                 "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
                 "updated_at = now(), "
