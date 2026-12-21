@@ -1,0 +1,8 @@
+- **Medium — An elapsed timeout can still permit fallback.** In `SubscriptionProvider.extract`, `deadline.expired()` records whether asyncio ran the timeout callback. If the transport finishes after the monotonic deadline while that callback is still pending, leaving the context cancels the callback. The adapter can then accept the late response or propagate `ProviderUnavailable` and invoke fallback. Check the monotonic deadline before accepting either outcome. The new tests cover transports that receive and suppress cancellation.
+- **Medium — Claude’s availability branch accepts malformed terminal payloads.** In `claude_output`, the typed status and reason are enough to trigger fallback even when a `success` envelope has a non-string `result` or an `error_during_execution` envelope has a malformed `errors` field. Validate the documented payload shape for each subtype before classifying availability. Preserve the documented `success` subtype with `is_error=true`.
+
+The prior high finding is resolved. Claude now requires initialization and matching session IDs throughout the stream. Rate-limit notices alone cannot authorize fallback. Codex failures and output validation errors stay outside the fallback path, and the trusted transport contract limits its `ProviderUnavailable` signal to pre-dispatch failures.
+
+Static review of the supplied diff. Tests were not run, and the wire decoder and redaction implementation were outside the supplied diff.
+
+VERDICT: pass

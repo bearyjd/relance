@@ -1,0 +1,98 @@
+"""Structure and display fields for extraction results from external providers."""
+
+from datetime import date
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from .provider import ExtractionInput
+from .redaction import Redactions
+
+
+class InvalidProviderOutput(ValueError):
+    """The provider response failed a protocol or output validation check."""
+
+
+class StrictOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class CitedOutput(StrictOutput):
+    sources: Annotated[list[str], Field(min_length=1)]
+    confidence: Annotated[float, Field(ge=0, le=1)]
+
+    @field_validator("sources")
+    @classmethod
+    def unique_sources(cls, sources: list[str]) -> list[str]:
+        if len(set(sources)) != len(sources):
+            raise ValueError("Duplicate extraction source")
+        return sources
+
+
+class Item(CitedOutput):
+    kind: Literal["ask", "commitment", "question", "waiting_on_them", "fyi"]
+    who: str
+    summary: Annotated[str, Field(max_length=160)]
+    directed_at_me: bool
+    due_date: str | None
+    due_hint: Annotated[str, Field(max_length=60)] | None
+    same_as: int | None
+
+    @field_validator("due_date")
+    @classmethod
+    def iso_date(cls, value: str | None) -> str | None:
+        if value is not None and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("Expected a calendar date in YYYY-MM-DD format")
+        return value
+
+
+class Knowledge(CitedOutput):
+    kind: Literal["person_fact", "decision", "recommendation", "link", "reference"]
+    subject: Annotated[str, Field(max_length=80)]
+    text: Annotated[str, Field(max_length=500)]
+
+
+class Resolution(CitedOutput):
+    ref: int
+    outcome: Literal["done", "withdrawn"]
+
+
+class ExtractionOutput(StrictOutput):
+    items: Annotated[list[Item], Field(max_length=10)]
+    knowledge: Annotated[list[Knowledge], Field(max_length=10)]
+    resolutions: Annotated[list[Resolution], Field(max_length=20)]
+
+
+def restore_output(
+    value: object, request: ExtractionInput, redactions: Redactions
+) -> dict[str, object]:
+    """Restore only checked display fields and validate the resulting lengths."""
+    try:
+        result = ExtractionOutput.model_validate(value)
+        messages = {row["mid"] for row in request["context"] + request["new"]}
+        open_refs = {item["ref"] for item in request["open_items"]}
+        if any(
+            not messages.issuperset(entry.sources)
+            for entry in (*result.items, *result.knowledge, *result.resolutions)
+        ):
+            raise InvalidProviderOutput("An extraction source is outside the supplied window")
+        if any(
+            item.who not in request["participants"]
+            or (item.same_as is not None and item.same_as not in open_refs)
+            for item in result.items
+        ) or any(row.ref not in open_refs for row in result.resolutions):
+            raise InvalidProviderOutput("An extraction reference was not supplied")
+        if result.knowledge and not request["conversation"]["knowledge"]:
+            raise InvalidProviderOutput("Knowledge output is disabled for this request")
+        for item in result.items:
+            item.summary = redactions.restore_text("summary", item.summary)
+            if item.due_hint is not None:
+                item.due_hint = redactions.restore_text("due_hint", item.due_hint)
+        for note in result.knowledge:
+            note.subject = redactions.restore_text("subject", note.subject)
+            note.text = redactions.restore_text("text", note.text)
+        return ExtractionOutput.model_validate(result.model_dump()).model_dump()
+    except ValidationError:
+        raise InvalidProviderOutput(
+            "Invalid extraction output structure or display length"
+        ) from None
