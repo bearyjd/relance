@@ -1,0 +1,27 @@
+from datetime import UTC, datetime, timedelta, timezone
+
+import pytest
+
+from relance.extraction.schedule import eligible_at, retry_at
+
+NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
+
+
+def test_conversation_waits_for_idle_unless_full_or_prioritized() -> None:
+    assert eligible_at(count=1, last_event=NOW, priority=False) == NOW + timedelta(minutes=10)
+    assert eligible_at(count=29, last_event=NOW, priority=True) == NOW + timedelta(minutes=2)
+    assert eligible_at(count=30, last_event=NOW, priority=False) == NOW
+    assert eligible_at(count=100, last_event=NOW, priority=True) == NOW
+    with pytest.raises(ValueError, match="queued work"):
+        eligible_at(count=0, last_event=NOW, priority=False)
+
+
+def test_retry_uses_an_aware_utc_clock_and_caps_unbounded_failure_counts() -> None:
+    local_now = NOW.astimezone(timezone(timedelta(hours=-4)))
+    assert retry_at(now=local_now, failures=1) == NOW + timedelta(minutes=1)
+    assert retry_at(now=NOW, failures=4) == NOW + timedelta(minutes=8)
+    assert retry_at(now=NOW, failures=10**20) == NOW + timedelta(minutes=30)
+    with pytest.raises(ValueError, match="aware timestamp"):
+        retry_at(now=NOW.replace(tzinfo=None), failures=1)
+    with pytest.raises(ValueError, match="failed attempt"):
+        retry_at(now=NOW, failures=0)

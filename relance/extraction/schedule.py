@@ -1,0 +1,27 @@
+"""Timing rules for one conversation's extraction work."""
+
+from datetime import UTC, datetime, timedelta
+
+MAX_BATCH = 30
+NORMAL_IDLE = timedelta(minutes=10)
+PRIORITY_IDLE = timedelta(minutes=2)
+INITIAL_RETRY = timedelta(minutes=1)
+MAX_RETRY = timedelta(minutes=30)
+
+
+def eligible_at(*, count: int, last_event: datetime, priority: bool) -> datetime:
+    """Return the earliest run time for ready work in one conversation."""
+    if type(count) is not int or count < 1 or last_event.utcoffset() is None:
+        raise ValueError("Extraction needs queued work and an aware timestamp")
+    last_event = last_event.astimezone(UTC)
+    if count >= MAX_BATCH:
+        return last_event
+    return last_event + (PRIORITY_IDLE if priority else NORMAL_IDLE)
+
+
+def retry_at(*, now: datetime, failures: int) -> datetime:
+    """Return the next availability after a transient provider failure."""
+    if type(failures) is not int or failures < 1 or now.utcoffset() is None:
+        raise ValueError("A retry needs a failed attempt and an aware timestamp")
+    delay = min(MAX_RETRY, INITIAL_RETRY * 2 ** min(failures - 1, 5))
+    return now.astimezone(UTC) + delay
