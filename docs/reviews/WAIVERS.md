@@ -124,3 +124,13 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - Pattern matching covers common identifier formats. Some formatted IBANs
   can consume short adjacent words, and atypical identifiers may be missed.
   The helper preserves the original text locally for display restoration.
+
+## feat/p2-isolated-runner
+
+- The builder and runtime use digest-pinned images and integrity-locked vendor
+  packages. Debian packages still track security updates at build time, as in
+  the app image. The isolated worker currently targets Linux AMD64.
+- The worker emits vendor events to the validating adapter, including terminal
+  failures needed to classify availability. Keep container logging disabled.
+  Durable backoff, refresh of the external Codex auth file, and real subscription
+  compatibility are later operator or integration work.

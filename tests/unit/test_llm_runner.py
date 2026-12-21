@@ -18,6 +18,7 @@ def test_worker_runs_one_cli_with_an_empty_home(
     codex = b'{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic"}}'
     credential = tmp_path / "credential"
     credential.write_bytes(synthetic if provider == "claude" else codex)
+    credential.chmod(0o400)
     monkeypatch.setattr(runner, "SECRET", credential)
     monkeypatch.setattr(runner, "SCRATCH", tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-excluded-from-worker")
@@ -91,14 +92,22 @@ def test_worker_requires_disposable_runtime(
     scratch_fs = "tmpfs" if memory else "overlay"
     mounts = (
         f"1 0 0:1 / / {root_options} - overlay overlay rw\n"
-        f"2 1 0:2 / {runner.SCRATCH} rw - {scratch_fs} {scratch_fs} rw"
+        f"2 1 0:2 / {runner.SCRATCH} rw,nodev,nosuid,noexec - {scratch_fs} {scratch_fs} rw"
     )
-    monkeypatch.setattr(Path, "read_text", lambda _: mounts)
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path: (
+            mounts if path.name == "mountinfo" else "NoNewPrivs: 1\nCapBnd: 0000000000000000\n"
+        ),
+    )
+    monkeypatch.setattr(Path, "iterdir", lambda _: iter([Path("lo")]))
     monkeypatch.setattr(os, "geteuid", lambda: uid)
+    monkeypatch.setattr(os, "getpid", lambda: 1)
     if accepted:
         runner.require_isolation()
     else:
-        with pytest.raises(runner.RunnerError, match="read-only root"):
+        with pytest.raises(runner.RunnerError, match="hardened non-root container"):
             runner.require_isolation()
 
 
@@ -125,3 +134,29 @@ def test_subprocess_capture_and_deadline(tmp_path: Path) -> None:
                 timeout=0.05,
             )
         )
+
+
+def test_extra_mount_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        Path, "read_text", lambda _: "1 0 0:1 / /run/unexpected ro - overlay overlay rw"
+    )
+    with pytest.raises(runner.RunnerError, match="unexpected mount"):
+        runner.require_isolation()
+
+
+def test_cli_ignores_invalid_invocations_and_reports_generic_runtime_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["runner", "other"])
+    assert runner.main() == 2
+    assert "Choose the claude or codex runner" in capsys.readouterr().err
+
+    def reject(*, require_provider_mounts: bool = False) -> None:
+        assert require_provider_mounts
+        raise runner.RunnerError("private synthetic detail")
+
+    monkeypatch.setattr(sys, "argv", ["runner", "codex"])
+    monkeypatch.setattr(runner, "require_isolation", reject)
+    assert runner.main() == 1
+    error = capsys.readouterr().err
+    assert "could not complete" in error and "private synthetic detail" not in error
