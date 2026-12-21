@@ -40,6 +40,7 @@ def choose(proposal: Proposal, items: list[Existing]) -> Dedupe:
         raise ValueError("A CRM proposal requires a source")
     overlapping: list[tuple[int, int]] = []
     matching_ref = None
+    blocked = []
     for item in items:
         if item.conversation != proposal.conversation or item.counterparty != proposal.counterparty:
             continue
@@ -49,13 +50,15 @@ def choose(proposal: Proposal, items: list[Existing]) -> Dedupe:
         overlap = len(item.sources & proposal.sources)
         if item.status in {"done", "dismissed"} or item.source_redacted:
             if explicit or proposal.sources <= item.sources:
-                return Dedupe("ignore", item.ref)
+                blocked.append(item.ref)
             continue
         if explicit:
             matching_ref = item.ref
         if overlap:
             overlapping.append((-overlap, item.ref))
 
+    if blocked:
+        return Dedupe("ignore", min(blocked))
     if overlapping:
         return Dedupe("merge", min(overlapping)[1])
     if matching_ref is not None:
