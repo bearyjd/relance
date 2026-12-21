@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 
 from relance.json_wire import decode_wire
 
-from .output import ExtractionOutput, InvalidProviderOutput, restore_output
+from .output import ExtractionOutput, InvalidProviderOutput, InvalidProviderProtocol, restore_output
 from .provider import ExtractionInput, LLMProvider
 from .redaction import redact
 
@@ -54,17 +54,17 @@ class CLITransport(Protocol):
 
 def events(stdout: bytes) -> Iterator[dict[str, object]]:
     if len(stdout) > MAX_OUTPUT:
-        raise InvalidProviderOutput("Provider response exceeded its size limit")
+        raise InvalidProviderProtocol("Provider response exceeded its size limit")
     lines = stdout.splitlines()
     if not lines or len(lines) > MAX_EVENTS:
-        raise InvalidProviderOutput("Provider response has an invalid event count")
+        raise InvalidProviderProtocol("Provider response has an invalid event count")
     for line in lines:
         try:
             event = decode_wire(line)
         except (ValueError, RecursionError):
-            raise InvalidProviderOutput("Malformed provider event") from None
+            raise InvalidProviderProtocol("Malformed provider event") from None
         if not isinstance(event, dict):
-            raise InvalidProviderOutput("Expected a provider event object")
+            raise InvalidProviderProtocol("Expected a provider event object")
         yield event
 
 
@@ -83,9 +83,9 @@ def claude_output(response: CLIResponse) -> object:
     for event in events(response.stdout):
         kind = event.get("type")
         if terminal is not None:
-            raise InvalidProviderOutput("Unexpected event after Claude result")
+            raise InvalidProviderProtocol("Unexpected event after Claude result")
         if event.get("parent_tool_use_id") is not None:
-            raise InvalidProviderOutput("Unexpected Claude subagent activity")
+            raise InvalidProviderProtocol("Unexpected Claude subagent activity")
         if session is None:
             session_id = event.get("session_id")
             if (
@@ -94,18 +94,18 @@ def claude_output(response: CLIResponse) -> object:
                 or not isinstance(session_id, str)
                 or not session_id
             ):
-                raise InvalidProviderOutput("Missing Claude session initialization")
+                raise InvalidProviderProtocol("Missing Claude session initialization")
             if event.get("tools") != [] or event.get("mcp_servers") != []:
-                raise InvalidProviderOutput("Claude session did not attest to an empty tool set")
+                raise InvalidProviderProtocol("Claude session did not attest to an empty tool set")
             session = session_id
             continue
         if event.get("session_id") != session:
-            raise InvalidProviderOutput("Unexpected Claude session identifier")
+            raise InvalidProviderProtocol("Unexpected Claude session identifier")
         if kind == "rate_limit_event":
             info = event.get("rate_limit_info")
             status = info.get("status") if isinstance(info, dict) else None
             if status not in ("allowed", "allowed_warning", "rejected"):
-                raise InvalidProviderOutput("Malformed Claude rate-limit event")
+                raise InvalidProviderProtocol("Malformed Claude rate-limit event")
         elif kind == "assistant":
             message = event.get("message")
             content = message.get("content") if isinstance(message, dict) else None
@@ -113,20 +113,20 @@ def claude_output(response: CLIResponse) -> object:
                 not isinstance(block, dict) or block.get("type") not in ("text", "thinking")
                 for block in content
             ):
-                raise InvalidProviderOutput("Unexpected Claude assistant activity")
+                raise InvalidProviderProtocol("Unexpected Claude assistant activity")
         elif kind == "result":
             terminal = event
         else:
-            raise InvalidProviderOutput("Unexpected Claude event")
+            raise InvalidProviderProtocol("Unexpected Claude event")
     if terminal is None or type(terminal.get("is_error")) is not bool:
-        raise InvalidProviderOutput("Missing or malformed Claude result")
+        raise InvalidProviderProtocol("Missing or malformed Claude result")
     if (
         terminal.get("permission_denials", []) != []
         or terminal.get("deferred_tool_use") is not None
     ):
-        raise InvalidProviderOutput("Unexpected tool activity in Claude result")
+        raise InvalidProviderProtocol("Unexpected tool activity in Claude result")
     if terminal.get("structured_output") is not None:
-        raise InvalidProviderOutput("Unexpected structured tool output in Claude result")
+        raise InvalidProviderProtocol("Unexpected structured tool output in Claude result")
     status = terminal.get("api_error_status")
     reason = terminal.get("terminal_reason")
     if terminal["is_error"] is True:
@@ -134,13 +134,13 @@ def claude_output(response: CLIResponse) -> object:
         errors = terminal.get("errors")
         if subtype == "success":
             if not isinstance(terminal.get("result"), str):
-                raise InvalidProviderOutput("Malformed Claude API failure result")
+                raise InvalidProviderProtocol("Malformed Claude API failure result")
         elif subtype == "error_during_execution" and (
             not isinstance(errors, list)
             or not errors
             or any(not isinstance(error, str) for error in errors)
         ):
-            raise InvalidProviderOutput("Malformed Claude execution failure result")
+            raise InvalidProviderProtocol("Malformed Claude execution failure result")
         if (
             subtype in ("success", "error_during_execution")
             and reason in ("api_error", "blocking_limit")
@@ -156,7 +156,7 @@ def claude_output(response: CLIResponse) -> object:
         or reason not in (None, "completed")
         or terminal.get("errors", []) != []
     ):
-        raise InvalidProviderOutput("Claude did not exit with a successful result")
+        raise InvalidProviderProtocol("Claude did not exit with a successful result")
     return output_json(terminal.get("result"))
 
 
@@ -169,19 +169,19 @@ def codex_output(response: CLIResponse) -> object:
         kind = event.get("type")
         if phase == "new" and kind == "thread.started":
             if not isinstance(event.get("thread_id"), str) or not event["thread_id"]:
-                raise InvalidProviderOutput("Missing Codex thread identifier")
+                raise InvalidProviderProtocol("Missing Codex thread identifier")
             phase = "thread"
         elif phase == "thread" and kind == "turn.started":
             phase = "turn"
         elif phase == "turn" and kind in ("item.started", "item.updated", "item.completed"):
             item = event.get("item")
             if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
-                raise InvalidProviderOutput("Malformed Codex item")
+                raise InvalidProviderProtocol("Malformed Codex item")
             item_id = item["id"]
             item_type = item.get("type")
             text = item.get("text")
             if item_id in completed or not isinstance(text, str):
-                raise InvalidProviderOutput("Malformed or repeated Codex item")
+                raise InvalidProviderProtocol("Malformed or repeated Codex item")
             if item_type == "reasoning":
                 if kind == "item.started" and item_id not in active:
                     active.add(item_id)
@@ -191,7 +191,7 @@ def codex_output(response: CLIResponse) -> object:
                     active.discard(item_id)
                     completed.add(item_id)
                 else:
-                    raise InvalidProviderOutput("Unexpected Codex reasoning sequence")
+                    raise InvalidProviderProtocol("Unexpected Codex reasoning sequence")
             elif (
                 item_type == "agent_message"
                 and kind == "item.completed"
@@ -201,21 +201,21 @@ def codex_output(response: CLIResponse) -> object:
                 message = text
                 completed.add(item_id)
             else:
-                raise InvalidProviderOutput("Unexpected Codex item activity")
+                raise InvalidProviderProtocol("Unexpected Codex item activity")
         elif phase == "turn" and kind in ("turn.completed", "turn.failed"):
             if active:
-                raise InvalidProviderOutput("Codex turn ended with an active item")
+                raise InvalidProviderProtocol("Codex turn ended with an active item")
             if kind == "turn.failed":
                 error = event.get("error")
                 if not isinstance(error, dict) or not isinstance(error.get("message"), str):
-                    raise InvalidProviderOutput("Malformed Codex failure event")
+                    raise InvalidProviderProtocol("Malformed Codex failure event")
             phase = kind
         else:
-            raise InvalidProviderOutput("Unexpected Codex event")
+            raise InvalidProviderProtocol("Unexpected Codex event")
     if phase == "turn.failed":
         raise ProviderInterrupted("Codex could not complete extraction")
     if phase != "turn.completed" or response.exit_code or message is None:
-        raise InvalidProviderOutput("Codex did not exit with a successful result")
+        raise InvalidProviderProtocol("Codex did not exit with a successful result")
     return output_json(message)
 
 
