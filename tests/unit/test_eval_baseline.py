@@ -32,6 +32,11 @@ def test_comparison_covers_metrics_and_safety_counts() -> None:
     assert compare(baseline, baseline) == []
     improved = {"items": {"ask": {"precision": 0.9, "recall": 0.9}}, "false_close_rate": 0.01}
     assert compare(improved, baseline) == []
+    precision_regression = {
+        "items": {"ask": {"precision": 0.7, "recall": 0.8}},
+        "false_close_rate": 0.02,
+    }
+    assert compare(precision_regression, baseline) == ["items.ask.precision"]
     assert set(compare(measured, baseline)) == {"items.ask.recall", "false_close_rate"}
     with pytest.raises(ValueError, match="exactly the current metric set"):
         compare(measured, {})
@@ -67,7 +72,14 @@ def test_workflow_command_writes_report_and_fails_a_regression(tmp_path: Path) -
     assert set(result) == {"provider", "segments", "metrics", "regressions"}
     assert result["provider"] == "fake"
     assert result["segments"] == 400
-    assert set(result["metrics"]) == set(json.loads((ROOT / "eval/baseline.json").read_text()))
+    nominal = json.loads((ROOT / "eval/baseline.json").read_text())
+    commitment_count = nominal["corpus"]["item_labels"]["commitment"]
+    combined = commitment_count + nominal["corpus"]["item_labels"]["ask"]
+    nominal["corpus"]["item_labels"]["commitment"] += 1
+    nominal["items"]["commitment"]["recall"] = commitment_count / (commitment_count + 1)
+    nominal["ask_commitment"]["recall"] = combined / (combined + 1)
+    assert result["metrics"] == nominal
+    assert set(result["regressions"]) == {"items.commitment.recall", "ask_commitment.recall"}
 
 
 def test_eval_report_contains_only_expected_aggregate_fields(
@@ -76,11 +88,15 @@ def test_eval_report_contains_only_expected_aggregate_fields(
     from relance.extraction.eval_cli import main
 
     report = tmp_path / "fixture-report.json"
+    baseline = tmp_path / "fixture-baseline.json"
+    thresholds = json.loads((ROOT / "eval/baseline.json").read_text())
+    thresholds["items"]["ask"]["precision"] -= 0.01
+    baseline.write_text(json.dumps(thresholds))
     monkeypatch.chdir(ROOT)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["relance-eval", "--baseline", "eval/baseline.json", "--report", str(report)],
+        ["relance-eval", "--baseline", str(baseline), "--report", str(report)],
     )
     assert main() == 0
     result = json.loads(report.read_text())
