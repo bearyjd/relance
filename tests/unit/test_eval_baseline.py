@@ -62,3 +62,50 @@ def test_workflow_command_writes_report_and_fails_a_regression(tmp_path: Path) -
     result = json.loads(report.read_text())
     assert "items.commitment.recall" in result["regressions"]
     assert result["provider"] == "fake" and "messages" not in result
+
+
+def test_eval_report_contains_only_expected_aggregate_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from relance.extraction.eval_cli import main
+
+    report = tmp_path / "fixture-report.json"
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["relance-eval", "--baseline", "eval/baseline.json", "--report", str(report)],
+    )
+    assert main() == 0
+    result = json.loads(report.read_text())
+    assert set(result) == {"provider", "segments", "metrics", "regressions"}
+    assert result["regressions"] == []
+    assert result["metrics"] == json.loads((ROOT / "eval/baseline.json").read_text())
+
+
+def test_bad_corpus_fails_without_printing_fixture_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from relance.extraction.eval_cli import main
+
+    corpus = tmp_path / "invalid.jsonl"
+    report = tmp_path / "fixture-report.json"
+    corpus.write_text('{"unrecognized": "synthetic private input marker"}\n')
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "relance-eval",
+            "--baseline",
+            str(ROOT / "eval/baseline.json"),
+            "--corpus",
+            str(corpus),
+            "--report",
+            str(report),
+        ],
+    )
+    assert main() == 2
+    assert not report.exists()
+    output = capsys.readouterr()
+    assert "could not validate" in output.err
+    assert "synthetic private input marker" not in output.err + output.out
