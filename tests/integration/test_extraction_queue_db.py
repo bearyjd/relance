@@ -15,12 +15,13 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from psycopg import sql
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
+from relance.extraction.leases import Leases
 from relance.extraction.queue import ExtractionQueue, IngestEvent, collect_events
 from relance.extraction.reader import IngestReader
 from relance.ingest.app import create_app
@@ -230,3 +231,63 @@ def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: 
         assert connection.execute(
             "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
         ).fetchone() == (True,)
+
+
+def test_lease_retries_and_settlement_are_atomic_and_scoped(database_url: str) -> None:
+    queue = ExtractionQueue(database_url)
+    leases = Leases(database_url)
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    store = IngestStore(database_url, FieldProtector(secrets.token_bytes(32)), owner)
+    sender = str(uuid4())
+    conversation = store.enable(sender, "direct", "Synthetic scheduled work")
+    message = store.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": 1760000000000, "message": "Synthetic work"},
+        }
+    )
+    assert message is not None
+    assert queue.consume(0, [IngestEvent(1, "message.created", conversation, message, NOW)])
+    first = leases.claim(conversation)
+    assert first is not None and first.jobs[0].message_id == message
+    assert leases.claim(conversation) is None
+    assert leases.defer(first)
+    assert leases.claim(conversation) is None
+
+    with psycopg.connect(database_url) as connection:
+        assert connection.execute(
+            "SELECT attempts FROM core.extraction_pending WHERE message_id = %s", (message,)
+        ).fetchone() == (1,)
+        connection.execute(
+            "UPDATE core.extraction_pending SET ready_at = now() WHERE message_id = %s", (message,)
+        )
+    claimed = leases.claim(conversation)
+    assert claimed is not None and claimed.id != first.id
+    assert not leases.settle(first, lambda _: pytest.fail("An old lease reached the writer"))
+    assert queue.consume(1, [IngestEvent(2, "message.edited", conversation, message, NOW)])
+    assert not leases.settle(claimed, lambda _: pytest.fail("A stale source reached the writer"))
+
+    fresh = leases.claim(conversation)
+    assert fresh is not None and fresh.jobs[0].event_seq == 2
+    marker = uuid4()
+
+    def persist(connection: psycopg.Connection[DictRow]) -> None:
+        connection.execute(
+            "INSERT INTO crm.items (id, kind, channel, conversation_id, summary, confidence) "
+            "VALUES (%s, 'ask', 'signal', %s, 'Synthetic settled item', 0.9)",
+            (marker, conversation),
+        )
+
+    def fail(connection: psycopg.Connection[DictRow]) -> None:
+        persist(connection)
+        raise RuntimeError("Synthetic callback failure")
+
+    with pytest.raises(RuntimeError, match="callback failure"):
+        leases.settle(fresh, fail)
+    with psycopg.connect(database_url) as connection:
+        assert (
+            connection.execute("SELECT 1 FROM crm.items WHERE id = %s", (marker,)).fetchone()
+            is None
+        )
+    assert leases.settle(fresh, persist)
+    assert leases.claim(conversation) is None

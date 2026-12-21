@@ -102,7 +102,7 @@ class ExtractionQueue:
               (message_id, conversation_id, event_seq, last_activity_at)
             VALUES (%s, %s, %s, %s)
             ON CONFLICT (message_id) DO UPDATE SET
-              event_seq = EXCLUDED.event_seq,
+              event_seq = EXCLUDED.event_seq, lease_id = NULL, lease_until = NULL,
               last_activity_at = GREATEST(
                   core.extraction_pending.last_activity_at, EXCLUDED.last_activity_at
               ),
