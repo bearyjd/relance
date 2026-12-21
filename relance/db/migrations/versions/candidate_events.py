@@ -18,8 +18,10 @@ def upgrade() -> None:
             at timestamptz NOT NULL DEFAULT now()
         )
     """)
-    op.execute("CREATE INDEX candidate_events_candidate ON knowledge.candidate_events (candidate_id)")
+    op.execute(
+        "CREATE INDEX candidate_events_candidate ON knowledge.candidate_events (candidate_id)"
+    )
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0005 requires a compatible forward fix to preserve candidate events")
+    raise RuntimeError("Revision 0005 needs a forward fix to preserve candidate events")
