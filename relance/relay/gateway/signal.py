@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+import re
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
+
+from relance.json_wire import decode_wire
 
 Json = dict[str, Any]
 Stream = Literal["ingest", "self"]
@@ -99,6 +102,28 @@ METADATA = {
 }
 
 
+E164 = re.compile(r"\+[1-9][0-9]{7,14}")
+
+
+def matches_address(
+    aci: str,
+    number: object,
+    legacy: object,
+    owner_aci: str,
+    identifiers: set[str],
+) -> bool:
+    if number is not None and (not isinstance(number, str) or not E164.fullmatch(number)):
+        return False
+    owner = aci == owner_aci
+    if number is not None and (number in identifiers) != owner:
+        return False
+    return legacy is None or (isinstance(legacy, str) and legacy in (aci, number))
+
+
+def positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
 def classify(
     envelope: Json,
     owner_aci: str,
@@ -109,9 +134,14 @@ def classify(
     if source is None or len(variants) != 1 or envelope.keys() & DESTINATION_KEYS:
         return None
     own = source == owner_aci
-    for alias in (envelope.get("source"), envelope.get("sourceNumber")):
-        if isinstance(alias, str) and (alias in identifiers) != own:
-            return None
+    if not matches_address(
+        source,
+        envelope.get("sourceNumber"),
+        envelope.get("source"),
+        owner_aci,
+        identifiers,
+    ):
+        return None
     variant = next(iter(variants))
     value = object_or_empty(envelope[variant])
     if not value:
@@ -127,31 +157,35 @@ def classify(
             if sent.keys() - (DESTINATION_KEYS | {"editMessage"}):
                 return None
             edit = object_or_empty(sent["editMessage"])
-            if set(edit) != {"targetSentTimestamp", "dataMessage"}:
+            if set(edit) != {"targetSentTimestamp", "dataMessage"} or not positive_int(
+                edit["targetSentTimestamp"]
+            ):
                 return None
             data = object_or_empty(edit["dataMessage"])
             if data.keys() & DESTINATION_KEYS:
                 return None
         destination = aci_or_none(sent.get("destinationUuid"))
-        legacy = {
-            sent[key]
-            for key in ("destination", "destinationNumber")
-            if isinstance(sent.get(key), str)
-        }
         if "groupInfo" in data:
-            if destination is not None or legacy:
+            if any(sent.get(key) is not None for key in DESTINATION_KEYS):
                 return None
             own_direct = False
         else:
-            if destination is None or any(
-                (alias in identifiers) != (destination == owner_aci) for alias in legacy
+            if destination is None or not matches_address(
+                destination,
+                sent.get("destinationNumber"),
+                sent.get("destination"),
+                owner_aci,
+                identifiers,
             ):
                 return None
             own_direct = destination == owner_aci
         is_edit = "editMessage" in sent
     elif variant in {"editMessage", "dataMessage"}:
         is_edit = variant == "editMessage"
-        if is_edit and set(value) != {"targetSentTimestamp", "dataMessage"}:
+        if is_edit and (
+            set(value) != {"targetSentTimestamp", "dataMessage"}
+            or not positive_int(value["targetSentTimestamp"])
+        ):
             return None
         data = object_or_empty(value.get("dataMessage")) if is_edit else value
         if data.keys() & DESTINATION_KEYS:
@@ -162,7 +196,7 @@ def classify(
         return ("ingest", {**selected, variant: value}) if not own else None
 
     if (
-        type(data.get("timestamp")) is not int
+        not positive_int(data.get("timestamp"))
         or data.keys() & VARIANTS
         or (
             "groupInfo" in data
@@ -174,15 +208,18 @@ def classify(
         return "ingest", {**selected, variant: value}
 
     text = data.get("message")
-    if is_edit or not isinstance(text, str) or data.get("viewOnce"):
+    if is_edit or not isinstance(text, str) or data.get("viewOnce", False) is not False:
         return None
     filtered = {"timestamp": data["timestamp"], "message": text}
     quote = object_or_empty(data.get("quote"))
-    if "id" in quote:
-        filtered["quote"] = {key: quote[key] for key in ("id", "authorUuid") if key in quote}
+    quote_id = quote.get("id")
+    quote_author = aci_or_none(quote.get("authorUuid"))
+    if type(quote_id) is int and quote_id > 0 and quote_author is not None:
+        filtered["quote"] = {"id": quote_id, "authorUuid": quote_author}
+    device = selected.get("sourceDevice")
     return "self", {
         "sourceUuid": owner_aci,
-        "sourceDevice": selected.get("sourceDevice"),
+        "sourceDevice": device if type(device) is int and device > 0 else None,
         "timestamp": data["timestamp"],
         "dataMessage": filtered,
     }
@@ -199,7 +236,7 @@ class SignalConnection:
 
     async def _read(self) -> Json:
         try:
-            frame = json.loads(await self._reader.readuntil(b"\n"))
+            frame = decode_wire(await self._reader.readuntil(b"\n"))
         except (
             OSError,
             ValueError,
@@ -252,7 +289,9 @@ class SignalConnection:
         if account.get("aci") != configured_aci:
             raise SignalUnavailable("Signal daemon account does not match the configured owner")
         number = account.get("number")
-        return {configured_aci, number} if isinstance(number, str) and number else {configured_aci}
+        if number is not None and (not isinstance(number, str) or not E164.fullmatch(number)):
+            raise SignalUnavailable("Signal daemon returned an invalid owner number")
+        return {configured_aci} if number is None else {configured_aci, number}
 
     async def send_self(self, owner_aci: str, text: str, *, notify: bool) -> int:
         response = object_or_empty(

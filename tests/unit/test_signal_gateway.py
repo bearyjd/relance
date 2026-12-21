@@ -5,6 +5,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import httpx2
@@ -13,7 +14,13 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message, Scope
 
 from relance.relay.gateway.app import MAX_BODY, GatewayTokens, create_app, from_env
-from relance.relay.gateway.signal import Json, SignalAdapter, SignalUnavailable, classify
+from relance.relay.gateway.signal import (
+    Json,
+    SignalAdapter,
+    SignalConnection,
+    SignalUnavailable,
+    classify,
+)
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
 OTHER = "00000000-0000-4000-8000-000000000002"
@@ -163,6 +170,12 @@ def test_http_gateway(tmp_path: Path) -> None:
                         "/self-message", headers=authorization(token), json={"text": "Example"}
                     )
                     assert denied.status_code == 401
+                duplicate = await client.post(
+                    "/self-message",
+                    content=b'{"text":"A","text":"B"}',
+                    headers=send,
+                )
+                assert duplicate.status_code == 422
                 assert not calls
                 text = '{"groupId":"example","recipient":["example"]}'
                 valid = await client.post("/self-message", json={"text": text}, headers=send)
@@ -423,3 +436,57 @@ def test_gateway_factory_loads_separate_tokens(
         from_env()
     with pytest.raises(ValueError, match="distinct"):
         GatewayTokens(TOKENS.ingest, TOKENS.ingest, TOKENS.send)
+
+
+@pytest.mark.parametrize(
+    "value", [b'{"name":"A","name":"B"}', b'{"number":NaN}', b'{"number":1e999}']
+)
+def test_socket_reader_rejects_invalid_json_values(value: bytes) -> None:
+    async def run() -> None:
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"jsonrpc":"2.0","result":' + value + b"}\n")
+        reader.feed_eof()
+        connection = SignalConnection(reader, MagicMock())
+        with pytest.raises(SignalUnavailable, match="invalid frame"):
+            await connection._read()
+
+    asyncio.run(run())
+
+
+def test_routing_aliases_and_self_metadata_are_validated() -> None:
+    owner = str(OWNER)
+    for addresses in (
+        {"destinationUuid": OTHER, "destination": "unrelated"},
+        {"destinationUuid": OTHER, "destinationNumber": {}},
+        {
+            "destinationUuid": OTHER,
+            "destinationNumber": "+12025550101",
+            "destination": "+12025550102",
+        },
+        {"destinationUuid": False, "groupInfo": {"groupId": "fixture"}},
+    ):
+        envelope = {
+            "sourceUuid": owner,
+            "syncMessage": {"sentMessage": {"timestamp": 1, "message": "Fixture", **addresses}},
+        }
+        assert classify(envelope, owner, {owner}) is None
+
+    envelope = {
+        "sourceUuid": owner,
+        "sourceDevice": {},
+        "dataMessage": {
+            "timestamp": 1,
+            "message": "Fixture",
+            "quote": {"id": True, "authorUuid": {}},
+        },
+    }
+    assert classify({**envelope, "sourceNumber": 1}, owner, {owner}) is None
+    assert classify(envelope, owner, {owner}) == (
+        "self",
+        {
+            "sourceUuid": owner,
+            "sourceDevice": None,
+            "timestamp": 1,
+            "dataMessage": {"timestamp": 1, "message": "Fixture"},
+        },
+    )

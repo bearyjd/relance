@@ -1,0 +1,9 @@
+The duplicate-key fix closes the previously reported ingest/self routing issue on the Unix socket. The classifier now rejects the conflicting aliases covered by the added tests, and the self payload validates device and quote metadata before emitting it.
+
+- **Medium · HTTP JSON still accepts duplicate fields.** `app.py`’s `parse_body` uses Pydantic’s JSON decoder directly. Strict model validation and `extra="forbid"` enforce field types and names, but still allow repeated `text` keys. Decode the bounded body with the shared duplicate-key hook before calling `SelfMessage.model_validate`, and keep the generic 422 response for invalid input.
+- **Medium · Socket JSON still accepts non-finite numbers.** `signal.py`’s `_read` uses Python’s default handling of `NaN` and infinities. A non-finite value in forwarded ingest metadata or message content can then be serialized as invalid NDJSON. Reject nonstandard constants and numeric overflow during decoding, and set `allow_nan=False` when serializing stream frames.
+- **Medium · Self-message validation accepts malformed privacy flags and timestamps.** `classify` uses truthiness for `viewOnce`, so malformed falsey values are treated as ordinary messages. It also emits zero and negative message timestamps, and the edit branches accept any value for `targetSentTimestamp`. Require a JSON boolean when `viewOnce` is supplied, drop view-once messages, and validate message and edit-target timestamps as positive integers before forwarding.
+
+Both disconnect paths release their stream reservations. A failed body write triggers shielded iterator closure. An idle disconnect cancels the pending read and closes the Unix socket during unwind. If cancellation interrupts unsubscribe, cleanup relies on signal-cli removing subscriptions when the socket closes. The self stream owns no daemon subscription.
+
+VERDICT: pass

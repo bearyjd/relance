@@ -17,6 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
+from relance.json_wire import decode_wire
+
 from .signal import MAX_TEXT, TIMEOUT, Json, SignalAdapter, SignalUnavailable, Stream
 
 MAX_BODY = 64 * 1024
@@ -97,8 +99,8 @@ async def parse_body(request: Request) -> SelfMessage:
             raise HTTPException(status_code=413, detail="Request too large")
         body.extend(chunk)
     try:
-        return SelfMessage.model_validate_json(body)
-    except ValidationError:
+        return SelfMessage.model_validate(decode_wire(body))
+    except (ValidationError, ValueError, RecursionError):
         raise HTTPException(status_code=422, detail="Expected a self-message text") from None
 
 
@@ -137,7 +139,9 @@ def create_app(adapter: SignalAdapter, tokens: GatewayTokens) -> FastAPI:
         try:
             async with aclosing(adapter.events()) as events:
                 async for destination, envelope in events:
-                    frame = (json.dumps(envelope, ensure_ascii=True) + "\n").encode("ascii")
+                    frame = (
+                        json.dumps(envelope, ensure_ascii=True, allow_nan=False) + "\n"
+                    ).encode("ascii")
                     if destination == "ingest":
                         yield frame
                     elif self_queue is not None:
