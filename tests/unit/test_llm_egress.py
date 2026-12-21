@@ -139,3 +139,25 @@ def test_concurrent_listeners_share_process_slots_and_recover(
             await egress.close(held_beta)
 
     asyncio.run(run())
+
+
+def test_listener_shuts_down_with_a_client_still_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        slots = BoundedSemaphore(1)
+        monkeypatch.setattr(egress, "_process_slots", slots)
+        path = tmp_path / "relay"
+        async with asyncio.timeout(3):
+            async with egress.listener("claude", path):
+                reader, writer = await asyncio.open_unix_connection(path)
+                while slots.acquire(blocking=False):
+                    slots.release()
+                    await asyncio.sleep(0)
+            assert await reader.read() == b""
+            await egress.close(writer)
+            assert slots.acquire(blocking=False)
+            slots.release()
+            assert not path.exists()
+
+    asyncio.run(run())
