@@ -20,6 +20,7 @@ from .message_types import Deletion, Reaction, edit_body, message_action, messag
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_TS = 253402300799999
+MAX_WINDOW_BODY_CHARS = 12_000
 MESSAGE_COLUMNS = sql.SQL(
     "id, from_me, author_key, sent_at, sent_ts_ms, kind, body_enc, key_version, "
     "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds, edited_at"
@@ -609,11 +610,16 @@ class IngestStore:
                     captured_at - timedelta(hours=72),
                 ),
             ).fetchall()
-            prior = [message for message in self._decoded_messages(context) if message["text"]][:20]
+            prior = [
+                message
+                for message in self._decoded_messages(context)
+                if message["text"] and len(message["text"]) <= MAX_WINDOW_BODY_CHARS
+            ][:20]
             messages = [*reversed(prior), *new_messages]
             quote_targets = self._window_quotes(connection, conversation, messages)
-            for message in messages:
-                message["text"] = message["text"][:4000]
+            for message in new_messages:
+                if len(message["text"]) > MAX_WINDOW_BODY_CHARS:
+                    message["text"] = None
             return {
                 "conversation_id": conversation,
                 "captured_at": captured_at,

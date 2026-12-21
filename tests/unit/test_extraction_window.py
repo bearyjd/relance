@@ -98,3 +98,14 @@ def test_window_rejects_a_serialized_request_over_its_limit() -> None:
     rows = [message(index, text="☀" * 4000) for index in range(10)]
     with pytest.raises(UnavailableWindow, match="serialized size"):
         build_window(snapshot(rows), {row.id for row in rows}, [], timezone="UTC")
+
+
+def test_window_removes_the_oldest_optional_context_to_fit() -> None:
+    rows = [message(index, text="☀" * 4000) for index in range(10)]
+    window = build_window(
+        snapshot(rows, {rows[-1].id: rows[0].id}), {rows[-1].id}, [], timezone="UTC"
+    )
+    assert len(window.request["context"]) < len(rows) - 1
+    assert window.request["new"][0]["text"] == rows[-1].text
+    assert "quote" not in window.request["new"][0]
+    assert "m1" not in window.sources

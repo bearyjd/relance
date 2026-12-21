@@ -154,6 +154,11 @@ Details, prompt, schema and metrics are in `EVAL.md`.
 - **Persistence boundary:** the window only prepares a request. Before enabling any result writer, bind
   results to the source versions and enabled policy inside the commit boundary with ingest mutation and
   erasure processing. A second HTTP read followed by an independent write can still race a source change.
+  Model dispatch needs the same explicit ordering against allowlist changes and source deletion. A prepared
+  snapshot is never an authorization to dispatch.
+- **Size limits:** serialized requests drop optional context before failing oversized new batches.
+  The scheduler must split a fresh batch when it hits this limit and surface individual bodies that
+  exceed the API limit. The model never receives a body cut at that limit.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
 - **Source deletion:** model citations are for display and evidence validation. Privacy dependencies
   use every trusted message shown in a request, even when the model omits it from the citations.
