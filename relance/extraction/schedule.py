@@ -23,5 +23,5 @@ def retry_at(*, now: datetime, failures: int) -> datetime:
     """Return the next availability after a transient provider failure."""
     if type(failures) is not int or failures < 1 or now.utcoffset() is None:
         raise ValueError("A retry needs a failed attempt and an aware timestamp")
-    delay = min(MAX_RETRY, INITIAL_RETRY * 2 ** min(failures - 1, 5))
+    delay = min(MAX_RETRY, INITIAL_RETRY * (1 << min(failures - 1, 5)))
     return now.astimezone(UTC) + delay

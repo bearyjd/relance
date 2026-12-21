@@ -1,6 +1,6 @@
 # Extraction contract and eval tests final review
 
-Reviewed commit `e998bc3a` (see PR #37 for the full SHA).
+Reviewed commit `e998bc34e2f5ffb49e29fdc51cf481ee6045efbf`.
 
 1. **Medium** `tests/unit/test_ingest_route_boundaries.py:73` — The database-error privacy assertions depend on pytest’s configured log capture level. At the default `WARNING` level, a regression that logs exception text at `INFO` or `DEBUG` can pass. Set `caplog` to capture the ingest logger at `DEBUG` during the requests and retain the marker checks against logs and both output streams.
 
