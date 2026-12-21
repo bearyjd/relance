@@ -258,3 +258,7 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - The isolated worker uses an independent container lifetime limit. The CLI performs TLS
   verification through the numeric destination allowlist. Its worker-local proxy may drain until
   the outer deadline. The host relay closes active sockets before releasing its admission slots.
+
+- The runner cancellation follow-up confirms absence after local Podman has settled. A slow
+  engine can exhaust the cleanup deadline before the final check. The launcher logs unconfirmed
+  cleanup and the worker still has its independent container lifetime limit.
