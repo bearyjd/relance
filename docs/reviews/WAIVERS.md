@@ -162,3 +162,13 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - Retraction events for disabled conversations can leave an ID-only quote refresh in the queue.
   The collector has no model connection or body-read path. The future claim path must recheck the
   allowlist before reading any source.
+
+## CRM browser
+
+- The owner browser already holds credentials to read enabled message bodies. Its CRM grants allow
+  reading item rows and updating only lifecycle columns. Route authentication, current consent, the
+  item revision, and the state transition are checked in the session transaction. PostgreSQL does
+  not enforce the application's session with an independent row-level policy.
+- The initial lists cap results at 100. The app has no production extraction writer. Before one
+  writes items, it must store every prompt privacy dependency and the display filters must check
+  those dependencies as well as the visible citations.

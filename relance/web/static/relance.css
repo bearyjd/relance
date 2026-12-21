@@ -29,3 +29,5 @@ input, select { padding: .35rem .5rem; border: 1px solid #7e948b; border-radius:
   a { color: #93dfcd; }
   small, time { color: #a4bdb3; }
 }
+.item-actions { margin-top: .7rem; }
+[aria-current="page"] { font-weight: 750; }

@@ -1,0 +1,11 @@
+1. **Medium — `relance/web/item_views.py:31`.** Erasure masking checks the item’s redaction flag and the messages recorded in `crm.item_sources`. The design allows extraction to use earlier messages as context and permits the model to cite a subset of its inputs. If an item incorporates private text from an uncited input, deleting that input leaves the query able to render the summary and due hint. The supplied change does not establish that `crm.item_sources` includes every input the item depends on. Record privacy dependencies independently of display citations and use those dependencies for immediate masking and durable redaction.
+
+2. **Medium — `relance/deploy.py:105`.** The web role can read CRM rows for disabled conversations, directly change lifecycle columns, and insert item events independently of a state change. The HTTP scope checks and transaction therefore provide no protection if the web database credential is compromised. Grant access through scoped database views and a narrowly privileged mutation function that checks conversation state and writes the item transition and event together.
+
+3. **Medium — `relance/web/browser.py:292`.** Owner forms identify an item and action without identifying the revision the owner reviewed. A worker can revise an open item’s summary after the owner loads the page, and a subsequent **Done** can close the revised item because the transition remains valid. Include an item revision in the form and compare it under the existing row lock. Return `409` when the reviewed revision has changed.
+
+4. **Low — `relance/web/item_views.py:68`.** `LIMIT 101` bounds the returned rows, but the query can still evaluate source checks and order a much larger eligible set. The overflow notice also leaves later eligible items inaccessible from that view. Use indexed ordering and keyset pagination, and evaluate source masking and link aggregation for the selected page.
+
+`relance/web/auth.py` is absent from the supplied diff. The route delegates to `authorized_write`, but the mocked test does not verify how expiry is handled while a database write waits for a lock.
+
+VERDICT: pass

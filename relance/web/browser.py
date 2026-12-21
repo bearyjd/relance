@@ -2,13 +2,14 @@
 
 import asyncio
 import os
+import re
 import secrets
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Annotated, Protocol, cast
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -16,16 +17,19 @@ import httpx2
 import psycopg
 from anyio import to_thread
 from fastapi import FastAPI, HTTPException, Request
+from fastapi import Path as RoutePath
 from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
 
 from .auth import LIFETIME, InactiveSession, Sessions
+from .item_views import VIEWS, ItemViews
 
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
@@ -98,6 +102,9 @@ def create_app(
     sessions: Sessions,
     discovery: Discovery,
     allowed_hosts: list[str],
+    *,
+    item_views: ItemViews | None = None,
+    items: ItemStore | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -130,7 +137,9 @@ def create_app(
         return response
 
     def display(request: Request, name: str, *, status: int = 200, **context: object) -> Response:
-        return templates.TemplateResponse(request, name, context, status_code=status)
+        return templates.TemplateResponse(
+            request, name, {"items_enabled": item_views is not None, **context}, status_code=status
+        )
 
     async def session(request: Request) -> str | None:
         token = request.cookies.get(SESSION, "")
@@ -233,7 +242,10 @@ def create_app(
         )
 
     @app.get("/conversations/{conversation}")
-    async def messages(request: Request, conversation: UUID) -> Response:
+    @app.get("/conversations/{conversation}/messages/{source}")
+    async def messages(
+        request: Request, conversation: UUID, source: UUID | None = None
+    ) -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
@@ -241,8 +253,11 @@ def create_app(
         row = next((row for row in rows if row["id"] == conversation and row["enabled"]), None)
         if row is None:
             raise HTTPException(status_code=404, detail="Conversation unavailable")
-        history = await asyncio.to_thread(store.messages, conversation, 100)
-        if history is None:
+        if source is None:
+            history = await asyncio.to_thread(store.messages, conversation, 100)
+        else:
+            history = await asyncio.to_thread(store.messages, conversation, 1, only=source)
+        if history is None or (source is not None and not history):
             raise HTTPException(status_code=404, detail="Conversation unavailable")
         for message in history:
             message["sent_at"] = message["sent_at"].astimezone(UTC)
@@ -253,6 +268,76 @@ def create_app(
             csrf=sessions.csrf(token),
             messages=history,
         )
+
+    @app.get("/items")
+    async def list_items(request: Request, view: str = "today") -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        if item_views is None or view not in VIEWS:
+            raise HTTPException(status_code=404, detail="Item view unavailable")
+        rows = await asyncio.to_thread(item_views.list_rows, view)
+        return display(
+            request,
+            "items.html",
+            title=VIEWS[view],
+            csrf=sessions.csrf(token),
+            views=VIEWS,
+            current_view=view,
+            items=rows[:100],
+            overflow=len(rows) > 100,
+        )
+
+    @app.post("/items/{conversation}/{ref}")
+    async def change_item(
+        request: Request, conversation: UUID, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+    ) -> Response:
+        token, values = await authorized_form(request, {"action", "version", "evidence"})
+        if items is None:
+            raise HTTPException(status_code=404, detail="Item unavailable")
+        owner_actions = {
+            action.value: action
+            for action in (
+                Action.DONE,
+                Action.SNOOZE,
+                Action.UNSNOOZE,
+                Action.NOT_A_TASK,
+                Action.WRONG,
+                Action.UNDO,
+            )
+        }
+        action = owner_actions.get(values["action"])
+        if action is None:
+            raise HTTPException(status_code=422, detail="Unknown item action")
+        try:
+            shown_at = datetime.fromisoformat(values["version"])
+            if (
+                shown_at.utcoffset() is None
+                or re.fullmatch(r"[0-9a-f]{64}", values["evidence"]) is None
+            ):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid item revision") from None
+        until = datetime.now(UTC) + timedelta(hours=24) if action == Action.SNOOZE else None
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda txn: items.apply_owner_action(
+                    conversation,
+                    ref,
+                    action,
+                    until=until,
+                    transaction=txn,
+                    expected_updated_at=shown_at,
+                    expected_sources=values["evidence"],
+                ),
+            )
+        except ItemNotFound:
+            raise HTTPException(status_code=404, detail="Item unavailable") from None
+        except InvalidTransition:
+            raise HTTPException(status_code=409, detail="Item state changed") from None
+        return RedirectResponse("/items", 303)
 
     @app.get("/settings")
     async def settings(request: Request) -> Response:
@@ -355,4 +440,6 @@ def from_env() -> FastAPI:
             Path(os.environ["RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE"]).read_text().strip(),
         ),
         [host.strip() for host in os.environ["RELANCE_WEB_HOSTS"].split(",")],
+        item_views=ItemViews(database),
+        items=ItemStore(database),
     )

@@ -1,5 +1,8 @@
 """Relance item lifecycle and transactional event writes."""
 
+import hashlib
+import json
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -7,7 +10,7 @@ from typing import Literal
 from uuid import UUID
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 
 Status = Literal["open", "snoozed", "done", "dismissed"]
 Actor = Literal["user", "pipeline", "system"]
@@ -111,37 +114,95 @@ def plan_transition(
     )
 
 
+def source_revisions(connection: psycopg.Connection[DictRow], ids: list[UUID]) -> dict[UUID, str]:
+    rows = connection.execute(
+        """
+        SELECT item.id AS item_id, link.message_id, message.id AS visible_id, message.edited_at,
+               message.quote_author_key, message.quote_ts_ms, message.erased_reason,
+               message.body_enc IS NOT NULL AS has_body
+          FROM crm.items item
+          LEFT JOIN crm.item_sources link ON link.item_id = item.id
+          LEFT JOIN ingest.messages message ON message.id = link.message_id
+           AND message.conversation_id = item.conversation_id
+         WHERE item.id = ANY(%s)
+         ORDER BY item.id, link.message_id
+        """,
+        (ids,),
+    ).fetchall()
+    grouped: dict[UUID, list[dict[str, object]]] = {}
+    for row in rows:
+        grouped.setdefault(row.pop("item_id"), []).append(row)
+    return {
+        item: hashlib.sha256(json.dumps(records, default=str, sort_keys=True).encode()).hexdigest()
+        for item, records in grouped.items()
+    }
+
+
 class ItemStore:
     def __init__(self, url: str) -> None:
         self._url = url
 
     def apply_owner_action(
-        self, conversation: UUID, ref: int, action: Action, *, until: datetime | None = None
+        self,
+        conversation: UUID,
+        ref: int,
+        action: Action,
+        *,
+        until: datetime | None = None,
+        transaction: psycopg.Connection[DictRow] | None = None,
+        expected_updated_at: datetime | None = None,
+        expected_sources: str | None = None,
     ) -> ItemState:
         rule = rule_for(action)
         if rule.actor != "user":
             raise InvalidTransition("An owner action must come from the owner action set")
-        with psycopg.connect(
-            self._url,
-            row_factory=dict_row,
-            connect_timeout=3,
-            options="-c statement_timeout=5000",
-        ) as connection:
+        context = (
+            nullcontext(transaction)
+            if transaction is not None
+            else psycopg.connect(
+                self._url,
+                row_factory=dict_row,
+                connect_timeout=3,
+                options="-c statement_timeout=5000",
+            )
+        )
+        with context as connection:
+            if expected_sources is not None:
+                isolation = connection.execute("SHOW transaction_isolation").fetchone()
+                if isolation is None or isolation["transaction_isolation"] != "read committed":
+                    raise InvalidTransition("Item review requires read committed isolation")
+            if transaction is not None:
+                enabled = connection.execute(
+                    "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
+                    (conversation,),
+                ).fetchone()
+                if enabled is None:
+                    raise ItemNotFound("No item matches this conversation and reference")
             row = connection.execute(
                 "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
-                "closed_at FROM crm.items WHERE conversation_id = %s AND ref = %s FOR UPDATE",
+                "closed_at, updated_at FROM crm.items "
+                "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
                 (conversation, ref),
             ).fetchone()
             if row is None:
                 raise ItemNotFound("No item matches this conversation and reference")
             item = row.pop("id")
+            revision = row.pop("updated_at")
+            if expected_updated_at is not None and revision != expected_updated_at:
+                raise InvalidTransition("The item changed since its review")
+            if (
+                expected_sources is not None
+                and source_revisions(connection, [item]).get(item) != expected_sources
+            ):
+                raise InvalidTransition("The item sources changed since its review")
             state = ItemState(**row)
             # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
             now = datetime.now(UTC)
             updated = plan_transition(state, action, now, until=until)
             connection.execute(
                 "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
-                "dismiss_reason = %s, closed_at = %s, updated_at = %s WHERE id = %s",
+                "dismiss_reason = %s, closed_at = %s, "
+                "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
                 (
                     updated.status,
                     updated.snoozed_until,
