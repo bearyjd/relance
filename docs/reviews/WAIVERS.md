@@ -219,3 +219,13 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   before enabling their production or import.
 - Contact detail uses up to 50 enabled conversations. Contacts with more conversations need
   pagination before all of their scoped records can be reached through this view.
+
+## Extraction window
+
+- The internal reader exposes the consistent view as of its transaction snapshot. A remote erasure
+  or disabled conversation can supersede an in-flight read. This PR has no model dispatch or result
+  writer. Both must check current consent and order source mutations against their own boundaries
+  before a runtime consumer is enabled.
+- Context selection scans at most 40 encrypted records to supply up to 20 usable earlier messages.
+  A window with many empty or oversized messages can include fewer earlier messages. The source
+  store keeps the original body and the request never substitutes a clipped body as evidence.

@@ -1,0 +1,9 @@
+1. **Medium** `relance/ingest/store.py:614` — An in-flight window read can return plaintext after a remote deletion commits. The repeatable-read transaction intentionally preserves the earlier view, and the integration test confirms that an erased context message can still appear in the response. A later result-commit check cannot prevent disclosure at model dispatch. Keep the consistent snapshot and define how dispatch is ordered against erasure and allowlist revocation. When either mutation wins that ordering, discard the prepared request before sending it. This PR exposes the stale response through the reader API. It contains no model dispatch or result writer.
+
+2. **Medium** `relance/extraction/window.py:141` — A valid window can exceed the serialized size limit and fail as a whole. The ingest API permits up to 50 bodies of 4,000 characters each, already above 128 KiB with ASCII text. JSON escaping can push substantially smaller windows over the limit. Budget against serialized size while assembling the request. Trim optional context first and split oversized new-message batches while preserving each requested source across the resulting windows.
+
+3. **Medium** `relance/ingest/store.py:613` — The API silently cuts each body at 4,000 characters. A qualification or withdrawal beyond the cutoff disappears while the prompt still presents the prefix as the message, which can reverse the apparent meaning of the evidence. Carry an explicit truncation marker through to the prompt and treat truncated evidence as incomplete when preparing extraction requests.
+
+4. **Low** `tests/unit/test_extraction_window.py:75` — The ambiguous-quote test supplies an empty quote map, so it passes even if the database resolver incorrectly selects one ambiguous target. Exercise the resolver through the store or window endpoint and assert that it omits the mapping when multiple records match.
+
+VERDICT: pass

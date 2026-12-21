@@ -285,3 +285,44 @@ def test_reaction_removal_is_timestamped_and_scoped_to_author() -> None:
     assert "reacted_at < EXCLUDED.reacted_at" in sql
     assert args[:3] == (message, str(identity), None) and args[-1] is True
     assert calls[-1][1] == ("message.reacted", known, message)
+
+
+def test_snapshot_distinguishes_oversized_sources_and_keeps_the_quote_in_scope() -> None:
+    store, connection, protector = setup()
+    conversation, earlier, fresh = uuid4(), uuid4(), uuid4()
+    captured = datetime(2026, 2, 3, tzinfo=UTC)
+
+    def row(mid: UUID, stamp: int, text: str, **extra: object) -> dict[str, object]:
+        return {
+            "id": mid,
+            "sent_ts_ms": stamp,
+            "sent_at": captured,
+            "quote_author_key": None,
+            "quote_ts_ms": None,
+            "body_enc": protector.protect("message", mid, text),
+            "key_version": protector.key_version,
+            **extra,
+        }
+
+    settings, scope, new, context, quote = (MagicMock() for _ in range(5))
+    scope.fetchone.return_value = {
+        "channel": "signal",
+        "type": "direct",
+        "knowledge_enabled": True,
+        "captured_at": captured,
+    }
+    new.fetchall.return_value = [
+        row(fresh, 2, "a" * 13_000, quote_author_key=SENDER, quote_ts_ms=1)
+    ]
+    context.fetchall.return_value = [row(earlier, 1, "Synthetic context")]
+    quote.fetchall.return_value = [{"id": earlier}]
+    connection.execute.side_effect = [settings, scope, new, context, quote]
+
+    result = store.extraction_window(conversation, [fresh])
+
+    assert result is not None
+    assert result["messages"][0]["text"] == "Synthetic context"
+    assert result["messages"][1]["text"] is None
+    assert result["oversized_ids"] == [fresh]
+    assert result["quote_targets"] == {fresh: earlier}
+    assert scope.fetchone.call_count == 1
