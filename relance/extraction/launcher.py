@@ -1,6 +1,7 @@
 """Host-side entry point for the bounded one-request Podman worker."""
 
 import asyncio
+import logging
 import os
 import re
 import stat
@@ -17,6 +18,7 @@ from .subscription import (
     ProviderUnavailable,
 )
 
+LOG = logging.getLogger(__name__)
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 
 
@@ -64,6 +66,32 @@ def launch_command(
     ]
 
 
+async def remove_worker(
+    exchange: asyncio.Task[CLIResponse], env: dict[str, str], scratch: Path, name: str
+) -> None:
+    engine = ["/usr/bin/podman", "--remote=false"]
+    remove = [*engine, "rm", "--force", "--ignore", "--time=1", name]
+    try:
+        async with asyncio.timeout(12):
+            try:
+                await runner.invoke(remove, env, scratch, b"", timeout=4)
+            except (OSError, runner.RunnerError, TimeoutError):
+                pass
+            finally:
+                exchange.cancel()
+                await asyncio.gather(exchange, return_exceptions=True)
+            # A first removal can race with registration during Podman startup.
+            # Check again only after the local controller has settled.
+            result = await runner.invoke(remove, env, scratch, b"", timeout=4)
+            absence = await runner.invoke(
+                [*engine, "container", "exists", name], env, scratch, b"", timeout=2
+            )
+            if result.exit_code != 0 or absence.exit_code != 1:
+                raise runner.RunnerError("Worker removal could not be confirmed")
+    except (OSError, runner.RunnerError, TimeoutError):
+        LOG.warning("Could not confirm isolated worker removal")
+
+
 class PodmanTransport:
     """A local, rootless launcher. The worker never receives the engine socket."""
 
@@ -102,30 +130,24 @@ class PodmanTransport:
                 name = f"relance-llm-{uuid4().hex}"
                 argv = launch_command(self._image, request.provider, secret, proxy, name)
                 async with egress.listener(request.provider, proxy):
+                    exchange = asyncio.create_task(
+                        runner.invoke(argv, env, scratch, request.input_json, timeout=88)
+                    )
                     try:
-                        return await runner.invoke(
-                            argv, env, scratch, request.input_json, timeout=88
-                        )
+                        async with asyncio.timeout(82):
+                            return await asyncio.shield(exchange)
                     except (OSError, runner.RunnerError, TimeoutError, asyncio.CancelledError):
-                        try:
-                            await runner.invoke(
-                                [
-                                    "/usr/bin/podman",
-                                    "--remote=false",
-                                    "rm",
-                                    "--force",
-                                    "--ignore",
-                                    name,
-                                ],
-                                env,
-                                scratch,
-                                b"",
-                                timeout=5,
-                            )
-                        except (OSError, runner.RunnerError, TimeoutError):
-                            # The container lifetime limit applies if cleanup fails.
-                            pass
+                        cleanup = asyncio.create_task(remove_worker(exchange, env, scratch, name))
+                        interrupted = False
+                        while not cleanup.done():
+                            try:
+                                await asyncio.shield(cleanup)
+                            except asyncio.CancelledError:
+                                interrupted = True
+                        if interrupted:
+                            raise asyncio.CancelledError from None
                         raise
+
         except (OSError, runner.RunnerError, TimeoutError):
             raise ProviderInterrupted(
                 "The isolated worker exchange could not be verified"
