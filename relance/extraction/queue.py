@@ -71,7 +71,8 @@ class ExtractionQueue:
     def _record(
         self, connection: psycopg.Connection[tuple[object, ...]], event: IngestEvent
     ) -> None:
-        if event.type not in WORK and event.type not in RETRACTIONS:
+        cleanup_only = event.type == "message.correction_invalidated"
+        if not cleanup_only and event.type not in WORK and event.type not in RETRACTIONS:
             return
         conversation = event.conversation_id
         message = event.message_id
@@ -79,6 +80,9 @@ class ExtractionQueue:
             raise ValueError(
                 "Relevant ingest events require conversation and message IDs and a timestamp"
             )
+        if cleanup_only:
+            prune_stale_corrections(connection, conversation, message)
+            return
         current = connection.execute(
             "SELECT conversation_id, lease_id FROM core.extraction_pending WHERE message_id = %s",
             (message,),
