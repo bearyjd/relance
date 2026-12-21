@@ -21,10 +21,13 @@ from fastapi import Path as RoutePath
 from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from psycopg.rows import DictRow
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.extraction.examples import Feedback
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
 
@@ -35,6 +38,11 @@ ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
 LOGIN_CSRF = "__Host-relance-login"
 MAX_FORM = 8192
+CORRECTIONS: dict[Action, tuple[Feedback, str]] = {
+    Action.DONE: ("done", "Completed by the owner"),
+    Action.NOT_A_TASK: ("not_a_task", "Not a task"),
+    Action.WRONG: ("wrong", "Incorrect extraction"),
+}
 LOGIN_WINDOW = 60
 LOGIN_FAILURES = 5
 
@@ -105,6 +113,7 @@ def create_app(
     *,
     item_views: ItemViews | None = None,
     items: ItemStore | None = None,
+    corrections: CorrectionStore | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -319,20 +328,23 @@ def create_app(
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid item revision") from None
         until = datetime.now(UTC) + timedelta(hours=24) if action == Action.SNOOZE else None
-        try:
-            await asyncio.to_thread(
-                sessions.authorized_write,
-                token,
-                lambda txn: items.apply_owner_action(
-                    conversation,
-                    ref,
-                    action,
-                    until=until,
-                    transaction=txn,
-                    expected_updated_at=shown_at,
-                    expected_sources=values["evidence"],
-                ),
+
+        def apply(transaction: psycopg.Connection[DictRow]) -> None:
+            items.apply_owner_action(
+                conversation,
+                ref,
+                action,
+                until=until,
+                transaction=transaction,
+                expected_updated_at=shown_at,
+                expected_sources=values["evidence"],
             )
+            feedback = CORRECTIONS.get(action)
+            if corrections is not None and feedback is not None:
+                corrections.record(transaction, conversation, ref, *feedback)
+
+        try:
+            await asyncio.to_thread(sessions.authorized_write, token, apply)
         except ItemNotFound:
             raise HTTPException(status_code=404, detail="Item unavailable") from None
         except InvalidTransition:
@@ -428,10 +440,11 @@ def create_app(
 
 def from_env() -> FastAPI:
     database = os.environ["DATABASE_URL"]
+    protector = FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"]))
     return create_app(
         IngestStore(
             database,
-            FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"])),
+            protector,
             UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
         ),
         Sessions(database, Path(os.environ["RELANCE_WEB_PASSWORD_FILE"]).read_text().strip()),
@@ -442,4 +455,5 @@ def from_env() -> FastAPI:
         [host.strip() for host in os.environ["RELANCE_WEB_HOSTS"].split(",")],
         item_views=ItemViews(database),
         items=ItemStore(database),
+        corrections=CorrectionStore(database, protector),
     )

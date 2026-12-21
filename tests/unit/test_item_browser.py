@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.ingest.store import IngestStore
 from relance.web.auth import InactiveSession, Sessions
@@ -15,6 +16,7 @@ from relance.web.item_views import ItemViews
 def test_item_navigation_escapes_text_and_mutations_require_live_owner_session() -> None:
     ingest = MagicMock(spec=IngestStore)
     items = MagicMock(spec=ItemStore)
+    corrections = MagicMock(spec=CorrectionStore)
     views = MagicMock(spec=ItemViews)
     sessions = MagicMock(spec=Sessions)
     txn = MagicMock()
@@ -48,7 +50,13 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
         {"from_me": False, "sent_at": datetime.now(UTC), "text": "<synthetic source>"}
     ]
     app = create_app(
-        ingest, sessions, MagicMock(), ["relance.example.test"], item_views=views, items=items
+        ingest,
+        sessions,
+        MagicMock(),
+        ["relance.example.test"],
+        item_views=views,
+        items=items,
+        corrections=corrections,
     )
     with TestClient(app, base_url="https://relance.example.test", follow_redirects=False) as client:
         action_url = f"/items/{conversation}/1"
@@ -94,6 +102,7 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
             == 422
         )
         items.apply_owner_action.assert_not_called()
+        corrections.record.assert_not_called()
         completed = client.post(
             action_url,
             data={"version": version, "evidence": evidence, "action": "done", "csrf": csrf},
@@ -107,6 +116,9 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
             transaction=txn,
             expected_updated_at=shown_at,
             expected_sources=evidence,
+        )
+        corrections.record.assert_called_once_with(
+            txn, conversation, 1, "done", "Completed by the owner"
         )
         items.apply_owner_action.side_effect = ItemNotFound
         assert (
