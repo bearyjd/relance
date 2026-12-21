@@ -1,31 +1,54 @@
 import asyncio
 import os
 import secrets
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from queue import Queue
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import httpx2
 import psycopg
 import pytest
+from psycopg import sql
+from psycopg.rows import dict_row
+from sqlalchemy.engine import make_url
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.extraction.queue import ExtractionQueue, IngestEvent, collect_events
 from relance.extraction.reader import IngestReader
 from relance.ingest.app import create_app
-from relance.ingest.store import IngestStore
+from relance.ingest.store import IngestStore, append_event
+
+NOW = datetime(2026, 2, 3, tzinfo=UTC)
 
 
-def test_page_is_atomic_and_remote_erasure_prevents_requeue() -> None:
-    url = os.environ["DATABASE_URL"]
-    migrate(url)
-    queue = ExtractionQueue(url)
+@pytest.fixture
+def database_url() -> Iterator[str]:
+    admin_url = os.environ["DATABASE_URL"]
+    name = f"relance_queue_{uuid4().hex}"
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        url = make_url(admin_url).set(database=name).render_as_string(hide_password=False)
+        try:
+            migrate(url)
+            yield url
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+def test_page_is_atomic_and_erasure_removes_pending_work(database_url: str) -> None:
+    queue = ExtractionQueue(database_url)
     conversation, message, item = uuid4(), uuid4(), uuid4()
     after = queue.cursor()
-    created = IngestEvent(after + 2, "message.created", conversation, message)
-    edited = IngestEvent(after + 3, "message.edited", conversation, message)
-    erased = IngestEvent(after + 4, "message.erased", conversation, message)
-    malformed = IngestEvent(after + 5, "message.edited", conversation, None)
-    with psycopg.connect(url) as connection:
+    created = IngestEvent(after + 2, "message.created", conversation, message, NOW)
+    edited = IngestEvent(after + 3, "message.edited", conversation, message, NOW)
+    erased = IngestEvent(after + 4, "message.erased", conversation, message, NOW)
+    malformed = IngestEvent(after + 5, "message.edited", conversation, None, NOW)
+    wrong_scope = IngestEvent(after + 4, "message.erased", uuid4(), message, NOW)
+    with psycopg.connect(database_url) as connection:
         connection.execute(
             "INSERT INTO crm.items (id, kind, channel, conversation_id, summary, confidence) "
             "VALUES (%s, 'ask', 'signal', %s, 'Synthetic reminder', 0.9)",
@@ -33,64 +56,41 @@ def test_page_is_atomic_and_remote_erasure_prevents_requeue() -> None:
         )
         connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item, message))
 
-    try:
-        assert queue.consume(after, [created, edited])
-        assert queue.cursor() == edited.seq
-        assert not queue.consume(after, [created, edited])
+    assert queue.consume(after, [created, edited])
+    assert queue.cursor() == edited.seq
+    assert not queue.consume(after, [created, edited])
+    with pytest.raises(ValueError, match="changed conversation scope"):
+        queue.consume(edited.seq, [wrong_scope])
+    with pytest.raises(ValueError, match="require conversation and message IDs"):
+        queue.consume(edited.seq, [erased, malformed])
+    assert queue.cursor() == edited.seq
+    with psycopg.connect(database_url) as connection:
+        assert connection.execute(
+            "SELECT event_seq FROM core.extraction_pending WHERE message_id = %s", (message,)
+        ).fetchone() == (edited.seq,)
+        assert connection.execute(
+            "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
+        ).fetchone() == (False,)
 
-        with pytest.raises(ValueError, match="require conversation and message IDs"):
-            queue.consume(edited.seq, [erased, malformed])
-        assert queue.cursor() == edited.seq
-        with psycopg.connect(url) as connection:
-            assert connection.execute(
+    ignored = IngestEvent(after + 8, "message.reacted", None, None, NOW)
+    assert queue.consume(edited.seq, [erased, ignored])
+    assert queue.cursor() == ignored.seq
+    with psycopg.connect(database_url) as connection:
+        assert (
+            connection.execute(
                 "SELECT event_seq FROM core.extraction_pending WHERE message_id = %s", (message,)
-            ).fetchone() == (edited.seq,)
-            assert connection.execute(
-                "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
-            ).fetchone() == (False,)
-
-        late_edit = IngestEvent(after + 7, "message.edited", conversation, message)
-        ignored = IngestEvent(after + 8, "message.reacted", None, None)
-        assert queue.consume(edited.seq, [erased, late_edit, ignored])
-        assert queue.cursor() == ignored.seq
-        with psycopg.connect(url) as connection:
-            assert connection.execute(
-                "SELECT event_seq FROM core.extraction_erased WHERE message_id = %s", (message,)
-            ).fetchone() == (erased.seq,)
-            assert (
-                connection.execute(
-                    "SELECT event_seq FROM core.extraction_pending WHERE message_id = %s",
-                    (message,),
-                ).fetchone()
-                is None
-            )
-            assert connection.execute(
-                "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
-            ).fetchone() == (True,)
-    finally:
-        with psycopg.connect(url) as connection:
-            connection.execute("DELETE FROM crm.items WHERE id = %s", (item,))
-            connection.execute(
-                "DELETE FROM core.extraction_pending WHERE message_id = %s", (message,)
-            )
-            connection.execute(
-                "DELETE FROM core.extraction_erased WHERE message_id = %s", (message,)
-            )
-            connection.execute("UPDATE core.extraction_cursor SET seq = %s", (after,))
-
-
-def test_collector_reads_the_real_ingest_route_without_fetching_bodies() -> None:
-    url = os.environ["DATABASE_URL"]
-    migrate(url)
-    queue = ExtractionQueue(url)
-    after = queue.cursor()
-    with psycopg.connect(url) as connection:
-        connection.execute(
-            "UPDATE core.extraction_cursor SET seq = "
-            "GREATEST(seq, (SELECT COALESCE(max(seq), 0) FROM ingest.events))"
+            ).fetchone()
+            is None
         )
+        assert connection.execute(
+            "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
+        ).fetchone() == (True,)
+
+
+def test_collector_reads_only_the_authenticated_ingest_event_feed(database_url: str) -> None:
+    queue = ExtractionQueue(database_url)
     owner = UUID("00000000-0000-4000-8000-000000000001")
-    store = IngestStore(url, FieldProtector(secrets.token_bytes(32)), owner)
+    store = IngestStore(database_url, FieldProtector(secrets.token_bytes(32)), owner)
     sender = str(uuid4())
     conversation = store.enable(sender, "direct", "Synthetic work")
     message = store.ingest(
@@ -101,31 +101,63 @@ def test_collector_reads_the_real_ingest_route_without_fetching_bodies() -> None
     )
     assert message is not None
     token = secrets.token_hex(24)
+    app = httpx2.ASGITransport(app=create_app(store, token))
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/events"
+        assert request.method == "GET" and request.headers["Authorization"] == f"Bearer {token}"
+        return await app.handle_async_request(request)
 
     async def run() -> None:
-        transport = httpx2.ASGITransport(app=create_app(store, token))
-        reader = IngestReader("http://ingest", token, transport=transport)
+        reader = IngestReader("http://ingest", token, transport=httpx2.MockTransport(respond))
         try:
             assert await collect_events(queue, reader) == 1
             assert await collect_events(queue, reader) == 0
         finally:
             await reader.aclose()
+            await app.aclose()
 
-    try:
-        asyncio.run(run())
-        with psycopg.connect(url) as connection:
-            assert connection.execute(
-                "SELECT message_id, conversation_id, event_seq "
-                "FROM core.extraction_pending WHERE message_id = %s",
-                (message,),
-            ).fetchone() == (message, conversation, queue.cursor())
-    finally:
-        with psycopg.connect(url) as connection:
-            connection.execute(
-                "DELETE FROM core.extraction_pending WHERE message_id = %s", (message,)
-            )
-            connection.execute("UPDATE core.extraction_cursor SET seq = %s", (after,))
-            connection.execute(
-                "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
-            )
-            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))
+    asyncio.run(run())
+    with psycopg.connect(database_url) as connection:
+        assert connection.execute(
+            "SELECT message_id, conversation_id, event_seq "
+            "FROM core.extraction_pending WHERE message_id = %s",
+            (message,),
+        ).fetchone() == (message, conversation, queue.cursor())
+
+
+def test_ingest_event_sequences_do_not_skip_uncommitted_erasures(database_url: str) -> None:
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    store = IngestStore(database_url, FieldProtector(secrets.token_bytes(32)), owner)
+    first = store.enable(str(uuid4()), "direct", "Synthetic first conversation")
+    second = store.enable(str(uuid4()), "direct", "Synthetic second conversation")
+    published_pid: Queue[int] = Queue()
+    erased, newer = uuid4(), uuid4()
+
+    def append_next() -> None:
+        with psycopg.connect(database_url, row_factory=dict_row) as connection:
+            published_pid.put(connection.info.backend_pid)
+            append_event(connection, "message.created", second, newer)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with psycopg.connect(database_url, row_factory=dict_row) as connection:
+            append_event(connection, "message.erased", first, erased)
+            next_event = executor.submit(append_next)
+            publisher = published_pid.get(timeout=3)
+            deadline = monotonic() + 3
+            with psycopg.connect(database_url, autocommit=True) as monitor:
+                while monotonic() < deadline:
+                    row = monitor.execute(
+                        "SELECT wait_event FROM pg_stat_activity WHERE pid = %s", (publisher,)
+                    ).fetchone()
+                    if row is not None and row[0] == "advisory":
+                        break
+                    if next_event.done():
+                        pytest.fail("Publisher allocated an event before the first one committed")
+                    sleep(0.02)
+                else:
+                    pytest.fail("Second publisher did not wait for the first transaction")
+            assert store.events(0, 100) == []
+        next_event.result(timeout=3)
+
+    assert [row["message_id"] for row in store.events(0, 100)] == [erased, newer]

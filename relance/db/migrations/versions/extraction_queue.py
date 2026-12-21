@@ -19,7 +19,7 @@ def upgrade() -> None:
             message_id uuid PRIMARY KEY,
             conversation_id uuid NOT NULL,
             event_seq bigint NOT NULL UNIQUE CHECK (event_seq > 0),
-            queued_at timestamptz NOT NULL DEFAULT now(),
+            last_event_at timestamptz NOT NULL,
             ready_at timestamptz NOT NULL DEFAULT now(),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0)
         )
@@ -27,14 +27,6 @@ def upgrade() -> None:
     op.execute("""
         CREATE INDEX extraction_pending_conversation_time
             ON core.extraction_pending (conversation_id, ready_at, event_seq)
-    """)
-    op.execute("""
-        CREATE TABLE core.extraction_erased (
-            conversation_id uuid NOT NULL,
-            message_id uuid NOT NULL,
-            event_seq bigint NOT NULL CHECK (event_seq > 0),
-            PRIMARY KEY (conversation_id, message_id)
-        )
     """)
 
 

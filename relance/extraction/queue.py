@@ -1,7 +1,8 @@
-"""Advance a durable ingest cursor with body-free jobs and source revocations."""
+"""Advance a durable ingest cursor with body-free jobs and source redactions."""
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 import psycopg
@@ -19,6 +20,7 @@ class IngestEvent:
     type: str
     conversation_id: UUID | None
     message_id: UUID | None
+    created_at: datetime
 
 
 class ExtractionQueue:
@@ -71,39 +73,43 @@ class ExtractionQueue:
             return
         conversation = event.conversation_id
         message = event.message_id
-        if conversation is None or message is None:
-            raise ValueError("Relevant ingest events require conversation and message IDs")
+        if conversation is None or message is None or event.created_at.utcoffset() is None:
+            raise ValueError(
+                "Relevant ingest events require conversation and message IDs and a timestamp"
+            )
+        current = connection.execute(
+            "SELECT conversation_id FROM core.extraction_pending WHERE message_id = %s",
+            (message,),
+        ).fetchone()
+        if current is not None and current[0] != conversation:
+            raise ValueError("An ingest message changed conversation scope")
         if event.type in RETRACTIONS:
             self._redactions.apply(
                 SourceEvent(event.type, conversation, message), connection=connection
             )
         if event.type == "message.erased":
             connection.execute(
-                "INSERT INTO core.extraction_erased (conversation_id, message_id, event_seq) "
-                "VALUES (%s, %s, %s) ON CONFLICT (conversation_id, message_id) DO NOTHING",
-                (conversation, message, event.seq),
-            )
-            connection.execute(
                 "DELETE FROM core.extraction_pending "
                 "WHERE conversation_id = %s AND message_id = %s",
                 (conversation, message),
             )
             return
-        revoked = connection.execute(
-            "SELECT 1 FROM core.extraction_erased WHERE conversation_id = %s AND message_id = %s",
-            (conversation, message),
-        ).fetchone()
-        if revoked is not None:
-            return
-        cursor = connection.execute(
-            "INSERT INTO core.extraction_pending (message_id, conversation_id, event_seq) "
-            "VALUES (%s, %s, %s) ON CONFLICT (message_id) DO UPDATE "
-            "SET event_seq = EXCLUDED.event_seq, ready_at = now(), attempts = 0 "
-            "WHERE core.extraction_pending.conversation_id = EXCLUDED.conversation_id",
-            (message, conversation, event.seq),
+        reset_retry = event.type != "message.quote_erased"
+        connection.execute(
+            """
+            INSERT INTO core.extraction_pending
+              (message_id, conversation_id, event_seq, last_event_at)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (message_id) DO UPDATE SET
+              event_seq = EXCLUDED.event_seq,
+              last_event_at = GREATEST(
+                  core.extraction_pending.last_event_at, EXCLUDED.last_event_at
+              ),
+              ready_at = CASE WHEN %s THEN now() ELSE core.extraction_pending.ready_at END,
+              attempts = CASE WHEN %s THEN 0 ELSE core.extraction_pending.attempts END
+            """,
+            (message, conversation, event.seq, event.created_at, reset_retry, reset_retry),
         )
-        if cursor.rowcount != 1:
-            raise ValueError("An ingest message changed conversation scope")
 
 
 async def collect_events(queue: ExtractionQueue, ingest: IngestReader, *, limit: int = 100) -> int:
@@ -112,5 +118,8 @@ async def collect_events(queue: ExtractionQueue, ingest: IngestReader, *, limit:
     rows = await ingest.events(after, limit)
     if not rows:
         return 0
-    page = [IngestEvent(row.seq, row.type, row.conversation_id, row.message_id) for row in rows]
+    page = [
+        IngestEvent(row.seq, row.type, row.conversation_id, row.message_id, row.created_at)
+        for row in rows
+    ]
     return len(page) if await asyncio.to_thread(queue.consume, after, page) else 0
