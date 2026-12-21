@@ -51,50 +51,56 @@ class Leases:
         return row["stamp"]
 
     @staticmethod
-    def _enabled(connection: Connection, conversation: UUID) -> bool:
-        return (
-            connection.execute(
-                "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
-                (conversation,),
-            ).fetchone()
-            is not None
-        )
+    def _permission(connection: Connection, conversation: UUID) -> str | None:
+        row = connection.execute(
+            "SELECT xmin::text AS version FROM ingest.conversations "
+            "WHERE id = %s AND enabled FOR SHARE",
+            (conversation,),
+        ).fetchone()
+        return str(row["version"]) if row is not None else None
 
     def claim(self, conversation: UUID, *, priority: bool = False) -> Lease | None:
         with self._connect() as connection:
             now = self._locked_time(connection)
-            if not self._enabled(connection, conversation):
+            permission = self._permission(connection, conversation)
+            if permission is None:
                 return None
             active = connection.execute(
                 "SELECT 1 FROM core.extraction_pending WHERE conversation_id = %s "
-                "AND lease_until > %s LIMIT 1",
-                (conversation, now),
+                "AND lease_id IS NOT NULL AND lease_scope_xid = %s AND lease_until > %s LIMIT 1",
+                (conversation, permission, now),
             ).fetchone()
             if active is not None:
                 return None
-            rows = connection.execute(
+            ordinary = connection.execute(
                 "SELECT message_id, event_seq, last_activity_at FROM core.extraction_pending "
-                "WHERE conversation_id = %s AND ready_at <= %s ORDER BY event_seq LIMIT %s",
+                "WHERE conversation_id = %s AND ready_at <= %s AND last_activity_at IS NOT NULL "
+                "ORDER BY event_seq LIMIT %s",
                 (conversation, now, MAX_BATCH),
             ).fetchall()
+            quotes = connection.execute(
+                "SELECT message_id, event_seq FROM core.extraction_pending "
+                "WHERE conversation_id = %s AND ready_at <= %s AND last_activity_at IS NULL "
+                "ORDER BY event_seq LIMIT %s",
+                (conversation, now, MAX_BATCH),
+            ).fetchall()
+            if ordinary and now < eligible_at(
+                count=len(ordinary),
+                last_event=max(row["last_activity_at"] for row in ordinary),
+                priority=priority,
+            ):
+                ordinary = []
+            rows = sorted((quotes + ordinary)[:MAX_BATCH], key=lambda row: row["event_seq"])
             if not rows:
                 return None
-            activity = [
-                row["last_activity_at"] for row in rows if row["last_activity_at"] is not None
-            ]
-            if activity and now < eligible_at(
-                count=len(activity), last_event=max(activity), priority=priority
-            ):
-                rows = [row for row in rows if row["last_activity_at"] is None]
-                if not rows:
-                    return None
             lease_id = uuid4()
             deadline = now + timedelta(seconds=LEASE_SECONDS)
             jobs = tuple(Work(row["message_id"], row["event_seq"]) for row in rows)
             connection.execute(
-                "UPDATE core.extraction_pending SET lease_id = %s, lease_until = %s "
+                "UPDATE core.extraction_pending SET lease_id = %s, lease_until = %s, "
+                "lease_scope_xid = %s "
                 "WHERE conversation_id = %s AND message_id = ANY(%s)",
-                (lease_id, deadline, conversation, [work.message_id for work in jobs]),
+                (lease_id, deadline, permission, conversation, [work.message_id for work in jobs]),
             )
             return Lease(lease_id, conversation, jobs, deadline)
 
@@ -108,7 +114,8 @@ class Leases:
         """Persist a capped retry delay after a transient provider error."""
         with self._connect() as connection:
             now = self._locked_time(connection)
-            rows = self._current_rows(connection, lease)
+            permission = self._permission(connection, lease.conversation)
+            rows = self._current_rows(connection, lease, permission) if permission else []
             if not rows:
                 self._release(connection, lease)
                 return False
@@ -118,7 +125,7 @@ class Leases:
                 """
                 UPDATE core.extraction_pending job
                    SET attempts = retries.attempts, ready_at = retries.ready_at,
-                       lease_id = NULL, lease_until = NULL
+                       lease_id = NULL, lease_until = NULL, lease_scope_xid = NULL
                   FROM unnest(%s::uuid[], %s::integer[], %s::timestamptz[])
                        AS retries(message_id, attempts, ready_at)
                  WHERE job.lease_id = %s AND job.conversation_id = %s
@@ -135,20 +142,21 @@ class Leases:
             return True
 
     @staticmethod
-    def _current_rows(connection: Connection, lease: Lease) -> list[DictRow]:
+    def _current_rows(connection: Connection, lease: Lease, permission: str) -> list[DictRow]:
         rows = connection.execute(
             "SELECT message_id, event_seq, attempts FROM core.extraction_pending "
-            "WHERE lease_id = %s AND conversation_id = %s AND lease_until > clock_timestamp() "
-            "ORDER BY event_seq",
-            (lease.id, lease.conversation),
+            "WHERE lease_id = %s AND conversation_id = %s AND lease_scope_xid = %s "
+            "AND lease_until > clock_timestamp() ORDER BY event_seq LIMIT %s",
+            (lease.id, lease.conversation, permission, MAX_BATCH + 1),
         ).fetchall()
         actual = tuple(Work(row["message_id"], row["event_seq"]) for row in rows)
-        return rows if actual == lease.jobs else []
+        return rows if len(actual) <= MAX_BATCH and actual == lease.jobs else []
 
     @staticmethod
     def _release(connection: Connection, lease: Lease) -> bool:
         released = connection.execute(
-            "UPDATE core.extraction_pending SET lease_id = NULL, lease_until = NULL "
+            "UPDATE core.extraction_pending SET lease_id = NULL, lease_until = NULL, "
+            "lease_scope_xid = NULL "
             "WHERE lease_id = %s AND conversation_id = %s",
             (lease.id, lease.conversation),
         )

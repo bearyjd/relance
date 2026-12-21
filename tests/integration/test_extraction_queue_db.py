@@ -301,7 +301,8 @@ def test_edit_invalidates_the_whole_batch_and_quote_cleanup_has_its_own_clock(
     refreshed = leases.claim(first_scope)
     assert refreshed is not None and len(refreshed.jobs) == 2
 
-    second_scope = store.enable(str(uuid4()), "direct", "Synthetic quote refresh")
+    second_sender = str(uuid4())
+    second_scope = store.enable(second_sender, "direct", "Synthetic quote refresh")
     fresh, quote = uuid4(), uuid4()
     assert queue.consume(
         3,
@@ -312,9 +313,12 @@ def test_edit_invalidates_the_whole_batch_and_quote_cleanup_has_its_own_clock(
     )
     earliest = leases.claim(second_scope)
     assert earliest is not None and [job.message_id for job in earliest.jobs] == [quote]
-    assert leases.release(earliest)
     assert store.disable(second_scope)
     assert leases.claim(second_scope) is None
+    assert store.enable(second_sender, "direct", "Synthetic quote refresh") == second_scope
+    assert not leases.defer(earliest)
+    replacement = leases.claim(second_scope)
+    assert replacement is not None and replacement.id != earliest.id
 
 
 def test_lease_upgrade_preserves_queued_retry_state(empty_database: str) -> None:

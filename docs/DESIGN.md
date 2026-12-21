@@ -140,7 +140,10 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   pending work without leaving a second message or conversation identifier in the queue. Ingest's
   existing event order and tombstones prevent later edits of a remotely erased message.
   Any future contact or conversation purge must clear remaining pending jobs and derived rows.
-  Claims carry only message identifiers and sequence numbers. A source change invalidates the
+  Leases carry only message identifiers and sequence numbers, scoped to the current allowlist
+  row version in PostgreSQL. A disabled or re-enabled conversation cannot defer an earlier
+  lease. Claimed source sequences describe the consumed feed. Any future dispatch decision must
+  verify current ingest authorization and revisions independently of that watermark. A source change invalidates the
   entire batch lease. Releases and transient-failure retries leave the pending work intact.
   A writer can acknowledge work only once it verifies the full input provenance and can commit
   its derivatives and acknowledgement together. This deployment has no acknowledgement path yet.

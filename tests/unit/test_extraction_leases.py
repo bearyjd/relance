@@ -30,7 +30,7 @@ def test_claim_does_not_load_jobs_for_disabled_or_currently_leased_conversations
     assert leases.claim(scope) is None
     assert connection.execute.call_count == 3
     connection.reset_mock()
-    connection.execute.side_effect = [*clock, response(row={"enabled": True}), response(row=(1,))]
+    connection.execute.side_effect = [*clock, response(row={"version": "41"}), response(row=(1,))]
     assert leases.claim(scope) is None
     assert connection.execute.call_count == 4
 
@@ -44,18 +44,25 @@ def test_lease_retries_only_current_generation_and_release_preserves_work(
     scope, message = uuid4(), uuid4()
     available = response(rows=[{"message_id": message, "event_seq": 1, "last_activity_at": None}])
     clock = [response(row={"seq": 1}), response(row={"stamp": NOW})]
-    enabled = response(row={"enabled": True})
-    connection.execute.side_effect = [*clock, enabled, response(), available, response()]
+    enabled = response(row={"version": "41"})
+    connection.execute.side_effect = [
+        *clock,
+        enabled,
+        response(),
+        response(),
+        available,
+        response(),
+    ]
     leases = Leases("unused")
     claimed = leases.claim(scope)
     assert claimed is not None and claimed.jobs == (Work(message, 1),)
 
     stale = response(rows=[{"message_id": message, "event_seq": 2, "attempts": 0}])
-    connection.execute.side_effect = [*clock, stale, response()]
+    connection.execute.side_effect = [*clock, enabled, stale, response()]
     assert not leases.defer(claimed)
 
     current = response(rows=[{"message_id": message, "event_seq": 1, "attempts": 0}])
-    connection.execute.side_effect = [*clock, current, response()]
+    connection.execute.side_effect = [*clock, enabled, current, response()]
     assert leases.defer(claimed)
     assert connection.execute.call_args.args[1] == (
         [message],
