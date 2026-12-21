@@ -137,3 +137,11 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - Dismissal writes the reason and an item event. Building encrypted correction
   examples from owner feedback is a separate Phase 2 feature. The item lifecycle
   PR adds no authenticated route or automatic writer.
+
+## feat/p2-ingest-reader
+
+- Upgrade ingest before the extraction client. The reader requires edit metadata
+  to distinguish source versions, and the enabled-conversation policy endpoint is
+  new. Existing message and event routes keep their shapes apart from the additive
+  message field. Keep the `ingest` HTTP origin on the private Compose network.
+  Other hosts use HTTPS unless the connection is on loopback.

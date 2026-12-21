@@ -21,7 +21,8 @@
 | P2 extraction validation | merged (#31); 400 synthetic segments, new-message evidence, independent consumers, and bounded retry |
 | P2 CRM items | merged (#32); transactional owner state changes and audit events. Proposal persistence, corrections, and automatic resolution are separate work. |
 | P2 eval baseline | merged (#33); 400 synthetic segments, baseline comparison, and CI report artifact |
-| P2 source redactions | atomic, idempotent redaction of CRM and knowledge from scoped ingest events; durable consumption pending |
+| P2 source redactions | merged (#34); atomic, idempotent redaction of CRM and knowledge from scoped ingest events; durable consumption pending |
+| P2 ingest reader | bounded read-only event and message requests, plus current policy for enabled conversations |
 | `main` protection | 11 required checks including `guard` and `eval`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 

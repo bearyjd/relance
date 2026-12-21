@@ -525,6 +525,14 @@ class IngestStore:
                 "FROM ingest.conversations WHERE channel = 'signal' ORDER BY title, id"
             ).fetchall()
 
+    def conversation_policy(self, conversation: UUID) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT channel, type, knowledge_enabled FROM ingest.conversations "
+                "WHERE id = %s AND enabled",
+                (conversation,),
+            ).fetchone()
+
     def events(self, after: int, limit: int) -> list[dict[str, Any]]:
         with self._connect() as connection:
             return connection.execute(
@@ -546,7 +554,7 @@ class IngestStore:
                 return None
             records = connection.execute(
                 "SELECT id, from_me, author_key, sent_at, sent_ts_ms, kind, body_enc, key_version, "
-                "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds "
+                "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds, edited_at "
                 "FROM ingest.messages WHERE conversation_id = %s "
                 "ORDER BY sent_ts_ms DESC, id DESC LIMIT %s",
                 (conversation, limit),

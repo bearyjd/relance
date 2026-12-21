@@ -88,6 +88,13 @@ def test_allowlist_controls_storage_and_worker_api(tmp_path: Path) -> None:
             assert {event["type"] for event in events} == {"message.created"}
             assert "marker" not in response.text
             route = f"/v1/conversations/{conversation}/messages"
+            policy = f"/v1/conversations/{conversation}/policy"
+            assert client.get(policy).status_code == 401
+            assert client.get(policy, headers=auth).json() == {
+                "channel": "signal",
+                "type": "direct",
+                "knowledge_enabled": True,
+            }
             messages = client.get(route, headers=auth)
             row = messages.json()[-1]
             assert row["id"] == str(message_id) and row["text"] == enabled_body
@@ -96,6 +103,7 @@ def test_allowlist_controls_storage_and_worker_api(tmp_path: Path) -> None:
             assert row["expires_in_seconds"] == 30
             assert quoted_body not in messages.text
             assert store.disable(conversation)
+            assert client.get(policy, headers=auth).status_code == 404
             assert client.get(route, headers=auth).status_code == 404
             watermark = events[0]["seq"]
             assert client.get("/v1/events", headers=auth, params={"after": watermark}).json() == []

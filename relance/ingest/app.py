@@ -80,6 +80,20 @@ def create_app(
             raise HTTPException(status_code=404, detail="Conversation not available")
         return results
 
+    @app.get("/v1/conversations/{conversation}/policy")
+    def conversation_policy(
+        conversation: UUID,
+        authorization: Annotated[str, Header()] = "",
+    ) -> dict[str, Any]:
+        authorize(authorization)
+        try:
+            policy = store.conversation_policy(conversation)
+        except psycopg.Error:
+            raise HTTPException(status_code=503, detail="Conversation policy unavailable") from None
+        if policy is None:
+            raise HTTPException(status_code=404, detail="Conversation not available")
+        return policy
+
     return app
 
 
