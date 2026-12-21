@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -37,9 +38,12 @@ def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
     store = CandidateStore("unused")
     transaction = MagicMock()
     conversation = uuid4()
+    now = datetime.now(UTC)
 
     def decision() -> None:
-        store.decide(conversation, 1, Action.APPROVE, transaction=transaction)
+        store.decide(
+            conversation, 1, Action.APPROVE, expected_updated_at=now, transaction=transaction
+        )
 
     transaction.execute.return_value.fetchone.return_value = None
     with pytest.raises(CandidateNotFound):
@@ -55,6 +59,7 @@ def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
         "source_redacted": True,
         "subject": "Synthetic subject",
         "body": "Synthetic body",
+        "updated_at": now,
     }
     transaction.reset_mock()
     transaction.execute.side_effect = [consent, candidate]
@@ -62,19 +67,23 @@ def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
         decision()
     assert transaction.execute.call_count == 2
 
-    unavailable = MagicMock()
-    unavailable.fetchone.return_value = {"linked": 1, "available": 0}
+    stamp = MagicMock()
+    stamp.fetchone.return_value = {"checked_at": now}
+    linked = MagicMock()
+    linked.fetchone.return_value = {"linked": 1}
+    available = MagicMock()
+    available.fetchall.return_value = []
     candidate.fetchone.return_value["source_redacted"] = False
     transaction.reset_mock()
-    transaction.execute.side_effect = [consent, candidate, unavailable]
+    transaction.execute.side_effect = [consent, candidate, stamp, linked, available]
     with pytest.raises(InvalidDecision, match="unavailable sources"):
         decision()
-    assert transaction.execute.call_count == 3
+    assert transaction.execute.call_count == 5
 
 
 def test_user_edit_and_expiry_inputs_are_bounded() -> None:
     store = CandidateStore("unused")
     with pytest.raises(InvalidDecision, match="requires candidate text"):
-        store.decide(uuid4(), 1, Action.EDIT)
+        store.decide(uuid4(), 1, Action.EDIT, expected_updated_at=datetime.now(UTC))
     with pytest.raises(ValueError, match="batch size"):
         store.expire(limit=501)

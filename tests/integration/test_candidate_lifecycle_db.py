@@ -1,6 +1,7 @@
 import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from uuid import UUID, uuid4
 
 import psycopg
@@ -28,7 +29,7 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
     ingest = IngestStore(url, FieldProtector(secrets.token_bytes(32)), owner)
     sender = str(uuid4())
     conversation = ingest.enable(sender, "direct", "Synthetic knowledge", knowledge=True)
-    candidate = uuid4()
+    candidate, overdue, stale = uuid4(), uuid4(), uuid4()
     source = ingest.ingest(
         {"sourceUuid": sender, "dataMessage": {"timestamp": 1760000000000, "message": "Fixture"}}
     )
@@ -38,31 +39,78 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
             "INSERT INTO knowledge.candidates "
             "(id, kind, conversation_id, subject, body, confidence, updated_at) "
             "VALUES (%s, 'decision', %s, 'Synthetic subject', 'Synthetic description', 0.9, "
-            "now() - interval '31 days') RETURNING ref",
+            "now()) RETURNING ref",
             (candidate, conversation),
         ).fetchone()
         assert inserted is not None
         ref = inserted[0]
         connection.execute(
-            "INSERT INTO knowledge.candidate_sources VALUES (%s, %s)", (candidate, source)
+            "INSERT INTO knowledge.candidate_sources "
+            "(candidate_id, message_id, source_version_set) "
+            "VALUES (%s, %s, true)",
+            (candidate, source),
         )
+        expired = connection.execute(
+            "INSERT INTO knowledge.candidates "
+            "(id, kind, conversation_id, subject, body, confidence, updated_at) "
+            "VALUES (%s, 'decision', %s, 'Overdue fixture', 'Synthetic', 0.9, "
+            "now() - interval '31 days') RETURNING ref, updated_at",
+            (overdue, conversation),
+        ).fetchone()
+        assert expired is not None
+        expired_ref, expired_revision = expired
+
+    def current_revision() -> datetime:
+        with psycopg.connect(url) as connection:
+            row = connection.execute(
+                "SELECT updated_at FROM knowledge.candidates WHERE id = %s", (candidate,)
+            ).fetchone()
+            assert row is not None and isinstance(row[0], datetime)
+            return row[0]
+
     try:
+        with pytest.raises(InvalidDecision, match="has expired"):
+            store.decide(
+                conversation, expired_ref, Action.APPROVE, expected_updated_at=expired_revision
+            )
+        assert store.expire() >= 1
         with pytest.raises(CandidateNotFound):
-            store.decide(uuid4(), ref, Action.APPROVE)
+            store.decide(uuid4(), ref, Action.APPROVE, expected_updated_at=current_revision())
         with pytest.raises(InvalidDecision):
-            store.decide(conversation, ref, Action.EDIT)
+            store.decide(conversation, ref, Action.EDIT, expected_updated_at=current_revision())
         assert ingest.set_knowledge(conversation, False)
         with pytest.raises(CandidateNotFound):
-            store.decide(conversation, ref, Action.APPROVE)
+            store.decide(conversation, ref, Action.APPROVE, expected_updated_at=current_revision())
         assert ingest.set_knowledge(conversation, True)
-        assert store.decide(conversation, ref, Action.REJECT).status == "rejected"
-        assert store.decide(conversation, ref, Action.UNDO).status == "pending"
+        assert (
+            store.decide(
+                conversation, ref, Action.REJECT, expected_updated_at=current_revision()
+            ).status
+            == "rejected"
+        )
+        assert (
+            store.decide(
+                conversation, ref, Action.UNDO, expected_updated_at=current_revision()
+            ).status
+            == "pending"
+        )
         edited = CandidateText("Synthetic revision", "Edited fixture")
-        assert store.decide(conversation, ref, Action.EDIT, text=edited).status == "pending"
-        store.expire()
+        before_edit = current_revision()
+        assert (
+            store.decide(
+                conversation, ref, Action.EDIT, expected_updated_at=current_revision(), text=edited
+            ).status
+            == "pending"
+        )
+        with pytest.raises(InvalidDecision, match="changed since"):
+            store.decide(conversation, ref, Action.APPROVE, expected_updated_at=before_edit)
+        version = current_revision()
         with ThreadPoolExecutor(max_workers=2) as executor:
             attempts = [
-                executor.submit(store.decide, conversation, ref, Action.APPROVE) for _ in (1, 2)
+                executor.submit(
+                    store.decide, conversation, ref, Action.APPROVE, expected_updated_at=version
+                )
+                for _ in (1, 2)
             ]
         results = [attempt.result() for attempt in attempts if attempt.exception() is None]
         assert len(results) == 1 and results[0].note is not None
@@ -75,11 +123,42 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
             assert connection.execute(
                 "SELECT sink, op FROM knowledge.sink_deliveries WHERE note_id = %s", (note,)
             ).fetchall() == [("vault", "upsert")]
+        with psycopg.connect(url) as connection:
+            pending = connection.execute(
+                "INSERT INTO knowledge.candidates "
+                "(id, kind, conversation_id, subject, body, confidence) "
+                "VALUES (%s, 'decision', %s, 'Stale fixture', 'Synthetic', 0.9) "
+                "RETURNING ref, updated_at",
+                (stale, conversation),
+            ).fetchone()
+            assert pending is not None
+            stale_ref, stale_revision = pending
+            connection.execute(
+                "INSERT INTO knowledge.candidate_sources "
+                "(candidate_id, message_id, source_version_set) VALUES (%s, %s, true)",
+                (stale, source),
+            )
+        ingest.ingest(
+            {
+                "sourceUuid": sender,
+                "editMessage": {
+                    "targetSentTimestamp": 1760000000000,
+                    "dataMessage": {
+                        "timestamp": 1760000000001,
+                        "message": "Synthetic edited source",
+                    },
+                },
+            }
+        )
+        with pytest.raises(InvalidDecision, match="unavailable sources"):
+            store.decide(
+                conversation, stale_ref, Action.APPROVE, expected_updated_at=stale_revision
+            )
         event = SourceEvent("message.erased", conversation, source)
         retractions.apply(event)
         retractions.apply(event)
         with pytest.raises(InvalidDecision, match="source has been deleted"):
-            store.decide(conversation, ref, Action.UNDO)
+            store.decide(conversation, ref, Action.UNDO, expected_updated_at=current_revision())
         with psycopg.connect(url) as connection:
             assert connection.execute(
                 "SELECT status, source_redacted FROM knowledge.candidates WHERE id = %s",
@@ -102,7 +181,10 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
                 "WHERE note_id = note.id AND note.candidate_id = %s",
                 (candidate,),
             )
-            connection.execute("DELETE FROM knowledge.candidates WHERE id = %s", (candidate,))
+            connection.execute(
+                "DELETE FROM knowledge.candidates WHERE id = ANY(%s)",
+                ([candidate, overdue, stale],),
+            )
             connection.execute(
                 "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
             )

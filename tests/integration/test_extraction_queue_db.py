@@ -172,17 +172,21 @@ def test_ingest_event_sequences_do_not_skip_uncommitted_erasures(database_url: s
     assert [row["message_id"] for row in store.events(0, 100)] == [erased, newer]
 
 
-def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: str) -> None:
-    engine = create_engine(make_url(empty_database).set(drivername="postgresql+psycopg"))
+def migrate_to(url: str, revision: str) -> None:
+    engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"))
     config = Config()
     root = Path(__file__).resolve().parents[2]
     config.set_main_option("script_location", str(root / "relance/db/migrations"))
     try:
         with engine.begin() as connection:
             config.attributes["connection"] = connection
-            command.upgrade(config, "0005")
+            command.upgrade(config, revision)
     finally:
         engine.dispose()
+
+
+def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: str) -> None:
+    migrate_to(empty_database, "0005")
     owner = UUID("00000000-0000-4000-8000-000000000001")
     ingest = IngestStore(empty_database, FieldProtector(secrets.token_bytes(32)), owner)
     sender = str(uuid4())
@@ -230,3 +234,41 @@ def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: 
         assert connection.execute(
             "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
         ).fetchone() == (True,)
+
+
+def test_candidate_migration_reconciles_a_previously_redacted_note(empty_database: str) -> None:
+    migrate_to(empty_database, "0006")
+    candidate, conversation, note = uuid4(), uuid4(), uuid4()
+    with psycopg.connect(empty_database) as connection:
+        connection.execute(
+            "INSERT INTO knowledge.candidates "
+            "(id, kind, conversation_id, subject, body, confidence, status) "
+            "VALUES (%s, 'decision', %s, 'Source deleted', '', 0.9, 'retracted')",
+            (candidate, conversation),
+        )
+        connection.execute(
+            "INSERT INTO knowledge.notes "
+            "(id, candidate_id, conversation_id, origin, subject, body, source_redacted) "
+            "VALUES (%s, %s, %s, 'candidate', 'Source deleted', '', true)",
+            (note, candidate, conversation),
+        )
+        connection.execute(
+            "INSERT INTO knowledge.sink_deliveries (note_id, sink, op, status, target_ref) "
+            "VALUES (%s, 'vault', 'upsert', 'done', 'synthetic-vault-id'), "
+            "(%s, 'vault', 'upsert', 'pending', NULL)",
+            (note, note),
+        )
+    migrate(empty_database)
+    migrate(empty_database)
+    with psycopg.connect(empty_database) as connection:
+        assert connection.execute(
+            "SELECT source_redacted FROM knowledge.candidates WHERE id = %s", (candidate,)
+        ).fetchone() == (True,)
+        assert connection.execute(
+            "SELECT op, status, target_ref FROM knowledge.sink_deliveries "
+            "WHERE note_id = %s ORDER BY id",
+            (note,),
+        ).fetchall() == [
+            ("upsert", "done", "synthetic-vault-id"),
+            ("retract", "pending", "synthetic-vault-id"),
+        ]
