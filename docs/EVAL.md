@@ -78,6 +78,14 @@ Answer with JSON matching the schema and nothing else.
 
 User: one JSON object `{now, timezone, conversation:{type, knowledge}, participants:["me","p1"], open_items:[{ref,kind,who,summary}], examples:[...], context:[messages], new:[messages]}`. Message text is only ever a JSON string value, so it cannot break out of its field.
 
+The cloud redaction helper takes request-local aliases (`p1`, `p2`, `me` for
+participants and `m1`, `m2` for messages) and returns only fields in the wire
+contract. It detects common identifier formats in message text and open-item
+summaries. Its placeholder map stays local to one extraction request. Provider
+integration must validate model output, restore only display text, and check the
+restored field lengths before storage. Correction examples require a typed
+redaction schema before they can be included in cloud requests.
+
 ## Output schema
 
 ```json
