@@ -1,0 +1,24 @@
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:ab9d52c317b0d865ba3b5a267641157938b68aa057ac775dc952d40bd3ecd9d5 AS uv
+FROM docker.io/library/python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217 AS build
+COPY --from=uv /uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends npm && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project --no-editable
+WORKDIR /vendors
+COPY tools/llm-runner/package.json tools/llm-runner/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+
+FROM docker.io/library/python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /app/.venv /app/.venv
+COPY --from=build /vendors/node_modules/@anthropic-ai/claude-code-linux-x64/claude /usr/local/bin/claude
+COPY --from=build /vendors/node_modules/@anthropic-ai/claude-code-linux-x64/LICENSE.md /usr/share/doc/claude/LICENSE.md
+COPY --from=build /vendors/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex /usr/local/bin/codex
+COPY LICENSE /usr/share/doc/relance/LICENSE
+COPY relance/json_wire.py ./relance/json_wire.py
+COPY relance/extraction ./relance/extraction
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+USER 10001:10001
+ENTRYPOINT ["/app/.venv/bin/python", "-m", "relance.extraction.runner"]
