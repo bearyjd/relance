@@ -22,7 +22,7 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page(
     connection = manager.__enter__.return_value
     monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: manager)
     view = Contacts("unused")
-    connection.execute.side_effect = [result(), result()]
+    connection.execute.side_effect = [result()]
     with pytest.raises(ContactUnavailable):
         view.page(contact)
 
@@ -32,7 +32,6 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page(
     notes: list[dict[str, object]] = [{"subject": "Synthetic note", "body": "Private fixture"}]
     items: list[dict[str, object]] = [{"summary": "Synthetic item"}]
     connection.execute.side_effect = [
-        result(),
         result(rows=[scope]),
         result(row=owner),
         result(rows=notes),

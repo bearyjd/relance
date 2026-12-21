@@ -8,6 +8,7 @@ from psycopg.rows import dict_row
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
+from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
 from relance.web.contacts import Contacts, ContactUnavailable
 
@@ -64,6 +65,25 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
                 "JOIN knowledge.notes note ON note.id = entry.note_id WHERE note.contact_id = %s",
                 (contact,),
             ).fetchall() == [("vault", "upsert")]
+        with psycopg.connect(url, row_factory=dict_row) as role_connection:
+            role_connection.execute("CREATE ROLE relance_contact_fixture NOLOGIN")
+            role_connection.execute(
+                "CREATE OR REPLACE VIEW core.compose_deployment AS SELECT '{}'::jsonb AS value"
+            )
+            for grant in GRANTS:
+                if "relance_web" in grant:
+                    role_connection.execute(
+                        grant.replace(
+                            "relance_ingest, relance_web", "relance_contact_fixture"
+                        ).replace("relance_web", "relance_contact_fixture")
+                    )
+            role_connection.execute("SET LOCAL ROLE relance_contact_fixture")
+            assert role_connection.execute(
+                "SELECT has_column_privilege('ingest.identities', 'value', 'SELECT') AS allowed"
+            ).fetchone() == {"allowed": False}
+            views.set_vip(role_connection, contact, False)
+            views.note(role_connection, contact, "Restricted role", "A second fixture")
+            role_connection.rollback()
         assert ingest.disable(scope)
         with pytest.raises(ContactUnavailable):
             views.page(contact)

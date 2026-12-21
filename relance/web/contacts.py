@@ -26,9 +26,11 @@ class Contacts:
         self._url = url
 
     def _connect(self) -> Connection:
-        return psycopg.connect(
+        connection = psycopg.connect(
             self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
         )
+        connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        return connection
 
     def list_rows(self) -> list[DictRow]:
         with self._connect() as connection:
@@ -50,7 +52,6 @@ class Contacts:
 
     def page(self, contact: UUID) -> ContactPage:
         with self._connect() as connection:
-            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             scope = connection.execute(
                 """
                 SELECT conversation.id, conversation.title
@@ -60,7 +61,7 @@ class Contacts:
                     JOIN ingest.messages source ON source.author_identity_id = identity.id
                      WHERE identity.contact_id = %s AND source.conversation_id = conversation.id
                  )
-                 ORDER BY conversation.title, conversation.id LIMIT 50
+                 ORDER BY conversation.id LIMIT 50 FOR SHARE OF conversation
                 """,
                 (contact,),
             ).fetchall()
@@ -104,7 +105,7 @@ class Contacts:
                 """,
                 (contact, [row["id"] for row in scope]),
             ).fetchall()
-            return ContactPage(person, scope, notes, items)
+            return ContactPage(person, sorted(scope, key=lambda row: row["title"]), notes, items)
 
     @staticmethod
     def _require_visible(connection: Connection, contact: UUID) -> None:
