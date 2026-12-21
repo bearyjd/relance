@@ -163,7 +163,10 @@ Details, prompt, schema and metrics are in `EVAL.md`.
 
 ## Q4. Correction loop
 
-Done, Not-a-task, Wrong and edits write a `corrections` row: the input snippet (encrypted), what the model said, what you said. Extraction adds up to 6 examples from the **same conversation, then same contact**, plus fixed synthetic ones. Real text never crosses into another conversation's prompt. Examples die with their source messages.
+Done, Not-a-task and Wrong record encrypted feedback when reviewable sources are available.
+Each example keeps a bounded input excerpt, the model's item classification, and the owner's decision.
+The feedback captures the full set of privacy dependencies and their source revisions. An edit or
+erasure invalidates the saved example, even when it affected an uncited input. Extraction adds up to 6 examples from the **same conversation, then same contact**, plus fixed synthetic ones. Real text never crosses into another conversation's prompt. Examples die with their source messages.
 **Trade-off:** slower learning than a global pool, in exchange for no cross-conversation leakage.
 
 ## Q5. Identity

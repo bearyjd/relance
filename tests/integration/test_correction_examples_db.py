@@ -7,11 +7,12 @@ import pytest
 from argon2 import PasswordHasher
 from psycopg.rows import DictRow, dict_row
 
-from relance.crm.corrections import CorrectionStore
+from relance.crm.corrections import CorrectionStore, prune_stale_corrections
 from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.extraction.examples import CorrectionExample
+from relance.extraction.redactions import DerivedRedactions, SourceEvent
 from relance.ingest.store import IngestStore
 from relance.web.auth import InactiveSession, Sessions
 
@@ -63,7 +64,7 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
             CorrectionExample(
                 action="wrong",
                 excerpt=original,
-                previous="Synthetic question",
+                previous="question",
                 corrected="Synthetic answer",
             )
         ]
@@ -102,12 +103,37 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
         assert ingest.disable(conversation)
         assert corrections.load(conversation) == []
         assert ingest.enable(sender, "direct", "Synthetic feedback") == conversation
+        with psycopg.connect(url) as detached:
+            detached.execute("DELETE FROM crm.item_dependencies WHERE item_id = %s", (item,))
+        ingest.ingest(
+            {
+                "sourceUuid": sender,
+                "editMessage": {
+                    "targetSentTimestamp": 1760000000001,
+                    "dataMessage": {
+                        "timestamp": 1760000000002,
+                        "message": "Updated synthetic context",
+                    },
+                },
+            }
+        )
+        assert corrections.load(conversation) == []
+        with psycopg.connect(url) as pruned:
+            prune_stale_corrections(pruned, conversation, context)
+            assert pruned.execute(
+                "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (item,)
+            ).fetchone() == (0,)
+        with psycopg.connect(url, row_factory=dict_row) as rebuilt:
+            rebuilt.execute("INSERT INTO crm.item_dependencies VALUES (%s, %s)", (item, context))
+            assert corrections.record(
+                rebuilt, conversation, ref, "wrong", "Current synthetic feedback"
+            )
         ingest.ingest(
             {
                 "sourceUuid": sender,
                 "dataMessage": {
-                    "timestamp": 1760000000002,
-                    "remoteDelete": {"timestamp": 1760000000002, "targetTimestamp": 1760000000001},
+                    "timestamp": 1760000000003,
+                    "remoteDelete": {"timestamp": 1760000000003, "targetTimestamp": 1760000000001},
                 },
             }
         )
@@ -116,6 +142,13 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
             assert not corrections.record(
                 connection, conversation, ref, "done", "Synthetic completion"
             )
+        with psycopg.connect(url) as detached:
+            detached.execute("DELETE FROM crm.item_dependencies WHERE item_id = %s", (item,))
+        DerivedRedactions(url).apply(SourceEvent("message.erased", conversation, context))
+        with psycopg.connect(url) as redacted:
+            assert redacted.execute(
+                "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (item,)
+            ).fetchone() == (0,)
     finally:
         with psycopg.connect(url) as verified:
             verified.execute("DELETE FROM crm.items WHERE id = %s", (item,))

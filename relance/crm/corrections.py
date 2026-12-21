@@ -7,14 +7,33 @@ from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.examples import (
-    MAX_EXAMPLE_ANSWER,
     MAX_EXAMPLE_INPUT,
     MAX_EXAMPLES,
     CorrectionExample,
     Feedback,
 )
 
-MAX_FEEDBACK_SOURCES = 30
+
+def prune_stale_corrections(
+    connection: psycopg.Connection[tuple[object, ...]], conversation: UUID, message: UUID
+) -> None:
+    """Erase captured examples whose source now has a different revision."""
+    connection.execute(
+        """
+        DELETE FROM crm.corrections correction
+         WHERE correction.conversation_id = %s AND EXISTS (
+            SELECT 1 FROM crm.correction_sources dependency
+            LEFT JOIN ingest.messages source ON source.id = dependency.message_id
+             AND source.conversation_id = correction.conversation_id
+            WHERE dependency.correction_id = correction.id AND dependency.message_id = %s
+              AND (source.body_enc IS NULL
+                   OR source.edited_at IS DISTINCT FROM dependency.edited_at
+                   OR source.quote_author_key IS DISTINCT FROM dependency.quote_author_key
+                   OR source.quote_ts_ms IS DISTINCT FROM dependency.quote_ts_ms)
+         )
+        """,
+        (conversation, message),
+    )
 
 
 class CorrectionStore:
@@ -30,6 +49,11 @@ class CorrectionStore:
         action: Feedback,
         corrected: str,
     ) -> bool:
+        if connection.autocommit:
+            raise ValueError("Feedback needs the owner action transaction")
+        isolation = connection.execute("SHOW transaction_isolation").fetchone()
+        if isolation is None or isolation["transaction_isolation"] != "read committed":
+            raise ValueError("Feedback needs read committed isolation")
         enabled = connection.execute(
             "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
             (conversation,),
@@ -38,7 +62,7 @@ class CorrectionStore:
             return False
         item = connection.execute(
             """
-            SELECT item.id, item.identity_id, item.summary FROM crm.items item
+            SELECT item.id, item.identity_id, item.kind FROM crm.items item
              WHERE item.conversation_id = %s AND item.ref = %s AND NOT item.source_redacted
                AND NOT EXISTS (
                    SELECT 1 FROM crm.item_source_privacy link
@@ -52,25 +76,18 @@ class CorrectionStore:
         ).fetchone()
         if item is None:
             return False
-        records = connection.execute(
+        latest = connection.execute(
             """
-            SELECT link.message_id, source.body_enc, source.key_version
-              FROM crm.item_sources link
-              LEFT JOIN ingest.messages source
+            SELECT source.id AS message_id, source.body_enc, source.key_version
+              FROM crm.item_sources link JOIN ingest.messages source
                 ON source.id = link.message_id AND source.conversation_id = %s
-             WHERE link.item_id = %s
-             ORDER BY source.sent_ts_ms DESC, link.message_id
-             LIMIT %s
+             WHERE link.item_id = %s AND source.body_enc IS NOT NULL
+             ORDER BY source.sent_ts_ms DESC, source.id LIMIT 1
             """,
-            (conversation, item["id"], MAX_FEEDBACK_SOURCES + 1),
-        ).fetchall()
-        if (
-            not records
-            or len(records) > MAX_FEEDBACK_SOURCES
-            or any(row["body_enc"] is None for row in records)
-        ):
+            (conversation, item["id"]),
+        ).fetchone()
+        if latest is None:
             return False
-        latest = records[0]
         excerpt = self._protector.reveal(
             "message", latest["message_id"], latest["body_enc"], key_version=latest["key_version"]
         )[:MAX_EXAMPLE_INPUT]
@@ -79,7 +96,7 @@ class CorrectionStore:
         sample = CorrectionExample(
             action=action,
             excerpt=excerpt,
-            previous=item["summary"][:MAX_EXAMPLE_ANSWER],
+            previous=item["kind"],
             corrected=corrected,
         )
         row_id = uuid4()
@@ -88,7 +105,9 @@ class CorrectionStore:
             INSERT INTO crm.corrections
               (id, action, item_id, conversation_id, identity_id, source_message_ids,
                input_enc, wrong_enc, right_enc, key_version)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            SELECT %s, %s, %s, %s, %s,
+                   ARRAY(SELECT message_id FROM crm.item_source_privacy WHERE item_id = %s),
+                   %s, %s, %s, %s
             """,
             (
                 row_id,
@@ -96,12 +115,23 @@ class CorrectionStore:
                 item["id"],
                 conversation,
                 item["identity_id"],
-                [row["message_id"] for row in records],
+                item["id"],
                 self._protector.protect("correction_input", row_id, sample.excerpt),
                 self._protector.protect("correction_wrong", row_id, sample.previous),
                 self._protector.protect("correction_right", row_id, sample.corrected),
                 self._protector.key_version,
             ),
+        )
+        connection.execute(
+            """
+            INSERT INTO crm.correction_sources
+                (correction_id, message_id, edited_at, quote_author_key, quote_ts_ms)
+            SELECT %s, source.id, source.edited_at, source.quote_author_key, source.quote_ts_ms
+              FROM crm.item_source_privacy link JOIN ingest.messages source
+                ON source.id = link.message_id AND source.conversation_id = %s
+             WHERE link.item_id = %s
+            """,
+            (row_id, conversation, item["id"]),
         )
         return True
 
@@ -125,17 +155,18 @@ class CorrectionStore:
                   JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
                  WHERE correction.conversation_id = %s AND conversation.enabled
                    AND NOT item.source_redacted AND cardinality(correction.source_message_ids) > 0
-                   AND NOT EXISTS (
-                      SELECT 1 FROM crm.item_source_privacy link
-                      LEFT JOIN ingest.messages source ON source.id = link.message_id
-                       AND source.conversation_id = item.conversation_id
-                      WHERE link.item_id = item.id AND source.body_enc IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM crm.correction_sources WHERE correction_id = correction.id
                    )
                    AND NOT EXISTS (
-                      SELECT 1 FROM unnest(correction.source_message_ids) cited(id)
-                      LEFT JOIN ingest.messages source
-                        ON source.id = cited.id AND source.conversation_id = conversation.id
-                      WHERE source.body_enc IS NULL
+                      SELECT 1 FROM crm.correction_sources dependency
+                      LEFT JOIN ingest.messages source ON source.id = dependency.message_id
+                       AND source.conversation_id = conversation.id
+                      WHERE dependency.correction_id = correction.id
+                        AND (source.body_enc IS NULL
+                             OR source.edited_at IS DISTINCT FROM dependency.edited_at
+                             OR source.quote_author_key IS DISTINCT FROM dependency.quote_author_key
+                             OR source.quote_ts_ms IS DISTINCT FROM dependency.quote_ts_ms)
                    )
                  ORDER BY correction.created_at DESC, correction.id LIMIT %s
                 """,

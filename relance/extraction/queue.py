@@ -7,6 +7,8 @@ from uuid import UUID
 
 import psycopg
 
+from relance.crm.corrections import prune_stale_corrections
+
 from .reader import IngestReader
 from .redactions import RETRACTIONS, DerivedRedactions, SourceEvent
 
@@ -91,6 +93,8 @@ class ExtractionQueue:
                     "WHERE conversation_id = %s AND lease_id = %s",
                     (conversation, current[1]),
                 )
+        if event.type == "message.edited":
+            prune_stale_corrections(connection, conversation, message)
         if event.type in RETRACTIONS:
             self._redactions.apply(
                 SourceEvent(event.type, conversation, message), connection=connection

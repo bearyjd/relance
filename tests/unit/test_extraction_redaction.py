@@ -104,14 +104,17 @@ def test_adjacent_date_stays_visible() -> None:
 
 
 def test_typed_corrections_are_redacted_without_restorable_example_values() -> None:
-    original = request_with_text("Synthetic current message")
+    live = "live@example.test"
+    original = request_with_text(live)
     private = "fixture@example.test"
+    example_link = "https://example.test/reference"
+    example_value = "third@example.test"
     original["examples"] = [
         {
             "action": "wrong",
             "excerpt": f"Ask {private}",
-            "previous": "Save https://example.test/reference",
-            "corrected": "It was a reminder",
+            "previous": f"Save {example_link}",
+            "corrected": f"It was a reminder for {example_value}",
         }
     ]
     safe, redactions = redact(original)
@@ -120,9 +123,11 @@ def test_typed_corrections_are_redacted_without_restorable_example_values() -> N
             "action": "wrong",
             "excerpt": "Ask [redacted example value]",
             "previous": "Save [redacted example value]",
-            "corrected": "It was a reminder",
+            "corrected": "It was a reminder for [redacted example value]",
         }
     ]
     assert (
         redactions.restore_text("summary", "[redacted example value]") == "[redacted example value]"
     )
+    assert redactions.restore_text("text", safe["new"][0]["text"]) == live
+    assert {private, example_link, example_value}.isdisjoint(redactions._values.values())
