@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Relance</title>
+  <link rel="stylesheet" href="/assets/relance.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Relance</a>
+    {% if csrf %}
+      <nav aria-label="Main">
+        <a href="/">Conversations</a>
+        <a href="/settings">Settings</a>
+        <form action="/logout" method="post">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="quiet">Sign out</button>
+        </form>
+      </nav>
+    {% endif %}
+  </header>
+  <main>
+    <h1>{{ title }}</h1>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

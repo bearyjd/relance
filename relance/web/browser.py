@@ -1,0 +1,358 @@
+"""Server-rendered owner UI. Network access is limited to the private discovery route."""
+
+import asyncio
+import os
+import secrets
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
+from datetime import UTC
+from pathlib import Path
+from typing import Protocol, cast
+from urllib.parse import parse_qs
+from uuid import UUID
+
+import httpx2
+import psycopg
+from anyio import to_thread
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.ingest.envelope import ConversationType, Json
+from relance.ingest.store import IngestStore
+
+from .auth import LIFETIME, InactiveSession, Sessions
+
+ROOT = Path(__file__).parent
+SESSION = "__Host-relance-session"
+LOGIN_CSRF = "__Host-relance-login"
+MAX_FORM = 8192
+LOGIN_WINDOW = 60
+LOGIN_FAILURES = 5
+
+
+class Discovery(Protocol):
+    async def list_conversations(self) -> list[Json]: ...
+
+
+class GatewayDiscovery:
+    def __init__(self, origin: str, token: str) -> None:
+        self.origin = origin
+        self._token = token
+
+    async def list_conversations(self) -> list[Json]:
+        async with httpx2.AsyncClient(base_url=self.origin, timeout=4, trust_env=False) as client:
+            result = await client.get(
+                "/conversations",
+                headers={"Authorization": f"Bearer {self._token}"},
+            )
+            result.raise_for_status()
+            rows = result.json()
+        if not isinstance(rows, list):
+            raise ValueError("Gateway listing unavailable")
+        return [
+            {"id": row["id"], "type": row["type"], "name": row["name"]}
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("type") in ("direct", "group")
+            and isinstance(row.get("id"), str)
+            and isinstance(row.get("name"), str)
+        ]
+
+
+def equivalent(value: str, expected: str) -> bool:
+    return bool(expected) and secrets.compare_digest(value.encode(), expected.encode())
+
+
+async def form(request: Request, fields: set[str]) -> dict[str, str]:
+    if request.headers.get("content-type", "").partition(";")[0] != (
+        "application/x-www-form-urlencoded"
+    ):
+        raise HTTPException(status_code=415, detail="Expected a form submission")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_FORM:
+            raise HTTPException(status_code=413, detail="Form too large")
+        body.extend(chunk)
+    try:
+        values = parse_qs(
+            body.decode(),
+            max_num_fields=len(fields),
+            strict_parsing=True,
+            keep_blank_values=True,
+            errors="strict",
+        )
+    except (UnicodeError, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid form") from None
+    if values.keys() != fields or any(len(value) != 1 for value in values.values()):
+        raise HTTPException(status_code=422, detail="Invalid form")
+    return {key: values[key][0] for key in fields}
+
+
+def create_app(
+    store: IngestStore,
+    sessions: Sessions,
+    discovery: Discovery,
+    allowed_hosts: list[str],
+) -> FastAPI:
+    if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
+        raise ValueError("Configure explicit web hostnames")
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.mount("/assets", StaticFiles(directory=ROOT / "static"), name="assets")
+    templates = Jinja2Templates(directory=ROOT / "templates")
+    login_lock = asyncio.Lock()
+    failures: deque[float] = deque()
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts, www_redirect=False)
+
+    @app.middleware("http")
+    async def response_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        try:
+            response = await call_next(request)
+        except (psycopg.Error, InvalidProtectedField):
+            response = Response("Relance storage unavailable", status_code=503)
+        except InactiveSession:
+            response = Response("Sign in first", status_code=401)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'self'; form-action 'self'; "
+            "base-uri 'none'; frame-ancestors 'none'"
+        )
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    def display(request: Request, name: str, *, status: int = 200, **context: object) -> Response:
+        return templates.TemplateResponse(request, name, context, status_code=status)
+
+    async def session(request: Request) -> str | None:
+        token = request.cookies.get(SESSION, "")
+        return token if await asyncio.to_thread(sessions.active, token) else None
+
+    async def authorized_form(request: Request, fields: set[str]) -> tuple[str, dict[str, str]]:
+        token = await session(request)
+        if token is None:
+            raise HTTPException(status_code=401, detail="Sign in first")
+        fields_with_csrf = await form(request, fields | {"csrf"})
+        if not equivalent(fields_with_csrf.pop("csrf"), sessions.csrf(token)):
+            raise HTTPException(status_code=403, detail="Invalid form token")
+        return token, fields_with_csrf
+
+    def login_page(request: Request, *, denied: bool = False) -> Response:
+        challenge = secrets.token_urlsafe(32)
+        response = display(
+            request,
+            "login.html",
+            status=401 if denied else 200,
+            title="Sign in",
+            challenge=challenge,
+            denied=denied,
+        )
+        response.set_cookie(
+            LOGIN_CSRF,
+            challenge,
+            max_age=600,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    @app.get("/healthz")
+    def health() -> dict[str, str]:
+        if not sessions.ready():
+            raise HTTPException(status_code=503, detail="Web database unavailable")
+        return {"status": "ok"}
+
+    @app.get("/login")
+    async def login(request: Request) -> Response:
+        if await session(request):
+            return RedirectResponse("/", 303)
+        return login_page(request)
+
+    @app.post("/login")
+    async def login_submit(request: Request) -> Response:
+        values = await form(request, {"csrf", "password"})
+        if not equivalent(values["csrf"], request.cookies.get(LOGIN_CSRF, "")):
+            raise HTTPException(status_code=403, detail="Invalid form token")
+        if login_lock.locked():
+            raise HTTPException(status_code=429, detail="Try again shortly")
+        async with login_lock:
+            now = time.monotonic()
+            while failures and failures[0] <= now - LOGIN_WINDOW:
+                failures.popleft()
+            if len(failures) >= LOGIN_FAILURES:
+                raise HTTPException(status_code=429, detail="Try again shortly")
+            if not await to_thread.run_sync(sessions.password_matches, values["password"]):
+                failures.append(now)
+                return login_page(request, denied=True)
+            failures.clear()
+            previous = await session(request)
+            if previous:
+                await asyncio.to_thread(sessions.revoke, previous)
+            token = await asyncio.to_thread(sessions.create)
+        response = RedirectResponse("/", 303)
+        response.delete_cookie(LOGIN_CSRF, secure=True, httponly=True, samesite="lax")
+        response.set_cookie(
+            SESSION,
+            token,
+            max_age=LIFETIME,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    @app.post("/logout")
+    async def logout(request: Request) -> Response:
+        token, _ = await authorized_form(request, set())
+        await asyncio.to_thread(sessions.revoke, token)
+        response = RedirectResponse("/login", 303)
+        response.delete_cookie(SESSION, secure=True, httponly=True, samesite="lax")
+        return response
+
+    @app.get("/")
+    async def inbox(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        rows = await asyncio.to_thread(store.configured_conversations)
+        return display(
+            request,
+            "inbox.html",
+            title="Conversations",
+            csrf=sessions.csrf(token),
+            conversations=[row for row in rows if row["enabled"]],
+        )
+
+    @app.get("/conversations/{conversation}")
+    async def messages(request: Request, conversation: UUID) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        rows = await asyncio.to_thread(store.configured_conversations)
+        row = next((row for row in rows if row["id"] == conversation and row["enabled"]), None)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Conversation unavailable")
+        history = await asyncio.to_thread(store.messages, conversation, 100)
+        if history is None:
+            raise HTTPException(status_code=404, detail="Conversation unavailable")
+        for message in history:
+            message["sent_at"] = message["sent_at"].astimezone(UTC)
+        return display(
+            request,
+            "messages.html",
+            title=row["title"],
+            csrf=sessions.csrf(token),
+            messages=history,
+        )
+
+    @app.get("/settings")
+    async def settings(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        configured = await asyncio.to_thread(store.configured_conversations)
+        available: list[Json] = []
+        unavailable = False
+        try:
+            available = await discovery.list_conversations()
+        except (httpx2.HTTPError, ValueError):
+            unavailable = True
+        enabled = {row["external_id"] for row in configured if row["enabled"]}
+        return display(
+            request,
+            "settings.html",
+            title="Settings",
+            csrf=sessions.csrf(token),
+            configured=[row for row in configured if row["enabled"]],
+            available=[row for row in available if row["id"] not in enabled],
+            discovery_unavailable=unavailable,
+        )
+
+    @app.post("/settings/enable")
+    async def enable(request: Request) -> Response:
+        token, values = await authorized_form(request, {"id", "kind", "knowledge"})
+        if values["knowledge"] not in {"yes", "no"}:
+            raise HTTPException(status_code=422, detail="Invalid knowledge setting")
+        try:
+            available = await discovery.list_conversations()
+        except (httpx2.HTTPError, ValueError):
+            raise HTTPException(status_code=503, detail="Signal listing unavailable") from None
+        row = next(
+            (
+                row
+                for row in available
+                if row["id"] == values["id"] and row["type"] == values["kind"]
+            ),
+            None,
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Conversation unavailable")
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda transaction: store.enable(
+                    row["id"],
+                    cast(ConversationType, row["type"]),
+                    row["name"],
+                    knowledge=values["knowledge"] == "yes",
+                    transaction=transaction,
+                ),
+            )
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid Signal conversation") from None
+        return RedirectResponse("/settings", 303)
+
+    @app.post("/settings/{conversation}/knowledge")
+    async def knowledge(request: Request, conversation: UUID) -> Response:
+        token, values = await authorized_form(request, {"knowledge"})
+        if values["knowledge"] not in {"yes", "no"}:
+            raise HTTPException(status_code=422, detail="Invalid knowledge setting")
+        if not await asyncio.to_thread(
+            sessions.authorized_write,
+            token,
+            lambda transaction: store.set_knowledge(
+                conversation, values["knowledge"] == "yes", transaction=transaction
+            ),
+        ):
+            raise HTTPException(status_code=404, detail="Conversation unavailable")
+        return RedirectResponse("/settings", 303)
+
+    @app.post("/settings/{conversation}/disable")
+    async def disable(request: Request, conversation: UUID) -> Response:
+        token, _ = await authorized_form(request, set())
+        if not await asyncio.to_thread(
+            sessions.authorized_write,
+            token,
+            lambda transaction: store.disable(conversation, transaction=transaction),
+        ):
+            raise HTTPException(status_code=404, detail="Conversation unavailable")
+        return RedirectResponse("/settings", 303)
+
+    return app
+
+
+def from_env() -> FastAPI:
+    database = os.environ["DATABASE_URL"]
+    return create_app(
+        IngestStore(
+            database,
+            FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"])),
+            UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
+        ),
+        Sessions(database, Path(os.environ["RELANCE_WEB_PASSWORD_FILE"]).read_text().strip()),
+        GatewayDiscovery(
+            os.environ["RELANCE_GATEWAY_ORIGIN"],
+            Path(os.environ["RELANCE_GATEWAY_INGEST_TOKEN_FILE"]).read_text().strip(),
+        ),
+        [host.strip() for host in os.environ["RELANCE_WEB_HOSTS"].split(",")],
+    )

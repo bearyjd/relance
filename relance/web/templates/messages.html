@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+{% if messages %}
+<ol class="messages">
+{% for row in messages %}
+  <li class="{{ 'outgoing' if row.from_me else 'incoming' }}">
+    <time datetime="{{ row.sent_at.isoformat() }}">{{ row.sent_at.strftime('%d %b %Y, %H:%M UTC') }}</time>
+    {% if row.expires_in_seconds %}<small>Disappearing · {{ row.expires_in_seconds }} s</small>{% endif %}
+    <p>{{ row.text if row.text is not none else 'Message removed' }}</p>
+  </li>
+{% endfor %}
+</ol>
+{% else %}<p>No messages yet.</p>{% endif %}
+{% endblock %}

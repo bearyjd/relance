@@ -45,3 +45,32 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   rollback and preservation of committed fixture data.
 - The encrypted row export exercises the field helper and schema. Tests through
   the production ingest and correction writers land with those writers.
+
+## feat/p1-ingest-allowlist
+
+- The subscriber closes its HTTP stream on a failed or expired database
+  probe. A synchronous write may still be unwinding, so the follower waits
+  for it before reconnecting. PostgreSQL statements and TCP transport have
+  timeouts. A stalled local transport can delay service recovery until the
+  underlying write connection exits.
+
+## feat/p1-identity
+
+- The current Postgres deployment uses the same owner role for migrations and
+  the ingest writer. Separate-role grants need verification if the deployment
+  adds a restricted ingest role.
+- Postgres tests cover overlapping merges, simultaneous undo of one entry,
+  and rejection of an older undo while a later move is active. The merge
+  and undo paths share ordered locks on both affected contacts.
+
+## feat/p1-web-minimal
+
+- Login throttling is per process. The Phase 1 web configuration is designed
+  for one worker behind Tailscale Serve. The full deployment and proxy
+  verification waits for the gateway.
+- Expiry and revocation immediately prevent session use. Scheduled pruning
+  of expired and revoked records belongs with the Phase 5 retention worker.
+- The browser service reads the existing `core.web_sessions` table from
+  migration 0001. Its health route verifies the required columns before
+  reporting readiness. The real migration and revocation are integration
+  tested on PostgreSQL.

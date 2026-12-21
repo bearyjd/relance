@@ -28,3 +28,30 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
 | No `codex-review.yml` workflow | the Codex Action needs an API key, and OpenAI says not to use subscription sign-in in public-repo CI; Codex review runs on the build machine instead |
 | Existing files in `tests/invariants/` are immutable to CI; new files may be added | simplest rule that cannot be loosened by a subtle edit |
 | Scanners run from images pinned by digest, actions by commit SHA | a moved tag cannot change what CI runs |
+
+## Phase 1 ingest reads
+
+- Disabling a conversation hides retained messages and its event history from
+  worker reads. Re-enabling lets a reader request retained history again.
+  Existing event cursors keep their sequence position.
+- A quote keeps author and timestamp only when it resolves to a non-erased
+  message already admitted to the same conversation. This avoids persisting
+  another conversation's identity or text.
+
+## Phase 1 Signal identity
+
+- Enabling a Signal conversation permits the contact metadata described in
+  the identity design. Its accepted messages may update an optional encrypted
+  phone observation for the same ACI. A phone observation never identifies a
+  contact by itself. Older deliveries leave a newer observation in place.
+- Merges retain the empty source contact as the undo destination. Undo moves
+  only the identities that merge recorded.
+
+## Phase 1 web UI
+
+- The first browser views use server-rendered HTML forms.
+  The enabled conversation list, message view and settings actions need no
+  client-side updates, so these pages use no browser scripts.
+- The browser login limits failures in a single web process. Deployment uses
+  a single web worker behind Tailscale Serve. Durable, revocable sessions use
+  an HTTP-only secure cookie and all mutation forms carry a CSRF token.
