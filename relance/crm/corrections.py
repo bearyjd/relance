@@ -85,18 +85,33 @@ class CorrectionStore:
                  ORDER BY source.sent_ts_ms DESC, source.id LIMIT 1
             )
             SELECT link.message_id, source.edited_at, source.quote_author_key, source.quote_ts_ms,
-                   source.body_enc IS NOT NULL AS available,
+                   (source.body_enc IS NOT NULL AND original.message_id IS NOT NULL
+                    AND source.edited_at IS NOT DISTINCT FROM original.edited_at
+                    AND source.quote_author_key IS NOT DISTINCT FROM original.quote_author_key
+                    AND source.quote_ts_ms IS NOT DISTINCT FROM original.quote_ts_ms) AS available,
                    CASE WHEN source.id = (SELECT id FROM newest)
                         THEN source.body_enc END AS excerpt,
                    source.key_version
-              FROM crm.item_source_privacy link LEFT JOIN ingest.messages source
+              FROM crm.item_source_privacy link
+              LEFT JOIN crm.item_classification_sources original
+                ON original.item_id = link.item_id AND original.message_id = link.message_id
+              LEFT JOIN ingest.messages source
                 ON source.id = link.message_id AND source.conversation_id = %s
              WHERE link.item_id = %s
              ORDER BY link.message_id
             """,
             (conversation, item["id"], conversation, item["id"]),
         ).fetchall()
-        if not capture or any(not row["available"] for row in capture):
+        original = connection.execute(
+            "SELECT count(*) AS count FROM crm.item_classification_sources WHERE item_id = %s",
+            (item["id"],),
+        ).fetchone()
+        if (
+            not capture
+            or original is None
+            or original["count"] != len(capture)
+            or any(not row["available"] for row in capture)
+        ):
             return False
         latest = next((row for row in capture if row["excerpt"] is not None), None)
         if latest is None:

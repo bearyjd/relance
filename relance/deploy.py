@@ -112,6 +112,7 @@ GRANTS = (
     "GRANT SELECT ON knowledge.notes, knowledge.candidate_source_privacy TO relance_web",
     "GRANT SELECT (id, display_name) ON ingest.contacts TO relance_web",
     "GRANT SELECT (id, contact_id) ON ingest.identities TO relance_web",
+    "GRANT SELECT ON crm.item_classification_sources TO relance_web",
     "GRANT SELECT ON crm.contact_prefs TO relance_web",
     "GRANT EXECUTE ON FUNCTION ingest.web_lock_contacts(uuid[]) TO relance_web",
     "GRANT EXECUTE ON FUNCTION crm.web_set_vip(uuid, boolean) TO relance_web",

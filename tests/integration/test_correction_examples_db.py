@@ -16,7 +16,7 @@ from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
-from relance.extraction.examples import CorrectionExample
+from relance.extraction.examples import MAX_EXAMPLE_INPUT, CorrectionExample
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
 from relance.ingest.app import create_app
@@ -72,6 +72,17 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
         finally:
             await reader.aclose()
 
+    def bind_fixture_classification(connection: psycopg.Connection[DictRow]) -> None:
+        connection.execute(
+            "DELETE FROM crm.item_classification_sources WHERE item_id = %s", (item,)
+        )
+        connection.execute(
+            "INSERT INTO crm.item_classification_sources "
+            "SELECT %s, id, edited_at, quote_author_key, quote_ts_ms "
+            "FROM ingest.messages WHERE conversation_id = %s AND id = ANY(%s)",
+            (item, conversation, [message, context]),
+        )
+
     try:
         with psycopg.connect(url, row_factory=dict_row) as connection:
             row = connection.execute(
@@ -84,14 +95,32 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
             connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item, message))
             connection.execute("INSERT INTO crm.item_dependencies VALUES (%s, %s)", (item, context))
             assert not corrections.record(connection, elsewhere, ref, "wrong", "Ignore")
+            assert not corrections.record(connection, conversation, ref, "wrong", "Unverified")
+            bind_fixture_classification(connection)
             assert corrections.record(connection, conversation, ref, "wrong", "Synthetic answer")
+            with psycopg.connect(url) as ingest_writer:
+                with pytest.raises(psycopg.errors.LockNotAvailable), ingest_writer.transaction():
+                    ingest_writer.execute(
+                        "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE NOWAIT",
+                        (conversation,),
+                    )
             blobs = connection.execute(
-                "SELECT input_enc, wrong_enc, right_enc FROM crm.corrections WHERE item_id = %s",
+                "SELECT id, key_version, input_enc, wrong_enc, right_enc "
+                "FROM crm.corrections WHERE item_id = %s",
                 (item,),
             ).fetchone()
             assert blobs is not None
             assert original.encode() not in blobs["input_enc"]
-            assert b"Synthetic question" not in blobs["wrong_enc"]
+            assert b"question" not in blobs["wrong_enc"]
+            assert (
+                protector.reveal(
+                    "correction_wrong",
+                    blobs["id"],
+                    blobs["wrong_enc"],
+                    key_version=blobs["key_version"],
+                )
+                == "question"
+            )
             assert b"Synthetic answer" not in blobs["right_enc"]
         assert corrections.load(conversation) == [
             CorrectionExample(
@@ -132,6 +161,13 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
         finally:
             with psycopg.connect(url) as verified:
                 verified.execute("DELETE FROM core.web_sessions WHERE token_sha256 = %s", (digest,))
+        with psycopg.connect(url, row_factory=dict_row) as oversize:
+            oversize.execute(
+                "UPDATE ingest.messages SET body_enc = %s WHERE id = %s",
+                (protector.protect("message", message, "x" * (MAX_EXAMPLE_INPUT + 1)), message),
+            )
+            assert not corrections.record(oversize, conversation, ref, "wrong", "Long excerpt")
+            oversize.rollback()
         assert corrections.load(elsewhere) == []
         assert ingest.disable(conversation)
         assert corrections.load(conversation) == []
@@ -161,6 +197,8 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
             ).fetchone() == (0,)
         with psycopg.connect(url, row_factory=dict_row) as rebuilt:
             rebuilt.execute("INSERT INTO crm.item_dependencies VALUES (%s, %s)", (item, context))
+            assert not corrections.record(rebuilt, conversation, ref, "wrong", "Stale fixture")
+            bind_fixture_classification(rebuilt)
             assert corrections.record(
                 rebuilt, conversation, ref, "wrong", "Current synthetic feedback"
             )
