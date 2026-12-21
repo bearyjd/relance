@@ -3,9 +3,12 @@ import secrets
 from uuid import UUID, uuid4
 
 import psycopg
+from psycopg.rows import dict_row
 
+from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
+from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
 from relance.web.item_views import ItemViews
 
@@ -69,3 +72,47 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
                 "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
             )
             connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))
+
+
+def test_browser_role_can_close_items_without_mutating_ingest_sources() -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    ingest = IngestStore(
+        url,
+        FieldProtector(secrets.token_bytes(32)),
+        UUID("00000000-0000-4000-8000-000000000001"),
+    )
+    scope = ingest.enable(str(uuid4()), "direct", "Synthetic CRM role")
+    try:
+        with psycopg.connect(url, row_factory=dict_row) as connection:
+            # Keep the test role, view, and item in a single rolled-back fixture transaction.
+            connection.execute("CREATE ROLE relance_crm_fixture NOLOGIN")
+            connection.execute(
+                "CREATE OR REPLACE VIEW core.compose_deployment AS SELECT '{}'::jsonb AS value"
+            )
+            for grant in GRANTS:
+                if "relance_web" in grant:
+                    browser_grant = grant.replace(
+                        "relance_ingest, relance_web", "relance_crm_fixture"
+                    ).replace("relance_web", "relance_crm_fixture")
+                    connection.execute(browser_grant)
+            row = connection.execute(
+                "INSERT INTO crm.items (kind, channel, conversation_id, summary, confidence) "
+                "VALUES ('ask', 'signal', %s, 'Synthetic fixture item', 0.9) RETURNING ref",
+                (scope,),
+            ).fetchone()
+            assert row is not None
+            connection.execute("SET LOCAL ROLE relance_crm_fixture")
+            assert connection.execute(
+                "SELECT has_column_privilege('ingest.messages', 'body_enc', 'UPDATE') AS allowed"
+            ).fetchone() == {"allowed": False}
+            assert (
+                ItemStore(url)
+                .apply_owner_action(scope, row["ref"], Action.DONE, transaction=connection)
+                .status
+                == "done"
+            )
+            connection.rollback()
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (scope,))
