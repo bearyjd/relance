@@ -148,6 +148,12 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   A writer can acknowledge work only once it verifies the full input provenance and can commit
   its derivatives and acknowledgement together. This deployment has no acknowledgement path yet.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
+  Ingest reads the enabled policy and bounded records in one PostgreSQL snapshot. Quotes use unique
+  earlier targets present in the same window. Local aliases and raw evidence versions stay scoped to that window.
+  Deploy the ingest window route before consumers. An older server's route-level 404 is a read failure.
+- **Persistence boundary:** the window only prepares a request. Before enabling any result writer, bind
+  results to the source versions and enabled policy inside the commit boundary with ingest mutation and
+  erasure processing. A second HTTP read followed by an independent write can still race a source change.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
 - **Source deletion:** model citations are for display and evidence validation. Privacy dependencies
   use every trusted message shown in a request, even when the model omits it from the citations.

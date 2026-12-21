@@ -55,6 +55,9 @@ class ConversationPolicy(Record):
 
 
 class Snapshot(Record):
+    conversation_id: UUID
+    captured_at: AwareDatetime
+    quote_targets: Annotated[dict[UUID, UUID], Field(max_length=50)]
     policy: ConversationPolicy
     messages: Annotated[list[Message], Field(max_length=50)]
 
@@ -62,7 +65,7 @@ class Snapshot(Record):
 EVENTS = TypeAdapter(list[Event])
 MESSAGES = TypeAdapter(list[Message])
 POLICY = TypeAdapter(ConversationPolicy)
-SNAPSHOT = TypeAdapter(Snapshot)
+SNAPSHOT = TypeAdapter(Snapshot | None)
 
 
 class IngestReader:
@@ -132,16 +135,22 @@ class IngestReader:
         )
 
     async def snapshot(self, conversation: UUID, ids: set[UUID]) -> Snapshot | None:
-        if not isinstance(conversation, UUID) or not 1 <= len(ids) <= 30:
+        if (
+            not isinstance(conversation, UUID)
+            or not 1 <= len(ids) <= 30
+            or any(not isinstance(source, UUID) for source in ids)
+        ):
             raise ValueError("Invalid conversation or extraction source count")
         snapshot = await self._get(
             f"/v1/conversations/{conversation}/window",
             SNAPSHOT,
             {"ids": [str(value) for value in sorted(ids)]},
-            allow_missing=True,
         )
-        if snapshot is not None and not ids.issubset(row.id for row in snapshot.messages):
-            raise IngestReadError("Ingest omitted a requested extraction source")
+        if snapshot is not None:
+            if snapshot.conversation_id != conversation:
+                raise IngestReadError("Ingest returned another conversation")
+            if not ids.issubset(row.id for row in snapshot.messages):
+                raise IngestReadError("Ingest omitted a requested extraction source")
         return snapshot
 
     async def _get(

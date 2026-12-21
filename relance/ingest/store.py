@@ -573,36 +573,75 @@ class IngestStore:
         if not 1 <= len(ids) <= 30 or len(set(ids)) != len(ids):
             raise ValueError("An extraction window needs 1–30 distinct message IDs")
         with self._connect() as connection:
-            policy = connection.execute(
-                "SELECT channel, type, knowledge_enabled FROM ingest.conversations "
-                "WHERE id = %s AND enabled FOR SHARE",
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            scope = connection.execute(
+                "SELECT channel, type, knowledge_enabled, statement_timestamp() AS captured_at "
+                "FROM ingest.conversations WHERE id = %s AND enabled",
                 (conversation,),
             ).fetchone()
-            if policy is None:
+            if scope is None:
                 return None
+            captured_at = scope.pop("captured_at")
             fresh = connection.execute(
                 sql.SQL(
                     "SELECT {} FROM ingest.messages WHERE conversation_id = %s "
-                    "AND id = ANY(%s) ORDER BY sent_ts_ms, id"
+                    "AND body_enc IS NOT NULL AND id = ANY(%s) ORDER BY sent_ts_ms, id"
                 ).format(MESSAGE_COLUMNS),
                 (conversation, ids),
             ).fetchall()
             if len(fresh) != len(ids):
+                return None
+            new_messages = self._decoded_messages(fresh)
+            if any(not message["text"] for message in new_messages):
                 return None
             first = fresh[0]
             context = connection.execute(
                 sql.SQL(
                     "SELECT {} FROM ingest.messages "
                     "WHERE conversation_id = %s AND (sent_ts_ms, id) < (%s, %s) "
-                    "AND body_enc IS NOT NULL AND sent_at >= now() - interval '72 hours' "
-                    "ORDER BY sent_ts_ms DESC, id DESC LIMIT 20"
+                    "AND body_enc IS NOT NULL AND sent_at >= %s "
+                    "ORDER BY sent_ts_ms DESC, id DESC LIMIT 40"
                 ).format(MESSAGE_COLUMNS),
-                (conversation, first["sent_ts_ms"], first["id"]),
+                (
+                    conversation,
+                    first["sent_ts_ms"],
+                    first["id"],
+                    captured_at - timedelta(hours=72),
+                ),
             ).fetchall()
+            prior = [message for message in self._decoded_messages(context) if message["text"]][:20]
+            messages = [*reversed(prior), *new_messages]
+            quote_targets = self._window_quotes(connection, conversation, messages)
+            for message in messages:
+                message["text"] = message["text"][:4000]
             return {
-                "policy": policy,
-                "messages": self._decoded_messages([*reversed(context), *fresh]),
+                "conversation_id": conversation,
+                "captured_at": captured_at,
+                "policy": scope,
+                "messages": messages,
+                "quote_targets": quote_targets,
             }
+
+    @staticmethod
+    def _window_quotes(
+        connection: psycopg.Connection[DictRow],
+        conversation: UUID,
+        messages: list[dict[str, Any]],
+    ) -> dict[UUID, UUID]:
+        included = {message["id"] for message in messages}
+        resolved: dict[UUID, UUID] = {}
+        for message in messages:
+            author, target_ts = message["quote_author_key"], message["quote_ts_ms"]
+            if author is None or target_ts is None or target_ts >= message["sent_ts_ms"]:
+                continue
+            matches = connection.execute(
+                "SELECT id FROM ingest.messages "
+                "WHERE conversation_id = %s AND author_key = %s AND sent_ts_ms = %s LIMIT 2",
+                (conversation, author, target_ts),
+            ).fetchall()
+            if len(matches) == 1 and matches[0]["id"] in included:
+                resolved[message["id"]] = matches[0]["id"]
+        return resolved
 
     def _decoded_messages(self, records: list[DictRow]) -> list[dict[str, Any]]:
         for record in records:

@@ -143,6 +143,9 @@ def test_snapshot_requires_a_complete_response_for_requested_sources() -> None:
         return httpx2.Response(
             200,
             json={
+                "conversation_id": str(conversation),
+                "captured_at": "2026-01-01T00:00:00Z",
+                "quote_targets": {},
                 "policy": {"channel": "signal", "type": "direct", "knowledge_enabled": False},
                 "messages": [],
             },

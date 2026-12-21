@@ -1,17 +1,18 @@
 """Build a single-conversation extraction request with local identifiers."""
 
-from collections import defaultdict
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from .provider import ExtractionInput, OpenItem
 from .provider import Message as PromptMessage
-from .reader import ConversationPolicy, Message
+from .reader import Snapshot
 
 MAX_NEW = 30
 MAX_CONTEXT = 20
 MAX_OPEN_ITEMS = 100
+MAX_WINDOW_BYTES = 128 * 1024
 
 
 class UnavailableWindow(ValueError):
@@ -20,6 +21,7 @@ class UnavailableWindow(ValueError):
 
 @dataclass(frozen=True)
 class OpenReference:
+    conversation_id: UUID
     ref: int
     kind: str
     identity: UUID | None
@@ -37,6 +39,8 @@ class SourceVersion:
 
 @dataclass(frozen=True)
 class Window:
+    conversation_id: UUID
+    new_sources: frozenset[str]
     request: ExtractionInput = field(repr=False)
     sources: dict[str, SourceVersion] = field(repr=False)
     participants: dict[str, UUID | None] = field(repr=False)
@@ -44,23 +48,21 @@ class Window:
 
 
 def build_window(
-    policy: ConversationPolicy | None,
-    records: list[Message],
+    snapshot: Snapshot | None,
     new_ids: set[UUID],
     open_items: list[OpenReference],
     *,
-    now: datetime,
     timezone: str,
 ) -> Window:
-    if policy is None:
+    if snapshot is None:
         raise UnavailableWindow("The conversation is unavailable for extraction")
-    if (
-        not 0 < len(new_ids) <= MAX_NEW
-        or len(open_items) > MAX_OPEN_ITEMS
-        or now.utcoffset() is None
-    ):
-        raise UnavailableWindow("Invalid extraction window size or timestamp")
-    ordered = sorted(records, key=lambda row: (row.sent_ts_ms, row.id))
+    policy = snapshot.policy
+    now = snapshot.captured_at
+    if not 0 < len(new_ids) <= MAX_NEW or len(open_items) > MAX_OPEN_ITEMS:
+        raise UnavailableWindow("Invalid extraction window size")
+    if any(item.conversation_id != snapshot.conversation_id for item in open_items):
+        raise UnavailableWindow("Open items must belong to the extraction conversation")
+    ordered = sorted(snapshot.messages, key=lambda row: (row.sent_ts_ms, row.id))
     if len({row.id for row in ordered}) != len(ordered):
         raise UnavailableWindow("Ingest snapshot contains duplicate messages")
     fresh = [row for row in ordered if row.id in new_ids and row.text]
@@ -86,7 +88,7 @@ def build_window(
         return aliases[identity]
 
     sources: dict[str, SourceVersion] = {}
-    by_quote: dict[tuple[str, int], list[str]] = defaultdict(list)
+    aliases_by_id: dict[UUID, str] = {}
     for index, row in enumerate(context + fresh, start=1):
         mid = f"m{index}"
         try:
@@ -96,7 +98,7 @@ def build_window(
         sources[mid] = SourceVersion(
             row.id, author, row.edited_at, row.quote_author_key, row.quote_ts_ms
         )
-        by_quote[(row.author_key, row.sent_ts_ms)].append(mid)
+        aliases_by_id[row.id] = mid
 
     messages: list[PromptMessage] = []
     for (mid, source), row in zip(sources.items(), context + fresh, strict=True):
@@ -107,10 +109,9 @@ def build_window(
             "text": row.text or "",
             "mentions_me": row.mentions_me,
         }
-        if row.quote_author_key is not None and row.quote_ts_ms is not None:
-            quote = by_quote.get((row.quote_author_key, row.quote_ts_ms), [])
-            if len(quote) == 1 and quote[0] != mid:
-                message["quote"] = quote[0]
+        target = snapshot.quote_targets.get(row.id)
+        if target is not None and target in aliases_by_id:
+            message["quote"] = aliases_by_id[target]
         messages.append(message)
 
     if len({item.ref for item in open_items}) != len(open_items):
@@ -137,4 +138,13 @@ def build_window(
         "context": messages[: len(context)],
         "new": messages[len(context) :],
     }
-    return Window(request, sources, participants, references)
+    if len(json.dumps(request, ensure_ascii=True, allow_nan=False)) > MAX_WINDOW_BYTES:
+        raise UnavailableWindow("The extraction window exceeds its serialized size limit")
+    return Window(
+        snapshot.conversation_id,
+        frozenset(message["mid"] for message in request["new"]),
+        request,
+        sources,
+        participants,
+        references,
+    )
