@@ -20,8 +20,9 @@
 | P2 isolated runner | draft [#30](https://github.com/bearyjd/relance/pull/30), `needs-human`; third review requires limits on host relay connections |
 | P2 extraction validation | merged (#31); 400 synthetic segments, new-message evidence, independent consumers, and bounded retry |
 | P2 CRM items | merged (#32); transactional owner state changes and audit events. Proposal persistence, corrections, and automatic resolution are separate work. |
-| P2 eval baseline | 400 synthetic segments, baseline comparison, and CI report artifact |
-| `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
+| P2 eval baseline | merged (#33); 400 synthetic segments, baseline comparison, and CI report artifact |
+| P2 source redactions | atomic, idempotent redaction of CRM and knowledge from scoped ingest events; durable consumption pending |
+| `main` protection | 11 required checks including `guard` and `eval`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
 ## Waived
@@ -32,4 +33,4 @@ See `reviews/WAIVERS.md`.
 
 - `release.yml` has never run; it runs on a `v*` tag.
 - The simulator contract passed. The real-daemon read contract and delivery behavior still need the owner to link and test a device.
-- The eval comment job has nothing to post until P2.
+- The eval baseline covers only synthetic extraction and cannot measure live model quality.
