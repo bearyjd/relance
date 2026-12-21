@@ -17,6 +17,15 @@ def test_match_prefers_larger_overlap_and_never_reuses_labels() -> None:
     assert match(proposals, labels) == [(1, 0)]
 
 
+def test_matching_uses_an_alternative_to_keep_both_valid_pairs() -> None:
+    proposals = [
+        Candidate("ask", frozenset({"m1", "m2", "m3"})),
+        Candidate("ask", frozenset({"m1"})),
+    ]
+    labels = [Candidate("ask", frozenset({"m1", "m2"})), Candidate("ask", frozenset({"m3"}))]
+    assert match(proposals, labels) == [(0, 1), (1, 0)]
+
+
 def test_comparison_covers_metrics_and_safety_counts() -> None:
     baseline = {"items": {"ask": {"precision": 0.8, "recall": 0.8}}, "false_close_rate": 0.02}
     measured = {"items": {"ask": {"precision": 0.8, "recall": 0.7}}, "false_close_rate": 0.03}

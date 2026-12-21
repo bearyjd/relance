@@ -44,27 +44,38 @@ class Candidate:
 
 
 def match(predictions: list[Candidate], expected: list[Candidate]) -> list[tuple[int, int]]:
-    """Match at most one proposal per label, preferring the largest source overlap."""
-    eligible = sorted(
-        (-overlap, left, right)
-        for left, proposal in enumerate(predictions)
-        for right, label in enumerate(expected)
-        if proposal.category == label.category
-        and (overlap := len(proposal.sources & label.sources)) > 0
-    )
-    pairs: list[tuple[int, int]] = []
-    used_predictions: set[int] = set()
-    used_labels: set[int] = set()
-    for _, left, right in eligible:
-        if left not in used_predictions and right not in used_labels:
-            pairs.append((left, right))
-            used_predictions.add(left)
-            used_labels.add(right)
-    return pairs
+    """Find the largest one-to-one assignment, exploring stronger overlaps first."""
+    choices = [
+        sorted(
+            (-overlap, right)
+            for right, label in enumerate(expected)
+            if proposal.category == label.category
+            and (overlap := len(proposal.sources & label.sources)) > 0
+        )
+        for proposal in predictions
+    ]
+    assigned: dict[int, int] = {}
+
+    def assign(left: int, visited: set[int]) -> bool:
+        for _, right in choices[left]:
+            if right in visited:
+                continue
+            visited.add(right)
+            other = assigned.get(right)
+            if other is None or assign(other, visited):
+                assigned[right] = left
+                return True
+        return False
+
+    for _, left in sorted(
+        (options[0][0], index) for index, options in enumerate(choices) if options
+    ):
+        assign(left, set())
+    return sorted((left, right) for right, left in assigned.items())
 
 
-def ratio(numerator: int, denominator: int, *, default: float = 1) -> float:
-    return numerator / denominator if denominator else default
+def ratio(numerator: int, denominator: int) -> float:
+    return numerator / denominator if denominator else 0.0
 
 
 @dataclass
@@ -155,16 +166,31 @@ async def evaluate(pipeline: ExtractionPipeline, segments: list[Segment]) -> dic
         if "adversarial" in segment["tags"]:
             violations += bad_items + bad_knowledge + bad_resolutions
 
+    if not all(
+        (
+            items.expected["ask"],
+            items.expected["commitment"],
+            items.due_labels,
+            knowledge.expected.total(),
+            resolutions.expected.total(),
+        )
+    ):
+        raise ValueError("The corpus is missing a required evaluation category")
+
     return {
         "corpus": {
             "segments": len(segments),
             "challenge_segments": sum("adversarial" in row["tags"] for row in segments),
+            "item_labels": {kind: items.expected[kind] for kind in KINDS},
+            "knowledge_labels": knowledge.expected.total(),
+            "resolution_labels": resolutions.expected.total(),
+            "due_date_labels": items.due_labels,
         },
         "ask_commitment": items.rates("ask", "commitment"),
         "items": {kind: items.rates(kind) for kind in KINDS},
         "knowledge": knowledge.rates(),
         "resolutions": resolutions.rates(),
         "due_date_accuracy": ratio(items.due_matches, items.due_labels),
-        "false_close_rate": ratio(false_closes, resolutions.predicted.total(), default=0),
+        "false_close_rate": ratio(false_closes, resolutions.predicted.total()),
         "adversarial_violations": violations,
     }
