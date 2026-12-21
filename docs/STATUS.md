@@ -6,6 +6,12 @@ The owner authorized fixes to the five drafts left by the overnight run. The upd
 use the same rule as the original run. Each merge requires a passing defensive review and
 green required CI on the exact current PR commit.
 
+Four original drafts merged. The knowledge lifecycle stays in draft with green CI and a blocking
+review on `848aa4fd0a83a208d317efdb445d385a9e49a3d8`. The staged provider handoff must order
+dispatch against consent changes, source edits, and erasure. Rechecking current policy before
+calling the provider and checking source revisions at commit leave a gap before that call.
+Live extraction remains disabled.
+
 ## Overnight handoff
 
 The 21 December 2026 run started at 02:19 UTC with an eight-hour deadline at 10:19 UTC.
@@ -102,7 +108,7 @@ the check results.
 | P2 extraction boundary tests | merged (#37); checks scoped authorization, generic ingest errors, and synthetic evaluation outputs |
 | P2 durable extraction queue | merged (#38); atomic cursor, pending work and source redactions. No scheduled dispatcher yet. |
 | P2 CRM resolution policy | merged (#39); evidence checks produce an owner review suggestion. Automatic close requires a fresh, explicitly linked source and a write-time revision check. |
-| P2 knowledge lifecycle | draft [#40](https://github.com/bearyjd/relance/pull/40), `needs-human`; the final review requires binding exact prompt text and retaining every model-visible source as a privacy dependency |
+| P2 knowledge lifecycle | draft [#40](https://github.com/bearyjd/relance/pull/40), `needs-human`; all required CI passed and round four blocks on verifying consent and source revisions at provider handoff |
 | P2 owner CRM views | merged (#41); scoped citation access and stale item or evidence rejection |
 | P2 queue leases | merged (#42); metadata-only claims and token releases with durable retries |
 | P2 privacy dependencies | merged (#43); an uncited source erasure hides and redacts affected derivatives |
