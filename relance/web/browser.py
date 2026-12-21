@@ -30,6 +30,7 @@ from relance.ingest.store import IngestStore
 
 from .auth import LIFETIME, InactiveSession, Sessions
 from .item_views import VIEWS, ItemViews
+from .search import Matches, SearchStore, SearchUnavailable, normalize
 
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
@@ -105,6 +106,7 @@ def create_app(
     *,
     item_views: ItemViews | None = None,
     items: ItemStore | None = None,
+    search: SearchStore | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -138,7 +140,14 @@ def create_app(
 
     def display(request: Request, name: str, *, status: int = 200, **context: object) -> Response:
         return templates.TemplateResponse(
-            request, name, {"items_enabled": item_views is not None, **context}, status_code=status
+            request,
+            name,
+            {
+                "items_enabled": item_views is not None,
+                "search_enabled": search is not None,
+                **context,
+            },
+            status_code=status,
         )
 
     async def session(request: Request) -> str | None:
@@ -339,6 +348,55 @@ def create_app(
             raise HTTPException(status_code=409, detail="Item state changed") from None
         return RedirectResponse("/items", 303)
 
+    async def show_search(
+        request: Request,
+        token: str,
+        *,
+        term: str = "",
+        selected: UUID | None = None,
+        results: Matches | None = None,
+    ) -> Response:
+        if search is None:
+            raise HTTPException(status_code=404, detail="Search unavailable")
+        contacts = await asyncio.to_thread(store.configured_conversations)
+        return display(
+            request,
+            "search.html",
+            title="Search",
+            csrf=sessions.csrf(token),
+            conversations=[row for row in contacts if row["enabled"]],
+            term=term,
+            selected=selected,
+            results=results,
+        )
+
+    @app.get("/search")
+    async def search_page(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        return await show_search(request, token)
+
+    @app.post("/search")
+    async def search_submit(request: Request) -> Response:
+        token, values = await authorized_form(request, {"term", "conversation"})
+        if search is None:
+            raise HTTPException(status_code=404, detail="Search unavailable")
+        try:
+            selected = UUID(values["conversation"]) if values["conversation"] else None
+            term = normalize(values["term"])
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail="Invalid search term or conversation"
+            ) from None
+        try:
+            results = await asyncio.to_thread(search.find, term, selected)
+        except SearchUnavailable:
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from None
+        return await show_search(
+            request, token, term=values["term"], selected=selected, results=results
+        )
+
     @app.get("/settings")
     async def settings(request: Request) -> Response:
         token = await session(request)
@@ -428,10 +486,11 @@ def create_app(
 
 def from_env() -> FastAPI:
     database = os.environ["DATABASE_URL"]
+    protector = FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"]))
     return create_app(
         IngestStore(
             database,
-            FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"])),
+            protector,
             UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
         ),
         Sessions(database, Path(os.environ["RELANCE_WEB_PASSWORD_FILE"]).read_text().strip()),
@@ -442,4 +501,5 @@ def from_env() -> FastAPI:
         [host.strip() for host in os.environ["RELANCE_WEB_HOSTS"].split(",")],
         item_views=ItemViews(database),
         items=ItemStore(database),
+        search=SearchStore(database, protector),
     )
