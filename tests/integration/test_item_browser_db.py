@@ -24,7 +24,13 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
     message = ingest.ingest(
         {"sourceUuid": sender, "dataMessage": {"timestamp": 1760000000000, "message": "Fixture"}}
     )
-    assert message is not None
+    context = ingest.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": 1760000000001, "message": "Synthetic context"},
+        }
+    )
+    assert message is not None and context is not None
     item = uuid4()
     with psycopg.connect(url) as connection:
         connection.execute(
@@ -33,6 +39,7 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
             (item, conversation),
         )
         connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item, message))
+        connection.execute("INSERT INTO crm.item_dependencies VALUES (%s, %s)", (item, context))
 
     views = ItemViews(url)
     try:
@@ -54,8 +61,8 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
             {
                 "sourceUuid": sender,
                 "dataMessage": {
-                    "timestamp": 1760000000001,
-                    "remoteDelete": {"timestamp": 1760000000001, "targetTimestamp": 1760000000000},
+                    "timestamp": 1760000000002,
+                    "remoteDelete": {"timestamp": 1760000000002, "targetTimestamp": 1760000000001},
                 },
             }
         )
@@ -64,7 +71,9 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
         )
         assert row["summary"] == "Source deleted" and row["source_ids"] == []
         assert row["source_revision"] != old_sources
-        assert ingest.messages(conversation, 1, only=message) == []
+        assert ingest.messages(conversation, 1, only=context) == []
+        remaining = ingest.messages(conversation, 1, only=message)
+        assert remaining is not None and remaining[0]["text"] == "Fixture"
         with psycopg.connect(url, row_factory=dict_row) as connection:
             with pytest.raises(InvalidTransition, match="sources changed"):
                 ItemStore(url).apply_owner_action(

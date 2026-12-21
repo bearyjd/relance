@@ -121,7 +121,7 @@ def source_revisions(connection: psycopg.Connection[DictRow], ids: list[UUID]) -
                message.quote_author_key, message.quote_ts_ms, message.erased_reason,
                message.body_enc IS NOT NULL AS has_body
           FROM crm.items item
-          LEFT JOIN crm.item_sources link ON link.item_id = item.id
+          LEFT JOIN crm.item_source_privacy link ON link.item_id = item.id
           LEFT JOIN ingest.messages message ON message.id = link.message_id
            AND message.conversation_id = item.conversation_id
          WHERE item.id = ANY(%s)
