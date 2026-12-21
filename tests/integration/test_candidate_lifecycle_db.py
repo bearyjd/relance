@@ -1,12 +1,15 @@
 import os
+import secrets
 from concurrent.futures import ThreadPoolExecutor
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 
+from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.extraction.redactions import DerivedRedactions, SourceEvent
+from relance.ingest.store import IngestStore
 from relance.knowledge.candidates import (
     Action,
     CandidateNotFound,
@@ -21,7 +24,15 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
     migrate(url)
     store = CandidateStore(url)
     retractions = DerivedRedactions(url)
-    conversation, candidate, source = uuid4(), uuid4(), uuid4()
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    ingest = IngestStore(url, FieldProtector(secrets.token_bytes(32)), owner)
+    sender = str(uuid4())
+    conversation = ingest.enable(sender, "direct", "Synthetic knowledge", knowledge=True)
+    candidate = uuid4()
+    source = ingest.ingest(
+        {"sourceUuid": sender, "dataMessage": {"timestamp": 1760000000000, "message": "Fixture"}}
+    )
+    assert source is not None
     with psycopg.connect(url) as connection:
         inserted = connection.execute(
             "INSERT INTO knowledge.candidates "
@@ -40,6 +51,10 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
             store.decide(uuid4(), ref, Action.APPROVE)
         with pytest.raises(InvalidDecision):
             store.decide(conversation, ref, Action.EDIT)
+        assert ingest.set_knowledge(conversation, False)
+        with pytest.raises(CandidateNotFound):
+            store.decide(conversation, ref, Action.APPROVE)
+        assert ingest.set_knowledge(conversation, True)
         assert store.decide(conversation, ref, Action.REJECT).status == "rejected"
         assert store.decide(conversation, ref, Action.UNDO).status == "pending"
         edited = CandidateText("Synthetic revision", "Edited fixture")
@@ -88,3 +103,7 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
                 (candidate,),
             )
             connection.execute("DELETE FROM knowledge.candidates WHERE id = %s", (candidate,))
+            connection.execute(
+                "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
+            )
+            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))
