@@ -291,7 +291,7 @@ def create_app(
     async def change_item(
         request: Request, conversation: UUID, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
     ) -> Response:
-        token, values = await authorized_form(request, {"action"})
+        token, values = await authorized_form(request, {"action", "version"})
         if items is None:
             raise HTTPException(status_code=404, detail="Item unavailable")
         owner_actions = {
@@ -308,13 +308,24 @@ def create_app(
         action = owner_actions.get(values["action"])
         if action is None:
             raise HTTPException(status_code=422, detail="Unknown item action")
+        try:
+            shown_at = datetime.fromisoformat(values["version"])
+            if shown_at.utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid item revision") from None
         until = datetime.now(UTC) + timedelta(hours=24) if action == Action.SNOOZE else None
         try:
             await asyncio.to_thread(
                 sessions.authorized_write,
                 token,
                 lambda txn: items.apply_owner_action(
-                    conversation, ref, action, until=until, transaction=txn
+                    conversation,
+                    ref,
+                    action,
+                    until=until,
+                    transaction=txn,
+                    expected_updated_at=shown_at,
                 ),
             )
         except ItemNotFound:

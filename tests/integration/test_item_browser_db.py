@@ -3,9 +3,10 @@ import secrets
 from uuid import UUID, uuid4
 
 import psycopg
+import pytest
 from psycopg.rows import dict_row
 
-from relance.crm.items import Action, ItemStore
+from relance.crm.items import Action, InvalidTransition, ItemStore
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
@@ -98,7 +99,8 @@ def test_browser_role_can_close_items_without_mutating_ingest_sources() -> None:
                     connection.execute(browser_grant)
             row = connection.execute(
                 "INSERT INTO crm.items (kind, channel, conversation_id, summary, confidence) "
-                "VALUES ('ask', 'signal', %s, 'Synthetic fixture item', 0.9) RETURNING ref",
+                "VALUES ('ask', 'signal', %s, 'Synthetic fixture item', 0.9) "
+                "RETURNING ref, updated_at",
                 (scope,),
             ).fetchone()
             assert row is not None
@@ -106,12 +108,28 @@ def test_browser_role_can_close_items_without_mutating_ingest_sources() -> None:
             assert connection.execute(
                 "SELECT has_column_privilege('ingest.messages', 'body_enc', 'UPDATE') AS allowed"
             ).fetchone() == {"allowed": False}
-            assert (
-                ItemStore(url)
-                .apply_owner_action(scope, row["ref"], Action.DONE, transaction=connection)
-                .status
-                == "done"
+            new = connection.execute(
+                "UPDATE crm.items SET updated_at = updated_at + interval '1 second' "
+                "WHERE ref = %s RETURNING updated_at",
+                (row["ref"],),
+            ).fetchone()
+            assert new is not None
+            with pytest.raises(InvalidTransition, match="changed since"):
+                ItemStore(url).apply_owner_action(
+                    scope,
+                    row["ref"],
+                    Action.DONE,
+                    transaction=connection,
+                    expected_updated_at=row["updated_at"],
+                )
+            state = ItemStore(url).apply_owner_action(
+                scope,
+                row["ref"],
+                Action.DONE,
+                transaction=connection,
+                expected_updated_at=new["updated_at"],
             )
+            assert state.status == "done"
             connection.rollback()
     finally:
         with psycopg.connect(url) as connection:

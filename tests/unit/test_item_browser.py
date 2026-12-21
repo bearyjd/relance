@@ -21,6 +21,8 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
     conversation, message = uuid4(), uuid4()
     token = secrets.token_urlsafe(32)
     csrf = "fixture-csrf"
+    shown_at = datetime(2026, 2, 3, tzinfo=UTC)
+    version = shown_at.isoformat()
     sessions.active.side_effect = lambda value: value == token
     sessions.csrf.return_value = csrf
     sessions.authorized_write.side_effect = lambda token, write: write(txn)
@@ -29,6 +31,7 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
             "ref": 1,
             "kind": "ask",
             "status": "open",
+            "updated_at": shown_at,
             "summary": "<synthetic item>",
             "confidence": 0.9,
             "title": "Fixture",
@@ -50,7 +53,12 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
         source_url = f"/conversations/{conversation}/messages/{message}"
         assert client.get("/items").headers["location"] == "/login"
         assert client.get(source_url).status_code == 303
-        assert client.post(action_url, data={"action": "done", "csrf": csrf}).status_code == 401
+        assert (
+            client.post(
+                action_url, data={"version": version, "action": "done", "csrf": csrf}
+            ).status_code
+            == 401
+        )
         client.cookies.set(SESSION, token, domain="relance.example.test")
         response = client.get("/items?view=waiting-on-me")
         assert response.status_code == 200
@@ -63,19 +71,44 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
         ingest.messages.assert_called_once_with(conversation, 1, only=message)
         ingest.messages.return_value = []
         assert client.get(source_url).status_code == 404
-        assert client.post(action_url, data={"action": "done", "csrf": "wrong"}).status_code == 403
         assert (
-            client.post(action_url, data={"action": "auto_done", "csrf": csrf}).status_code == 422
+            client.post(
+                action_url, data={"version": version, "action": "done", "csrf": "wrong"}
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                action_url, data={"version": version, "action": "auto_done", "csrf": csrf}
+            ).status_code
+            == 422
         )
         items.apply_owner_action.assert_not_called()
-        completed = client.post(action_url, data={"action": "done", "csrf": csrf})
+        completed = client.post(
+            action_url, data={"version": version, "action": "done", "csrf": csrf}
+        )
         assert completed.status_code == 303 and completed.headers["location"] == "/items"
         items.apply_owner_action.assert_called_once_with(
-            conversation, 1, Action.DONE, until=None, transaction=txn
+            conversation, 1, Action.DONE, until=None, transaction=txn, expected_updated_at=shown_at
         )
         items.apply_owner_action.side_effect = ItemNotFound
-        assert client.post(action_url, data={"action": "undo", "csrf": csrf}).status_code == 404
+        assert (
+            client.post(
+                action_url, data={"version": version, "action": "undo", "csrf": csrf}
+            ).status_code
+            == 404
+        )
         items.apply_owner_action.side_effect = InvalidTransition
-        assert client.post(action_url, data={"action": "undo", "csrf": csrf}).status_code == 409
+        assert (
+            client.post(
+                action_url, data={"version": version, "action": "undo", "csrf": csrf}
+            ).status_code
+            == 409
+        )
         sessions.authorized_write.side_effect = InactiveSession
-        assert client.post(action_url, data={"action": "undo", "csrf": csrf}).status_code == 401
+        assert (
+            client.post(
+                action_url, data={"version": version, "action": "undo", "csrf": csrf}
+            ).status_code
+            == 401
+        )

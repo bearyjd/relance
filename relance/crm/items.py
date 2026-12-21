@@ -124,6 +124,7 @@ class ItemStore:
         *,
         until: datetime | None = None,
         transaction: psycopg.Connection[DictRow] | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> ItemState:
         rule = rule_for(action)
         if rule.actor != "user":
@@ -148,19 +149,24 @@ class ItemStore:
                     raise ItemNotFound("No item matches this conversation and reference")
             row = connection.execute(
                 "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
-                "closed_at FROM crm.items WHERE conversation_id = %s AND ref = %s FOR UPDATE",
+                "closed_at, updated_at FROM crm.items "
+                "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
                 (conversation, ref),
             ).fetchone()
             if row is None:
                 raise ItemNotFound("No item matches this conversation and reference")
             item = row.pop("id")
+            revision = row.pop("updated_at")
+            if expected_updated_at is not None and revision != expected_updated_at:
+                raise InvalidTransition("The item changed since its review")
             state = ItemState(**row)
             # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
             now = datetime.now(UTC)
             updated = plan_transition(state, action, now, until=until)
             connection.execute(
                 "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
-                "dismiss_reason = %s, closed_at = %s, updated_at = %s WHERE id = %s",
+                "dismiss_reason = %s, closed_at = %s, "
+                "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
                 (
                     updated.status,
                     updated.snoozed_until,

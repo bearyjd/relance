@@ -23,7 +23,7 @@ class ItemViews:
         ) as connection:
             return connection.execute(
                 """
-                SELECT item.ref, item.kind, item.status, item.confidence,
+                SELECT item.ref, item.kind, item.status, item.confidence, item.updated_at,
                        CASE WHEN item.source_redacted OR safety.hidden THEN 'Source deleted'
                             ELSE item.summary END AS summary,
                        CASE WHEN NOT safety.hidden THEN item.due_hint END AS due_hint,
