@@ -64,3 +64,72 @@ outputs exclude retracted content. Keep the copy isolated until those checks
 can be completed. Phase 5 will provide restore and reconciliation tooling.
 Use a compatible forward fix on the original database to recover revision
 0004 in the current release.
+
+## Phase 1 simulator
+
+Set `POSTGRES_PASSWORD` in your untracked `.env`, then run
+`podman compose up -d --build`. The simulator has fictional conversations.
+The only host port is the web UI at `http://localhost:8000` by default. Use
+`relance-simulator` as the simulator password. Choose a fictional conversation
+in Settings. Stop the simulator's PostgreSQL service, wait five seconds, and
+start it again. The follower reconnects and the simulator replays the fixtures.
+
+## Link the real Signal account
+
+Use a separate Compose project and fresh volumes for the real account. Install
+signal-cli v0.14.11, set up a dedicated private account directory outside the
+checkout, and run `signal-cli --data-dir "$SIGNAL_STATE" link -n Relance` in
+a terminal. In Signal on your phone, open Linked devices and scan its QR code.
+Treat the link output and account directory as sensitive.
+
+Run the daemon with exactly the one linked account and a dedicated socket directory.
+
+```sh
+signal-cli --data-dir "$SIGNAL_STATE" daemon --socket "$SIGNAL_SOCKET_DIR/signal.sock" \
+  --receive-mode=manual --no-receive-stdout --ignore-attachments --ignore-stories \
+  --ignore-avatars --ignore-stickers
+```
+
+Grant the gateway's mapped UID 10001 permission to traverse the socket
+directory and connect to the private socket. Keep the account data directory
+outside that mount. Configure these values locally before the first start.
+
+- `RELANCE_LIVE_SOCKET_DIR` points to the absolute socket directory.
+- `RELANCE_SIGNAL_OWNER_ACI` is the linked account's ACI.
+- `RELANCE_WEB_PASSWORD_HASH` is the owner verifier generated above. Quote it as
+  a literal value so Compose preserves its dollar signs.
+- `RELANCE_WEB_HOSTS` includes the Tailscale HTTPS hostname. Keep `localhost`
+  in the list if you also use the loopback health probe.
+
+Start with `podman compose -p relance-live -f compose.yaml -f compose.signal.yaml up -d --build`.
+The live gateway checks that the socket returns exactly the configured account
+before it starts serving HTTP, and checks again on each Signal connection. If
+startup fails, check the daemon, socket permissions, and configured ACI locally,
+then restart the gateway.
+Run the owner-operated read-only contract check documented in
+[the Signal contract](signal-cli-contract.md) before enabling conversations.
+The live overlay has not been tested with a linked account.
+[Signal CLI v0.14.11 manual](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
+
+## Signal link alerts
+
+Set `RELANCE_NTFY_TOPIC_URL` to your HTTPS topic URL to enable alerts. Each
+incident gets one publishing attempt with the fixed text `Relance: check Signal link`.
+A valid receive frame clears the incident. The default silence interval is
+86400 seconds and can be set with `RELANCE_SIGNAL_SILENCE_SECONDS`. A quiet
+account can trigger a silence alert. Database downtime closes the ingest
+subscription and the follower reconnects after PostgreSQL recovers.
+[ntfy publishing documentation](https://docs.ntfy.sh/publish/).
+
+The Compose migration service keeps the database bootstrap credential. Web and
+ingest use separate generated database users. The first provisioning
+transaction binds the database to its deployment mode, owner ACI, and field
+key. Preserve the `field` volume together with the database backup. A database
+with a missing or different field key must recover its matching key before
+the application services start. Use a fresh Compose project for a new deployment.
+
+Use an access-controlled ntfy topic for a linked account. Its server can see
+the alert timing and topic even though the message is fixed. A publishing
+failure is recorded as a generic service warning. The health timer observes
+the active receive stream, so it measures event silence only while ingest is
+connected. An ntfy alert does not interrupt that receive stream.

@@ -1,0 +1,244 @@
+"""Initialize per-service Compose volumes and launch fixed application entrypoints."""
+
+import hashlib
+import json
+import os
+import secrets
+import sys
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import quote
+from uuid import UUID
+
+from argon2 import PasswordHasher
+from psycopg import sql
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.exc import SQLAlchemyError
+
+from relance.db.migrate import migrate
+
+ROOT = Path("/run/relance")
+UID = 10001
+SIMULATOR_OWNER = "00000000-0000-4000-8000-000000000001"
+APPS = {
+    "web": "relance.web.browser:from_env",
+    "ingest": "relance.ingest.app:from_env",
+    "gateway": "relance.relay.gateway.app:from_env",
+}
+
+
+def secret(name: str) -> Path:
+    return ROOT / name / "value"
+
+
+def install_secret(name: str, value: bytes) -> bool:
+    path = secret(name)
+    if path.exists():
+        return False
+    with NamedTemporaryFile(dir=path.parent) as output:
+        output.write(value)
+        output.flush()
+        os.fchmod(output.fileno(), 0o400)
+        os.fchown(output.fileno(), UID, UID)
+        os.fsync(output.fileno())
+        try:
+            os.link(output.name, path)
+        except FileExistsError:
+            return False
+        sync_secret_directory(path)
+    return True
+
+
+def sync_secret_directory(path: Path) -> None:
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def deployment() -> tuple[str, str]:
+    mode = os.environ["RELANCE_DEPLOY_MODE"]
+    owner = str(UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]))
+    if (mode, owner == SIMULATOR_OWNER) not in {("simulator", True), ("live", False)}:
+        raise ValueError("Signal owner does not match the deployment mode")
+    return mode, owner
+
+
+def initialize() -> None:
+    mode, _ = deployment()
+    web_hash = os.environ.get("RELANCE_WEB_PASSWORD_HASH", "")
+    if not web_hash and mode == "live":
+        raise ValueError("Configure an owner password verifier for live Signal")
+    for name in (
+        "gateway-ingest",
+        "gateway-self",
+        "gateway-send",
+        "gateway-discovery",
+        "ingest-read",
+        "web-db",
+        "ingest-db",
+    ):
+        install_secret(name, secrets.token_hex(32).encode())
+    if not secret("web-password").exists() or web_hash:
+        value = (web_hash or PasswordHasher().hash("relance-simulator")).encode()
+        if (
+            not install_secret("web-password", value)
+            and secret("web-password").read_bytes() != value
+        ):
+            raise ValueError("Rotate the mounted web verifier before starting")
+    # Named volumes are initially owned by container root on some Compose engines.
+    socket_parent = ROOT / "socket"
+    os.chown(socket_parent, UID, UID)
+    socket_parent.chmod(0o700)
+
+
+GRANTS = (
+    "GRANT USAGE ON SCHEMA ingest TO relance_ingest, relance_web",
+    "GRANT USAGE ON SCHEMA core TO relance_ingest, relance_web",
+    "GRANT SELECT ON core.compose_deployment TO relance_ingest, relance_web",
+    "GRANT SELECT, INSERT, UPDATE ON core.web_sessions TO relance_web",
+    "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
+    "GRANT SELECT ON ingest.messages TO relance_web",
+    "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
+    "GRANT INSERT ON ingest.contacts TO relance_ingest",
+    "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",
+    "GRANT SELECT, INSERT, UPDATE ON ingest.messages TO relance_ingest",
+    "GRANT SELECT, INSERT, DELETE ON ingest.attachments TO relance_ingest",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
+    "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
+    "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
+)
+
+
+def deployment_binding() -> dict[str, str]:
+    mode, owner = deployment()
+    try:
+        key = secret("field").read_bytes()
+    except FileNotFoundError:
+        raise ValueError("Restore the matching field key before starting") from None
+    if len(key) != 32:
+        raise ValueError("The field key must be 32 bytes")
+    return {"mode": mode, "owner": owner, "field_key_sha256": hashlib.sha256(key).hexdigest()}
+
+
+def check_binding(url: str) -> None:
+    expected = deployment_binding()
+    engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"), hide_parameters=True)
+    try:
+        with engine.connect() as connection:
+            saved = connection.exec_driver_sql("SELECT value FROM core.compose_deployment").scalar()
+    except SQLAlchemyError:
+        raise RuntimeError("PostgreSQL deployment binding is unavailable") from None
+    finally:
+        engine.dispose()
+    if saved != expected:
+        raise ValueError("Database mode, owner or field key does not match its deployment")
+
+
+def provision(url: str) -> None:
+    binding: dict[str, str] = {}
+
+    def before(connection: Connection) -> None:
+        exists = connection.exec_driver_sql("SELECT to_regclass('core.settings')").scalar()
+        if exists is None:
+            install_secret("field", secrets.token_bytes(32))
+        binding.update(deployment_binding())
+        if exists is None:
+            sync_secret_directory(secret("field"))
+        if exists is not None:
+            saved = connection.exec_driver_sql(
+                "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
+            ).scalar()
+            if saved != binding:
+                raise ValueError("Database mode, owner or field key does not match its deployment")
+
+    def after(connection: Connection) -> None:
+        connection.execute(
+            text(
+                "INSERT INTO core.settings (key, value) "
+                "VALUES ('compose_deployment', CAST(:value AS jsonb)) "
+                "ON CONFLICT (key) DO NOTHING"
+            ),
+            {"value": json.dumps(binding)},
+        )
+        connection.exec_driver_sql(
+            "CREATE OR REPLACE VIEW core.compose_deployment AS "
+            "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
+        )
+        for service in ("web", "ingest"):
+            role = f"relance_{service}"
+            elevated = connection.execute(
+                text(
+                    "SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication "
+                    "OR rolbypassrls OR NOT rolcanlogin OR EXISTS ("
+                    "SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid) "
+                    "FROM pg_roles WHERE rolname = :role"
+                ),
+                {"role": role},
+            ).scalar()
+            if elevated:
+                raise ValueError("A Compose database role has unexpected privileges")
+            if elevated is None:
+                connection.exec_driver_sql(
+                    sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)).as_string()
+                )
+            password = secret(f"{service}-db").read_text().strip()
+            statement = sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(password)
+            )
+            connection.exec_driver_sql(statement.as_string())
+        for grant in GRANTS:
+            connection.exec_driver_sql(grant)
+
+    try:
+        migrate(url, before=before, after=after)
+    except SQLAlchemyError:
+        raise RuntimeError("PostgreSQL deployment provisioning failed") from None
+
+
+def database_url(service: str) -> str:
+    if service == "migrate":
+        role, password = "relance", os.environ.pop("POSTGRES_PASSWORD")
+    else:
+        role = f"relance_{service}"
+        password = secret(f"{service}-db").read_text().strip()
+    return f"postgresql://{role}:{quote(password, safe='')}@postgres/relance"
+
+
+def main(service: str) -> None:
+    if service == "initialize":
+        initialize()
+        return
+    if service in {"web", "ingest", "migrate"}:
+        os.environ["DATABASE_URL"] = database_url(service)
+    if service == "migrate":
+        provision(os.environ["DATABASE_URL"])
+        return
+    if service in {"web", "ingest"}:
+        check_binding(os.environ["DATABASE_URL"])
+    os.execv(  # noqa: S606 - fixed application entrypoint; no shell
+        sys.executable,
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            APPS[service],
+            "--factory",
+            "--lifespan",
+            "on",
+            "--host",
+            os.environ["RELANCE_BIND_HOST"],
+            "--port",
+            "8000",
+            "--no-access-log",
+            "--no-server-header",
+            "--timeout-graceful-shutdown",
+            "5",
+        ],
+    )
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

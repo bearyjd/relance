@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import socket
 import stat
 from contextlib import suppress
@@ -208,13 +209,17 @@ async def serve(socket_path: Path, mode: str) -> None:
     if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
         raise ValueError("Socket directory must be private and owned by the current user")
     os.umask(0o077)
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(signum, shutdown.set)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(socket_path))
         bound = socket_path.lstat()
         try:
             server = await asyncio.start_unix_server(handle, sock=listener)
             async with server:
-                await server.serve_forever()
+                await shutdown.wait()
         finally:
             with suppress(FileNotFoundError):
                 existing = socket_path.lstat()

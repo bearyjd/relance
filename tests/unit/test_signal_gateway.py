@@ -417,11 +417,13 @@ def test_classifier_uses_protocol_identity() -> None:
         assert classify(invalid, owner, {owner}) is None
 
 
-def test_gateway_factory_loads_separate_tokens(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("RELANCE_SIGNAL_SOCKET", str(tmp_path / "owner.sock"))
+@pytest.fixture
+def gateway_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "owner.sock"
+    monkeypatch.setenv("RELANCE_SIGNAL_SOCKET", str(path))
     monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", str(OWNER))
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "simulator")
+    monkeypatch.delenv("RELANCE_NTFY_TOPIC_URL", raising=False)
     for name, token in (
         ("INGEST", TOKENS.ingest),
         ("SELF", TOKENS.self_stream),
@@ -430,12 +432,59 @@ def test_gateway_factory_loads_separate_tokens(
         file = tmp_path / name
         file.write_text(token + "\n")
         monkeypatch.setenv(f"RELANCE_GATEWAY_{name}_TOKEN_FILE", str(file))
+    return path
+
+
+def test_gateway_factory_loads_separate_tokens(
+    gateway_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert from_env().openapi_url is None
     monkeypatch.setenv("RELANCE_SIGNAL_NOTIFY_SELF", "perhaps")
     with pytest.raises(ValueError, match="must be true or false"):
         from_env()
     with pytest.raises(ValueError, match="distinct"):
         GatewayTokens(TOKENS.ingest, TOKENS.ingest, TOKENS.send)
+
+
+def test_live_gateway_verifies_owner_at_each_startup(
+    gateway_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "live")
+
+    async def run() -> None:
+        async with daemon(gateway_env) as calls:
+            for _ in range(2):
+                app = from_env()
+                async with app.router.lifespan_context(app):
+                    assert calls[-1]["method"] == "listAccounts"
+            assert [call["method"] for call in calls] == ["listAccounts", "listAccounts"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["missing", "wrong-account", "second-account", "bad-frame"])
+def test_live_gateway_refuses_unverified_startup(
+    gateway_env: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "live")
+    if mode == "wrong-account":
+        monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", OTHER)
+
+    async def start() -> None:
+        app = from_env()
+        with pytest.raises(SignalUnavailable):
+            async with app.router.lifespan_context(app):
+                pytest.fail("Unverified gateway completed startup")
+
+    async def run() -> None:
+        if mode == "missing":
+            await start()
+        else:
+            async with daemon(gateway_env, mode=mode) as calls:
+                await start()
+                assert [call["method"] for call in calls] == ["listAccounts"]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

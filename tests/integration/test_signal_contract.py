@@ -357,3 +357,61 @@ if __name__ == "__main__":
     if diagnostic := check_read_contract(path):
         raise SystemExit(diagnostic)
     print("Signal CLI read contract passed")
+
+
+@pytest.mark.parametrize("mode", ["silent", "unauthorized"])
+def test_simulated_link_incident_sends_one_content_free_alert(
+    start_fake: Callable[[str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from secrets import token_hex
+
+    import httpx2
+
+    from relance.relay.gateway.app import GatewayTokens, create_app
+    from relance.relay.gateway.link_health import ALERT, LinkHealth
+
+    path = start_fake(mode)
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    tokens = GatewayTokens(*(token_hex(24) for _ in range(3)))
+    alerts = []
+    endpoint = "https://example.test/private-fixture-topic"
+
+    def publish(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == endpoint
+        alerts.append(request.content)
+        return httpx2.Response(200)
+
+    client_type = httpx2.AsyncClient
+    monkeypatch.setattr(
+        "relance.relay.gateway.link_health.httpx2.AsyncClient",
+        lambda **kwargs: client_type(transport=httpx2.MockTransport(publish), **kwargs),
+    )
+    app = create_app(SignalAdapter(path, owner), tokens, LinkHealth(0.1, endpoint))
+
+    async def run() -> None:
+        async with client_type(
+            transport=httpx2.ASGITransport(app=app), base_url="http://gateway"
+        ) as client:
+            for _ in range(2):
+                if mode == "silent":
+                    with pytest.raises(TimeoutError):
+                        async with asyncio.timeout(0.4):
+                            await client.get(
+                                "/events/ingest",
+                                headers={
+                                    "Authorization": f"Bearer {tokens.ingest}",
+                                },
+                            )
+                else:
+                    response = await client.get(
+                        "/events/ingest",
+                        headers={
+                            "Authorization": f"Bearer {tokens.ingest}",
+                        },
+                    )
+                    assert response.status_code == 200 and not response.content
+
+    asyncio.run(run())
+    assert alerts == [ALERT.encode()]

@@ -387,6 +387,11 @@ class SignalAdapter:
         async with self._connect() as (connection, _):
             return await connection.send_self(self._owner_aci, text, notify=self._notify_self)
 
+    async def verify_owner(self) -> None:
+        """Check the sole daemon account without subscribing or sending."""
+        async with self._connect():
+            pass
+
     async def list_conversations(self) -> list[Json]:
         async with self._connect() as (connection, _):
             return await connection.list_conversations()
