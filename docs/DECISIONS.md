@@ -55,3 +55,17 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
 - The browser login limits failures in a single web process. Deployment uses
   a single web worker behind Tailscale Serve. Durable, revocable sessions use
   an HTTP-only secure cookie and all mutation forms carry a CSRF token.
+
+## Phase 1 message retractions
+
+- A retraction can erase an existing message from a subsequently disabled
+  conversation. It creates no tombstone for a disabled conversation. The
+  event feed still delivers the internal erasure reference so consumers can
+  remove outputs they made while the conversation was enabled.
+- A reaction removal is the latest reaction state for that author and
+  message. It is kept as an inactive row so an older add cannot restore it.
+
+- Incoming admin deletes rely on the pinned signal-cli receive handler, which
+  checks the sender's group admin status before publishing an envelope.
+  The ingest service accepts no public envelope upload and rejects admin
+  deletes in sent sync transcripts. [Pinned receive authorization](https://github.com/AsamK/signal-cli/blob/v0.14.11/lib/src/main/java/org/asamk/signal/manager/helper/IncomingMessageHandler.java#L285).

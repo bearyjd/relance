@@ -1,0 +1,7 @@
+The revised runbook closes the prior High finding, and the readiness change addresses the prior Medium finding. No High or Critical findings remain in the supplied patch.
+
+- **High (closed) — Restored copies exposing retracted content.** The runbook applies to every restore target, including a separate recovery instance or an in-place target. It requires stopping ingest writers, readers, and event consumers before the restore, isolating the database, and keeping downstream outputs unavailable. Reopening requires a compatible writer to reapply every post-backup erasure and tombstone, reconciliation of affected downstream outputs, and verification that both the database and those outputs exclude retracted content. If reconciliation cannot be completed, the copy stays offline and the current-release recovery path is a compatible forward fix on the original revision 0004 database. The downgrade error points to that same path.
+- **Medium (closed) — Readiness without schema access.** The probe now checks `USAGE` on `ingest` for the connected role. The supplied PostgreSQL validation reports that readiness failed without the privilege and passed after it was granted.
+- **Low — Preserve the forward-fix target explicitly.** Tell operators to restore pre-upgrade backups to a separate offline target so the original revision 0004 database remains available for the documented forward fix.
+
+VERDICT: pass

@@ -1,0 +1,7 @@
+**High — The rollback instructions can expose retracted messages.** `docs/HUMAN_STEPS.md` tells operators to stop ingest during a backup restore, but readers and downstream consumers can still expose bodies restored from the snapshot. Keep readers, ingest, and event consumers offline during restore and reconciliation. Reapply post-backup erasures and tombstones with a compatible writer, reconcile downstream outputs, and verify those erasures before reopening access. If the retractions cannot be recovered, use the documented forward-fix path.
+
+**Medium — Writer readiness can report success without schema access.** `IngestStore.writer_ready()` checks table privileges and catalog metadata, but PostgreSQL also requires `USAGE` on the `ingest` schema. Add that check and cover it with the production writer role. The idle-stream test mocks the probe, so it cannot catch this false positive.
+
+The mixed-version insert fence addresses the original blocker. In a single PostgreSQL transaction, the migration holds the exclusive lock through commit, preserves existing rows with revision `3`, and removes the default before releasing the lock. Old inserts that omit `writer_revision` then fail, including on reused connections. The updated writer explicitly supplies `4`. The supplied PostgreSQL 16 verification reports that the cutover checks passed.
+
+VERDICT: block

@@ -2,7 +2,9 @@
 
 import asyncio
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import time_ns
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -13,13 +15,35 @@ from relance.db.fields import FieldProtector
 
 from .envelope import Address, ConversationType, Json, aci, message_address
 from .identity import resolve_identity
+from .message_types import Deletion, Reaction, edit_body, message_action, message_content
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_TS = 253402300799999
 
 
+@dataclass(frozen=True)
+class Target:
+    id: UUID
+    author_key: str
+    erased: bool
+    kind: str
+
+
+class AmbiguousTarget(ValueError):
+    """Signal did not supply enough metadata to identify one message."""
+
+
 def timestamp(value: object) -> int | None:
     return value if type(value) is int and 0 < value <= MAX_TS else None
+
+
+def mutation_timestamp(envelope: Json, payload: Json, target: int) -> int | None:
+    sent = timestamp(payload.get("timestamp"))
+    received = timestamp(envelope.get("serverReceivedTimestamp"))
+    now = time_ns() // 1_000_000
+    reference = min(now, received) if received is not None else now
+    # Permit clock skew without letting future mutations pin the latest state.
+    return sent if sent is not None and target <= sent <= reference + 5 * 60 * 1000 else None
 
 
 def append_event(
@@ -73,14 +97,31 @@ class IngestStore:
                 async with connection:
                     cursor = await connection.execute(
                         "SELECT NOT current_setting('transaction_read_only')::boolean AND "
+                        "has_schema_privilege('ingest', 'USAGE') AND "
+                        "EXISTS (SELECT 1 FROM pg_attribute "
+                        "WHERE attrelid = to_regclass('ingest.messages') "
+                        "AND attname = 'writer_revision' AND attnotnull "
+                        "AND NOT atthasdef AND NOT attisdropped) AND "
+                        "EXISTS (SELECT 1 FROM pg_attribute "
+                        "WHERE attrelid = to_regclass('ingest.tombstones') "
+                        "AND attname = 'author_aci' AND NOT attisdropped) AND "
+                        "EXISTS (SELECT 1 FROM pg_attribute "
+                        "WHERE attrelid = to_regclass('ingest.reactions') "
+                        "AND attname = 'removed' AND NOT attisdropped) AND "
                         "bool_and(COALESCE(has_table_privilege(to_regclass(relation), privilege), "
                         "false)) FROM (VALUES "
                         "('ingest.conversations', 'SELECT'), ('ingest.conversations', 'UPDATE'), "
                         "('ingest.contacts', 'INSERT'), ('ingest.identities', 'SELECT'), "
                         "('ingest.identities', 'UPDATE'), ('ingest.identities', 'INSERT'), "
                         "('ingest.messages', 'SELECT'), ('ingest.messages', 'INSERT'), "
-                        "('ingest.events', 'INSERT'), ('ingest.signal_numbers', 'SELECT'), "
-                        "('ingest.signal_numbers', 'INSERT'), ('ingest.signal_numbers', 'UPDATE')) "
+                        "('ingest.events', 'INSERT'), ('ingest.attachments', 'INSERT'), "
+                        "('ingest.attachments', 'DELETE'), ('ingest.attachments', 'SELECT'), "
+                        "('ingest.messages', 'UPDATE'), "
+                        "('ingest.reactions', 'INSERT'), ('ingest.reactions', 'UPDATE'), "
+                        "('ingest.reactions', 'DELETE'), ('ingest.reactions', 'SELECT'), "
+                        "('ingest.tombstones', 'SELECT'), ('ingest.tombstones', 'INSERT'), "
+                        "('ingest.signal_numbers', 'SELECT'), ('ingest.signal_numbers', 'INSERT'), "
+                        "('ingest.signal_numbers', 'UPDATE')) "
                         "AS required(relation, privilege)"
                     )
                     row = await cursor.fetchone()
@@ -136,16 +177,29 @@ class IngestStore:
         candidate = message_address(envelope, self._owner)
         if candidate is None:
             return None
-        address, payload = candidate
+        address, payload, edit_target = candidate
+        group = payload.get("groupInfo")
+        if isinstance(group, dict) and group.get("type") != "DELIVER":
+            return None
+        event = (
+            None
+            if edit_target is not None
+            else message_action(
+                payload,
+                author=address.author_aci,
+                group=address.conversation_type == "group",
+            )
+        )
         with self._connect() as connection:
-            enabled = connection.execute(
+            configured = connection.execute(
                 "SELECT id, external_id, type FROM ingest.conversations "
-                "WHERE channel = 'signal' AND enabled"
+                "WHERE channel = 'signal' AND (enabled OR %s)",
+                (isinstance(event, Deletion),),
             ).fetchall()
             known = next(
                 (
                     row["id"]
-                    for row in enabled
+                    for row in configured
                     if row["external_id"] == address.external_id
                     and row["type"] == address.conversation_type
                 ),
@@ -153,59 +207,67 @@ class IngestStore:
             )
             if known is None:
                 return None
-            # Concurrent disable is serialized against this write. Only an ID already
-            # stored by the owner reaches SQL parameters, even on the rejected path.
             allowed = connection.execute(
-                "SELECT id FROM ingest.conversations WHERE id = %s AND enabled FOR UPDATE",
-                (known,),
+                "SELECT id, enabled FROM ingest.conversations "
+                "WHERE id = %s AND (enabled OR %s) FOR UPDATE",
+                (known, isinstance(event, Deletion)),
             ).fetchone()
             if allowed is None:
                 return None
-            return self._ingest_text(
-                connection, UUID(str(allowed["id"])), address, envelope, payload
-            )
+            conversation = UUID(str(allowed["id"]))
+            try:
+                if isinstance(event, Deletion):
+                    if mutation_timestamp(envelope, payload, event.target_timestamp) is None:
+                        return None
+                    # v0.14.11 authorizes inbound admin deletes before emitting
+                    # its group envelope. A sent sync transcript lacks that check.
+                    if "adminDelete" in payload and "syncMessage" in envelope:
+                        return None
+                    return self._delete(connection, conversation, event, bool(allowed["enabled"]))
+                if isinstance(event, Reaction):
+                    return self._react(connection, conversation, address, envelope, payload, event)
+                return self._save_message(
+                    connection,
+                    conversation,
+                    address,
+                    envelope,
+                    payload,
+                    edit_target,
+                )
+            except AmbiguousTarget:
+                return None
 
-    def _ingest_text(
+    def _save_message(
         self,
         connection: psycopg.Connection[DictRow],
         conversation: UUID,
         address: Address,
         envelope: Json,
         payload: Json,
+        edit_target: int | None,
     ) -> UUID | None:
-        body = payload.get("message")
+        if edit_target is not None:
+            body = edit_body(payload)
+            sent = mutation_timestamp(envelope, payload, edit_target)
+            if body is None or sent is None or sent <= edit_target:
+                return None
+            return self._edit(connection, conversation, address.author_aci, edit_target, sent, body)
+        content = message_content(payload)
         sent = timestamp(payload.get("timestamp"))
+        if content is None or sent is None:
+            return None
         if (
-            not isinstance(body, str)
-            or not body
-            or sent is None
-            or payload.get("viewOnce", False) is not False
+            connection.execute(
+                "SELECT 1 FROM ingest.tombstones WHERE conversation_id = %s AND author_aci = %s "
+                "AND sent_ts_ms = %s",
+                (conversation, address.author_aci, sent),
+            ).fetchone()
+            is not None
         ):
-            return None
-        group = payload.get("groupInfo")
-        if isinstance(group, dict) and group.get("type") != "DELIVER":
-            return None
-        if payload.get("attachments", []) != [] or payload.get("contacts", []) != []:
-            return None
-        if payload.keys() - {
-            "timestamp",
-            "message",
-            "expiresInSeconds",
-            "viewOnce",
-            "groupInfo",
-            "quote",
-            "mentions",
-            "previews",
-            "textStyles",
-            "hasProfileKey",
-            "destination",
-            "destinationNumber",
-            "destinationUuid",
-        }:
             return None
 
         message = uuid4()
-        ciphertext = self._protector.protect("message", message, body)
+        ciphertext = self._protector.protect("message", message, content.body)
         identity = (
             None
             if address.from_me
@@ -229,8 +291,8 @@ class IngestStore:
             "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, "
             "author_identity_id, "
             "author_key, sent_ts_ms, sent_at, kind, body_enc, key_version, quote_author_key, "
-            "quote_ts_ms, mentions_me, expires_in_seconds) "
-            "VALUES (%s, %s, 'signal', %s, %s, %s, %s, %s, 'text', %s, %s, %s, %s, %s, %s) "
+            "quote_ts_ms, mentions_me, expires_in_seconds, writer_revision) "
+            "VALUES (%s, %s, 'signal', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 4) "
             "ON CONFLICT (conversation_id, author_key, sent_ts_ms, dedupe_ordinal) "
             "DO NOTHING RETURNING id",
             (
@@ -241,6 +303,7 @@ class IngestStore:
                 str(identity or "me"),
                 sent,
                 EPOCH + timedelta(milliseconds=sent),
+                content.kind,
                 ciphertext,
                 self._protector.key_version,
                 quote_author,
@@ -251,8 +314,171 @@ class IngestStore:
         ).fetchone()
         if row is None:
             return None
+        for metadata in content.attachments:
+            attachment = uuid4()
+            encrypted_name = (
+                self._protector.protect("filename", attachment, metadata.filename)
+                if metadata.filename is not None
+                else None
+            )
+            connection.execute(
+                "INSERT INTO ingest.attachments "
+                "(id, message_id, content_type, size_bytes, is_voice_note, "
+                "filename_enc, key_version) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (
+                    attachment,
+                    message,
+                    metadata.content_type,
+                    metadata.size,
+                    metadata.voice_note,
+                    encrypted_name,
+                    self._protector.key_version,
+                ),
+            )
         append_event(connection, "message.created", conversation, message)
         return message
+
+    def _target(
+        self,
+        connection: psycopg.Connection[DictRow],
+        conversation: UUID,
+        author: str,
+        sent: int,
+    ) -> Target | None:
+        rows = connection.execute(
+            "SELECT m.id, m.from_me, m.author_key, m.erased_at, m.kind, i.value AS aci "
+            "FROM ingest.messages m LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
+            "WHERE conversation_id = %s AND sent_ts_ms = %s",
+            (conversation, sent),
+        ).fetchall()
+        matching = [
+            row for row in rows if author == (self._owner if row["from_me"] else row["aci"])
+        ]
+        if len(matching) > 1:
+            raise AmbiguousTarget
+        if not matching:
+            return None
+        row = matching[0]
+        return Target(
+            UUID(str(row["id"])), row["author_key"], row["erased_at"] is not None, row["kind"]
+        )
+
+    def _delete(
+        self,
+        connection: psycopg.Connection[DictRow],
+        conversation: UUID,
+        event: Deletion,
+        enabled: bool,
+    ) -> UUID | None:
+        author = aci(event.target_author)
+        if author is None:
+            return None
+        target = self._target(connection, conversation, author, event.target_timestamp)
+        if enabled:
+            connection.execute(
+                "INSERT INTO ingest.tombstones (conversation_id, author_aci, sent_ts_ms) "
+                "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                (conversation, author, event.target_timestamp),
+            )
+        if target is None or target.erased:
+            return None
+        connection.execute(
+            "UPDATE ingest.messages SET body_enc = NULL, erased_at = now(), "
+            "erased_reason = 'remote', "
+            "quote_author_key = NULL, quote_ts_ms = NULL WHERE id = %s",
+            (target.id,),
+        )
+        connection.execute("DELETE FROM ingest.attachments WHERE message_id = %s", (target.id,))
+        connection.execute("DELETE FROM ingest.reactions WHERE message_id = %s", (target.id,))
+        dependents = connection.execute(
+            "UPDATE ingest.messages SET quote_author_key = NULL, quote_ts_ms = NULL "
+            "WHERE conversation_id = %s AND quote_author_key = %s AND quote_ts_ms = %s "
+            "RETURNING id",
+            (conversation, target.author_key, event.target_timestamp),
+        ).fetchall()
+        append_event(connection, "message.erased", conversation, target.id)
+        for dependent in dependents:
+            append_event(connection, "message.quote_erased", conversation, dependent["id"])
+        return target.id
+
+    def _edit(
+        self,
+        connection: psycopg.Connection[DictRow],
+        conversation: UUID,
+        author: str,
+        target_sent: int,
+        edit_sent: int,
+        body: str,
+    ) -> UUID | None:
+        target = self._target(connection, conversation, author, target_sent)
+        if (
+            target is None
+            or target.erased
+            or target.kind not in {"text", "attachment"}
+            or (target.kind == "text" and not body)
+        ):
+            return None
+        edited_at = EPOCH + timedelta(milliseconds=edit_sent)
+        changed = connection.execute(
+            "UPDATE ingest.messages SET body_enc = %s, key_version = %s, edited_at = %s "
+            "WHERE id = %s AND (edited_at IS NULL OR edited_at < %s) RETURNING id",
+            (
+                self._protector.protect("message", target.id, body),
+                self._protector.key_version,
+                edited_at,
+                target.id,
+                edited_at,
+            ),
+        ).fetchone()
+        if changed is None:
+            return None
+        append_event(connection, "message.edited", conversation, target.id)
+        return target.id
+
+    def _react(
+        self,
+        connection: psycopg.Connection[DictRow],
+        conversation: UUID,
+        address: Address,
+        envelope: Json,
+        payload: Json,
+        event: Reaction,
+    ) -> UUID | None:
+        author = aci(event.target_author)
+        sent = mutation_timestamp(envelope, payload, event.target_timestamp)
+        if author is None or sent is None:
+            return None
+        target = self._target(connection, conversation, author, event.target_timestamp)
+        if target is None or target.erased:
+            return None
+        actor = (
+            "me"
+            if address.from_me
+            else str(
+                resolve_identity(
+                    connection,
+                    address.author_aci,
+                    envelope.get("sourceName"),
+                    protector=self._protector,
+                ),
+            )
+        )
+        reacted_at = EPOCH + timedelta(milliseconds=sent)
+        result = connection.execute(
+            "INSERT INTO ingest.reactions (message_id, author_key, emoji, reacted_at, removed) "
+            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (message_id, author_key) DO UPDATE "
+            "SET emoji = EXCLUDED.emoji, reacted_at = EXCLUDED.reacted_at, "
+            "removed = EXCLUDED.removed "
+            "WHERE ingest.reactions.reacted_at < EXCLUDED.reacted_at OR "
+            "(ingest.reactions.reacted_at = EXCLUDED.reacted_at AND EXCLUDED.removed "
+            "AND NOT ingest.reactions.removed) RETURNING message_id",
+            (target.id, actor, event.emoji, reacted_at, event.remove),
+        )
+        if result.fetchone() is None:
+            return None
+        append_event(connection, "message.reacted", conversation, target.id)
+        return target.id
 
     def _quote(
         self,
@@ -304,7 +530,9 @@ class IngestStore:
             return connection.execute(
                 "SELECT e.seq, e.type, e.conversation_id, e.message_id, e.contact_id, e.created_at "
                 "FROM ingest.events e JOIN ingest.conversations c ON c.id = e.conversation_id "
-                "WHERE e.seq > %s AND c.enabled ORDER BY e.seq LIMIT %s",
+                "WHERE e.seq > %s AND (c.enabled OR "
+                "e.type IN ('message.erased', 'message.quote_erased')) "
+                "ORDER BY e.seq LIMIT %s",
                 (after, limit),
             ).fetchall()
 

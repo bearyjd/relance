@@ -30,7 +30,7 @@ def test_schema_loads() -> None:
     migrate(database_url)
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT version_num FROM public.alembic_version").fetchone() == (
-            "0003",
+            "0004",
         )
         row = connection.execute(
             "SELECT count(*) FROM information_schema.tables "
@@ -49,8 +49,8 @@ def test_schema_loads() -> None:
         )
         connection.execute(
             "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, author_key, "
-            "sent_ts_ms, sent_at, kind, body_enc, key_version) "
-            "VALUES (%s, %s, 'signal', true, 'me', 0, now(), 'attachment', %s, %s)",
+            "sent_ts_ms, sent_at, kind, body_enc, key_version, writer_revision) "
+            "VALUES (%s, %s, 'signal', true, 'me', 0, now(), 'attachment', %s, %s, 4)",
             (
                 message,
                 conversation,

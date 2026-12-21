@@ -39,7 +39,7 @@ def test_unknown_source_sends_no_identifying_values_to_postgres() -> None:
     assert store.ingest(envelope()) is None
     connection.execute.assert_called_once()
     args, _ = connection.execute.call_args
-    assert len(args) == 1 and "enabled" in args[0]
+    assert args[1] == (False,) and "enabled" in args[0]
 
 
 def test_second_allowlist_check_handles_concurrent_disable() -> None:
@@ -50,7 +50,7 @@ def test_second_allowlist_check_handles_concurrent_disable() -> None:
     result.fetchone.return_value = None
     assert store.ingest(envelope()) is None
     assert connection.execute.call_count == 2
-    assert connection.execute.call_args.args[1] == (known,)
+    assert connection.execute.call_args.args[1] == (known, False)
 
 
 def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
@@ -61,7 +61,7 @@ def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
         [{"id": known, "external_id": SENDER, "type": "direct"}],
         [{"author_key": "me", "aci": None}],
     ]
-    result.fetchone.side_effect = [{"id": known}, None, {"id": uuid4()}]
+    result.fetchone.side_effect = [{"id": known}, None, None, {"id": uuid4()}]
     frame = envelope(
         quote={"id": 99, "authorUuid": str(OWNER), "text": "Synthetic secret quote"},
         mentions=[{"uuid": str(OWNER)}],
@@ -75,9 +75,9 @@ def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
     sql, args = next(call for call in calls if "INSERT INTO ingest.messages" in call[0])
     assert "ON CONFLICT" in sql
     assert (
-        protector.reveal("message", record, args[7], key_version=args[8]) == "Synthetic raw message"
+        protector.reveal("message", record, args[8], key_version=args[9]) == "Synthetic raw message"
     )
-    assert args[9:] == ("me", 99, True, 30)
+    assert args[10:] == ("me", 99, True, 30)
     assert calls[-1][1] == ("message.created", known, record)
 
 
@@ -158,3 +158,130 @@ def test_owner_can_enable_and_disable_explicit_conversation() -> None:
     assert store.disable(known)
     result.fetchone.return_value = None
     assert not store.disable(known)
+
+
+def test_attachment_filename_uses_its_own_ciphertext_context() -> None:
+    store, connection, protector = setup()
+    result = connection.execute.return_value
+    known = uuid4()
+    result.fetchall.return_value = [{"id": known, "external_id": SENDER, "type": "direct"}]
+    result.fetchone.side_effect = [{"id": known}, None, {"id": uuid4()}, {"id": uuid4()}]
+    filename = "example-fixture.pdf"
+    record = store.ingest(
+        envelope(
+            attachments=[
+                {
+                    "filename": filename,
+                    "contentType": "application/pdf",
+                    "size": 123,
+                }
+            ]
+        )
+    )
+    assert record is not None
+    calls = [call.args for call in connection.execute.call_args_list]
+    assert filename not in repr(calls)
+    _, args = next(call for call in calls if "INSERT INTO ingest.attachments" in call[0])
+    assert args[1:5] == (record, "application/pdf", 123, False)
+    assert protector.reveal("filename", args[0], args[5], key_version=args[6]) == filename
+
+
+def test_edit_protects_replacement_and_appends_event() -> None:
+    store, connection, protector = setup()
+    result = connection.execute.return_value
+    known, message = uuid4(), uuid4()
+    result.fetchall.side_effect = [
+        [{"id": known, "external_id": SENDER, "type": "direct"}],
+        [
+            {
+                "id": message,
+                "from_me": False,
+                "aci": SENDER,
+                "author_key": SENDER,
+                "erased_at": None,
+                "kind": "text",
+            }
+        ],
+    ]
+    result.fetchone.side_effect = [{"id": known}, {"id": message}]
+    edited = {
+        "sourceUuid": SENDER,
+        "editMessage": {
+            "targetSentTimestamp": 100,
+            "dataMessage": {"timestamp": 120, "message": "Example edit"},
+        },
+    }
+    assert store.ingest(edited) == message
+    calls = [call.args for call in connection.execute.call_args_list]
+    sql, args = next(call for call in calls if "SET body_enc =" in call[0])
+    assert "edited_at <" in sql
+    assert protector.reveal("message", message, args[0], key_version=args[1]) == "Example edit"
+    assert calls[-1][1] == ("message.edited", known, message)
+    assert "Example edit" not in repr(calls)
+
+
+def test_delete_can_erase_after_disable_without_recording_a_missing_message() -> None:
+    store, connection, _ = setup()
+    result = connection.execute.return_value
+    known, message = uuid4(), uuid4()
+    for target in (message, None):
+        connection.reset_mock()
+        result.fetchall.side_effect = [
+            [{"id": known, "external_id": SENDER, "type": "direct"}],
+            [
+                {
+                    "id": target,
+                    "from_me": False,
+                    "aci": SENDER,
+                    "author_key": SENDER,
+                    "erased_at": None,
+                    "kind": "text",
+                }
+            ]
+            if target
+            else [],
+            [],
+        ]
+        result.fetchone.return_value = {"id": known, "enabled": False}
+        assert store.ingest(envelope(remoteDelete={"targetTimestamp": 55})) == target
+        calls = [call.args for call in connection.execute.call_args_list]
+        assert not any("INSERT INTO ingest.tombstones" in call[0] for call in calls)
+        if target:
+            assert any("SET body_enc = NULL" in call[0] for call in calls)
+            assert calls[-1][1] == ("message.erased", known, message)
+        else:
+            assert not any("INSERT" in call[0] for call in calls)
+
+
+def test_reaction_removal_is_timestamped_and_scoped_to_author() -> None:
+    store, connection, _ = setup()
+    result = connection.execute.return_value
+    known, message, identity = uuid4(), uuid4(), uuid4()
+    result.fetchall.side_effect = [
+        [{"id": known, "external_id": SENDER, "type": "direct"}],
+        [
+            {
+                "id": message,
+                "from_me": True,
+                "aci": None,
+                "author_key": "me",
+                "erased_at": None,
+                "kind": "text",
+            }
+        ],
+    ]
+    result.fetchone.side_effect = [{"id": known}, {"id": identity}, {"message_id": message}]
+    frame = envelope(
+        reaction={
+            "targetAuthorUuid": str(OWNER),
+            "targetSentTimestamp": 55,
+            "emoji": "✅",
+            "isRemove": True,
+        }
+    )
+    assert store.ingest(frame) == message
+    calls = [call.args for call in connection.execute.call_args_list]
+    sql, args = next(call for call in calls if "INSERT INTO ingest.reactions" in call[0])
+    assert "reacted_at < EXCLUDED.reacted_at" in sql
+    assert args[:3] == (message, str(identity), None) and args[-1] is True
+    assert calls[-1][1] == ("message.reacted", known, message)
