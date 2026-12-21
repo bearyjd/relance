@@ -72,3 +72,30 @@ def test_launcher_fails_closed_on_unavailable_or_unsafe_configuration(
     with pytest.raises(ProviderInterrupted, match="owner-readable"):
         asyncio.run(launcher.PodmanTransport(IMAGE, {"claude": credential})(REQUEST))
     process.assert_not_called()
+
+
+def test_cancelling_an_exchange_removes_its_named_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credential = tmp_path / "fixture"
+    credential.write_text("synthetic credential")
+    credential.chmod(0o400)
+    process = AsyncMock(side_effect=[asyncio.CancelledError, CLIResponse(0, b"")])
+    monkeypatch.setattr(runner, "invoke", process)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(launcher.PodmanTransport(IMAGE, {"claude": credential})(REQUEST))
+
+    launch, removal = process.await_args_list
+    launch_args = launch.args[0]
+    name = launch_args[launch_args.index("--name") + 1]
+    assert name.startswith("relance-llm-")
+    assert removal.args[0] == [
+        "/usr/bin/podman",
+        "--remote=false",
+        "rm",
+        "--force",
+        "--ignore",
+        name,
+    ]
+    assert removal.kwargs["timeout"] == 5

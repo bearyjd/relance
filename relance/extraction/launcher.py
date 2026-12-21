@@ -1,10 +1,12 @@
 """Host-side entry point for the bounded one-request Podman worker."""
 
+import asyncio
 import os
 import re
 import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from . import egress, runner
 from .subscription import (
@@ -18,7 +20,9 @@ from .subscription import (
 IMAGE_ID = re.compile(r"sha256:[a-f0-9]{64}")
 
 
-def launch_command(image: str, provider: Provider, secret: Path, proxy: Path) -> list[str]:
+def launch_command(
+    image: str, provider: Provider, secret: Path, proxy: Path, name: str
+) -> list[str]:
     if not IMAGE_ID.fullmatch(image):
         raise ValueError("Use the local worker image's immutable SHA-256 ID")
     if any(":" in str(path) or "\n" in str(path) for path in (secret, proxy)):
@@ -29,6 +33,8 @@ def launch_command(image: str, provider: Provider, secret: Path, proxy: Path) ->
         "run",
         "--pull=never",
         "--rm",
+        "--name",
+        name,
         "--interactive",
         "--network=none",
         "--pid=private",
@@ -93,9 +99,33 @@ class PodmanTransport:
             with TemporaryDirectory(prefix="relance-egress-") as folder:
                 scratch = Path(folder)
                 proxy = scratch / "provider.sock"
-                argv = launch_command(self._image, request.provider, secret, proxy)
+                name = f"relance-llm-{uuid4().hex}"
+                argv = launch_command(self._image, request.provider, secret, proxy, name)
                 async with egress.listener(request.provider, proxy):
-                    return await runner.invoke(argv, env, scratch, request.input_json, timeout=88)
+                    try:
+                        return await runner.invoke(
+                            argv, env, scratch, request.input_json, timeout=88
+                        )
+                    except (OSError, runner.RunnerError, TimeoutError, asyncio.CancelledError):
+                        try:
+                            await runner.invoke(
+                                [
+                                    "/usr/bin/podman",
+                                    "--remote=false",
+                                    "rm",
+                                    "--force",
+                                    "--ignore",
+                                    name,
+                                ],
+                                env,
+                                scratch,
+                                b"",
+                                timeout=5,
+                            )
+                        except (OSError, runner.RunnerError, TimeoutError):
+                            # Podman's independent lifetime limit also applies if cleanup cannot run.
+                            pass
+                        raise
         except (OSError, runner.RunnerError, TimeoutError):
             raise ProviderInterrupted(
                 "The isolated worker exchange could not be verified"
