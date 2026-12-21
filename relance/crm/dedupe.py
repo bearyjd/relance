@@ -57,10 +57,15 @@ def choose(proposal: Proposal, items: list[Existing]) -> Dedupe:
         if overlap:
             overlapping.append((-overlap, item.ref))
 
+    if matching_ref is not None:
+        if overlapping and all(ref != matching_ref for _, ref in overlapping):
+            return Dedupe("ignore")
+        return Dedupe("merge", matching_ref)
     if blocked:
         return Dedupe("ignore", min(blocked))
     if overlapping:
-        return Dedupe("merge", min(overlapping)[1])
-    if matching_ref is not None:
-        return Dedupe("merge", matching_ref)
+        strength, ref = min(overlapping)
+        if sum(overlap == strength for overlap, _ in overlapping) > 1:
+            return Dedupe("ignore")
+        return Dedupe("merge", ref)
     return Dedupe("insert")

@@ -1,4 +1,4 @@
-"""Decide whether validated extraction evidence can resolve an open item."""
+"""Identify cited evidence that an owner can review for an open item."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -9,7 +9,7 @@ from relance.extraction.output import Resolution
 
 from .items import Status
 
-Decision = Literal["auto", "withdrawn", "maybe_done"]
+Recommendation = Literal["maybe_done", "maybe_withdrawn"]
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,9 @@ class ResolutionEvidence:
     references: Mapping[int, int] = field(repr=False)
 
 
-def decide(window: ResolutionEvidence, proposal: Resolution, item: Obligation) -> Decision | None:
+def recommend(
+    window: ResolutionEvidence, proposal: Resolution, item: Obligation
+) -> Recommendation | None:
     if (
         item.conversation_id != window.conversation_id
         or item.status not in {"open", "snoozed"}
@@ -60,6 +62,4 @@ def decide(window: ResolutionEvidence, proposal: Resolution, item: Obligation) -
 
     if any(window.authors[source] != actor for source in proposal.sources):
         return None
-    if proposal.confidence < 0.8:
-        return "maybe_done"
-    return "withdrawn" if proposal.outcome == "withdrawn" else "auto"
+    return "maybe_withdrawn" if proposal.outcome == "withdrawn" else "maybe_done"

@@ -26,6 +26,7 @@
 | P2 extraction window | draft [#36](https://github.com/bearyjd/relance/pull/36), `needs-human`; final review passed, coverage failed at 84.05% against an 85% floor |
 | P2 extraction boundary tests | merged (#37); checks scoped authorization, generic ingest errors, and synthetic evaluation outputs |
 | P2 durable extraction queue | merged (#38); atomic cursor, pending work and source redactions. No scheduled dispatcher yet. |
+| P2 CRM resolution policy | evidence checks produce an owner review suggestion. Automatic close requires a fresh, explicitly linked source and a write-time revision check. |
 | `main` protection | 11 required checks including `guard` and `eval`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
