@@ -1,0 +1,13 @@
+1. **High** `relance/web/browser.py:395` — The search releases its conversation locks when `search.find()` returns, before the browser renders the response. An ingest erasure can commit in that interval while the request still holds the previously decrypted excerpt and derivative text. The browser can then render content whose erasure has already committed. Keep final revalidation, fresh reads, and HTML rendering inside the same transaction under the conversation locks. Apply the same visibility boundary to conversation titles taken from the earlier dropdown query.
+
+2. **Medium** `tests/integration/test_search_contents_db.py:113` — The test exercises a real ingest erasure after derived ID selection. That search is unscoped, so it never selects raw message IDs. The erased message also contains no matching term, and the later scoped search starts after the erasure. The test would therefore still pass if raw rendering reused excerpts from the initial cursor snapshot. Add a scoped regression that establishes the erased message was selected, verifies that its erasure committed before the final read, and asserts that its ID and excerpt are absent from the rendered response.
+
+3. **Medium** `relance/web/search.py:67` — The database and scan phases share a deadline, but the last decryption and excerpt operation can finish after it and still return results. The configured-conversation read and HTML rendering also sit outside that deadline. Use one request-scoped deadline for the search work, pass the remaining time to database phases, and check it after the last CPU operation and before returning the rendered response.
+
+4. **Medium** `relance/web/search.py:136` — The design includes candidates in full-text search, but the implementation queries only CRM items and knowledge notes. A pending candidate without a note cannot appear in either search scope. Add candidate search with the same enabled-conversation, knowledge-permission, and source-erasure checks, or record an approved change to the search scope.
+
+5. **Low** `relance/web/search.py:40` — The excerpt maps the folded match start back to the original text but ignores the match end. A 160-character query made of `ﬃ` ligatures can match 480 original characters, so the 400-character excerpt cuts through the match. Map both boundaries and explicitly indicate truncation when the matched span exceeds the excerpt limit.
+
+The supplied conversation `UPDATE` grant covers the `FOR SHARE` privilege requirement, and the fixture role exercises the scoped SQL under the copied web grants. The supplied ingest `FOR UPDATE` lock conflicts with the search lock while the search transaction is open.
+
+VERDICT: block

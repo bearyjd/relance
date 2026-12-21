@@ -30,6 +30,7 @@ from relance.ingest.store import IngestStore
 
 from .auth import LIFETIME, InactiveSession, Sessions
 from .item_views import VIEWS, ItemViews
+from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
@@ -105,6 +106,7 @@ def create_app(
     *,
     item_views: ItemViews | None = None,
     items: ItemStore | None = None,
+    search: SearchStore | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -138,7 +140,14 @@ def create_app(
 
     def display(request: Request, name: str, *, status: int = 200, **context: object) -> Response:
         return templates.TemplateResponse(
-            request, name, {"items_enabled": item_views is not None, **context}, status_code=status
+            request,
+            name,
+            {
+                "items_enabled": item_views is not None,
+                "search_enabled": search is not None,
+                **context,
+            },
+            status_code=status,
         )
 
     async def session(request: Request) -> str | None:
@@ -339,6 +348,69 @@ def create_app(
             raise HTTPException(status_code=409, detail="Item state changed") from None
         return RedirectResponse("/items", 303)
 
+    def show_search(
+        request: Request,
+        token: str,
+        *,
+        term: str = "",
+        selected: UUID | None = None,
+        results: Matches | None = None,
+        conversations: list[dict[str, object]],
+    ) -> Response:
+        if search is None:
+            raise HTTPException(status_code=404, detail="Search unavailable")
+        return display(
+            request,
+            "search.html",
+            title="Search",
+            csrf=sessions.csrf(token),
+            conversations=conversations,
+            term=term,
+            selected=selected,
+            results=results,
+        )
+
+    @app.get("/search")
+    async def search_page(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        conversations = await asyncio.to_thread(store.configured_conversations)
+        return show_search(
+            request, token, conversations=[row for row in conversations if row["enabled"]]
+        )
+
+    @app.post("/search")
+    async def search_submit(request: Request) -> Response:
+        token, values = await authorized_form(request, {"term", "conversation"})
+        if search is None:
+            raise HTTPException(status_code=404, detail="Search unavailable")
+        try:
+            selected = UUID(values["conversation"]) if values["conversation"] else None
+            term = normalize(values["term"])
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail="Invalid search term or conversation"
+            ) from None
+        try:
+            return await asyncio.to_thread(
+                search.render,
+                term,
+                selected,
+                lambda results, conversations: show_search(
+                    request,
+                    token,
+                    term=values["term"],
+                    selected=selected,
+                    results=results,
+                    conversations=conversations,
+                ),
+            )
+        except SearchUnavailable:
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from None
+        except SearchTimedOut:
+            raise HTTPException(status_code=503, detail="Search timed out") from None
+
     @app.get("/settings")
     async def settings(request: Request) -> Response:
         token = await session(request)
@@ -428,10 +500,11 @@ def create_app(
 
 def from_env() -> FastAPI:
     database = os.environ["DATABASE_URL"]
+    protector = FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"]))
     return create_app(
         IngestStore(
             database,
-            FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"])),
+            protector,
             UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
         ),
         Sessions(database, Path(os.environ["RELANCE_WEB_PASSWORD_FILE"]).read_text().strip()),
@@ -442,4 +515,5 @@ def from_env() -> FastAPI:
         [host.strip() for host in os.environ["RELANCE_WEB_HOSTS"].split(",")],
         item_views=ItemViews(database),
         items=ItemStore(database),
+        search=SearchStore(database, protector),
     )
