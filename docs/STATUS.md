@@ -1,6 +1,6 @@
 # Status
 
-**Autonomous build: Phase 1 in progress.** Compose and link-health integration remain pending.
+**Autonomous build: Phase 2 offline redaction has started.** Phase 1 Compose and link health are held at the defensive review limit on [draft PR #27](https://github.com/bearyjd/relance/pull/27).
 
 | Item | State |
 |---|---|
@@ -13,7 +13,9 @@
 | P1 PR 6, allowlisted text ingest | merged (#23); synthetic corpus replay verified |
 | P1 PR 7, message types | merged (#24); simulated message handling and PostgreSQL cutover verified |
 | P1 PR 8, Signal identity | merged (#25); encrypted number observations, merge and undo verified |
-| P1 PR 9, browser | owner authentication and settings tested against synthetic input and Postgres |
+| P1 PR 9, browser | merged (#26); owner authentication and settings tested against synthetic input and Postgres |
+| P1 PR 10, deployment and link health | draft #27, `needs-human`; live startup account verification remains open |
+| P2 redaction | offline helper and fictional test cases; provider integration pending |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
