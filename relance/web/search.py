@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from threading import BoundedSemaphore
 from time import monotonic
 from typing import TypeVar
 from uuid import UUID
@@ -14,6 +15,8 @@ from relance.db.fields import FieldProtector
 MAX_TERM = 160
 MAX_RESULTS = 50
 MAX_MESSAGE_SCAN = 20_000
+MAX_SEARCH_BODY_BYTES = 262_144
+MAX_CONCURRENT_SEARCHES = 2
 SEARCH_SECONDS = 4
 Connection = psycopg.Connection[DictRow]
 T = TypeVar("T")
@@ -74,6 +77,7 @@ class SearchStore:
     def __init__(self, database_url: str, protector: FieldProtector) -> None:
         self._database_url = database_url
         self._protector = protector
+        self._slots = BoundedSemaphore(MAX_CONCURRENT_SEARCHES)
 
     def render(
         self,
@@ -82,6 +86,8 @@ class SearchStore:
         draw: Callable[[Matches, list[DictRow]], T],
     ) -> T:
         term = normalize(term)
+        if not self._slots.acquire(blocking=False):
+            raise SearchTimedOut
         deadline = monotonic() + SEARCH_SECONDS
         try:
             with psycopg.connect(
@@ -98,6 +104,8 @@ class SearchStore:
                 return rendered
         except psycopg.errors.QueryCanceled:
             raise SearchTimedOut from None
+        finally:
+            self._slots.release()
 
     def _find(
         self, connection: Connection, term: str, conversation: UUID | None, deadline: float
@@ -116,18 +124,12 @@ class SearchStore:
             if conversation is not None
             else ([], False)
         )
-        _remaining(connection, deadline)
-        dropdown = connection.execute(
-            "SELECT id FROM ingest.conversations WHERE enabled ORDER BY title, id LIMIT 100"
-        ).fetchall()
-        dropdown_ids = {row["id"] for row in dropdown}
         scopes = sorted(
             {
                 row["conversation_id"]
                 for row in [*items, *notes]
                 if row["conversation_id"] is not None
             }
-            | dropdown_ids
             | ({conversation} if conversation is not None else set())
         )
         _remaining(connection, deadline)
@@ -154,10 +156,7 @@ class SearchStore:
             if conversation is not None and scanned
             else []
         )
-        choices = sorted(
-            (row for row in visible if row["id"] in dropdown_ids or row["id"] == conversation),
-            key=lambda row: (row["title"], row["id"]),
-        )
+        choices = [row for row in visible if row["id"] == conversation]
         return Matches(items, notes, messages, limited), choices
 
     @staticmethod
@@ -216,7 +215,10 @@ class SearchStore:
                AND to_tsvector('simple', n.subject || ' ' || n.body)
                   @@ plainto_tsquery('simple', %(term)s)
                AND (n.origin <> 'candidate' OR (
-                   c.knowledge_enabled AND NOT EXISTS (
+                   c.knowledge_enabled AND EXISTS (
+                       SELECT 1 FROM knowledge.candidate_source_privacy link
+                        WHERE link.candidate_id = n.candidate_id
+                   ) AND NOT EXISTS (
                        SELECT 1 FROM knowledge.candidate_source_privacy link
                        LEFT JOIN ingest.messages source ON source.id = link.message_id
                         AND source.conversation_id = c.id
@@ -235,17 +237,14 @@ class SearchStore:
     ) -> tuple[list[UUID], bool]:
         found: list[UUID] = []
         scanned = 0
+        limited = False
         _remaining(connection, deadline)
         with connection.cursor(name="relance_private_message_search") as cursor:
             cursor.execute(
                 """
-                SELECT message.id, message.body_enc, message.key_version
-                  FROM ingest.messages message
-                  JOIN ingest.conversations conversation
-                    ON conversation.id = message.conversation_id
-                 WHERE conversation.id = %s AND conversation.enabled
-                   AND message.body_enc IS NOT NULL
-                 ORDER BY message.sent_ts_ms DESC, message.id DESC LIMIT %s
+                SELECT id FROM ingest.messages
+                 WHERE conversation_id = %s AND body_enc IS NOT NULL
+                 ORDER BY sent_ts_ms DESC, id DESC LIMIT %s
                 """,
                 (conversation, MAX_MESSAGE_SCAN + 1),
             )
@@ -253,14 +252,59 @@ class SearchStore:
                 _remaining(connection, deadline)
                 rows = cursor.fetchmany(64)
                 if not rows:
-                    return found, False
-                for row in rows:
-                    scanned += 1
-                    if scanned > MAX_MESSAGE_SCAN or len(found) >= MAX_RESULTS:
-                        return found, True
-                    _remaining_for_cpu(deadline)
-                    if _excerpt(self._body(row), term) is not None:
-                        found.append(row["id"])
+                    return found, limited
+                remaining = MAX_MESSAGE_SCAN - scanned
+                ids = [row["id"] for row in rows[:remaining]]
+                if ids:
+                    matches, skipped = self._message_batch(
+                        connection, conversation, ids, term, deadline
+                    )
+                    found.extend(matches)
+                    limited = limited or skipped
+                    scanned += len(ids)
+                if len(ids) < len(rows) or len(found) >= MAX_RESULTS:
+                    return found[:MAX_RESULTS], True
+
+    def _message_batch(
+        self,
+        connection: Connection,
+        conversation: UUID,
+        ids: list[UUID],
+        term: str,
+        deadline: float,
+    ) -> tuple[list[UUID], bool]:
+        found: list[UUID] = []
+        limited = False
+        # The cursor carries only IDs. Each batch reads current consent and ciphertext
+        # under the same conversation lock as ingest. Roll the read-only savepoint back
+        # to release its lock before advancing the scan.
+        with connection.transaction() as batch:
+            _remaining(connection, deadline)
+            visible = connection.execute(
+                "SELECT id FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
+                (conversation,),
+            ).fetchone()
+            if visible is None:
+                raise SearchUnavailable
+            _remaining(connection, deadline)
+            members = connection.execute(
+                """
+                SELECT id, key_version,
+                       CASE WHEN octet_length(body_enc) <= %s THEN body_enc END AS body_enc
+                  FROM ingest.messages
+                 WHERE conversation_id = %s AND id = ANY(%s) AND body_enc IS NOT NULL
+                 ORDER BY sent_ts_ms DESC, id DESC
+                """,
+                (MAX_SEARCH_BODY_BYTES, conversation, ids),
+            ).fetchall()
+            for row in members:
+                _remaining_for_cpu(deadline)
+                if row["body_enc"] is None:
+                    limited = True
+                elif _excerpt(self._body(row), term) is not None:
+                    found.append(row["id"])
+            raise psycopg.Rollback(batch)
+        return found, limited
 
     def _message_results(
         self,
@@ -274,10 +318,10 @@ class SearchStore:
         rows = connection.execute(
             """
             SELECT id, sent_at, body_enc, key_version FROM ingest.messages
-             WHERE conversation_id = %s AND id = ANY(%s) AND body_enc IS NOT NULL
+             WHERE conversation_id = %s AND id = ANY(%s) AND octet_length(body_enc) <= %s
              ORDER BY sent_ts_ms DESC, id DESC
             """,
-            (conversation, ids),
+            (conversation, ids, MAX_SEARCH_BODY_BYTES),
         ).fetchall()
         hits = []
         for row in rows:

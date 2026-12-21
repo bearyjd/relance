@@ -85,6 +85,18 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
             "VALUES (%s, %s, 'candidate', 'Derived note', 'Derived fixture needle')",
             (candidate, first),
         )
+        orphan = uuid4()
+        connection.execute(
+            "INSERT INTO knowledge.candidates "
+            "(id, kind, conversation_id, subject, body, confidence, status) "
+            "VALUES (%s, 'decision', %s, 'Orphan', 'Unlinked fixture needle', 0.9, 'approved')",
+            (orphan, first),
+        )
+        connection.execute(
+            "INSERT INTO knowledge.notes (candidate_id, conversation_id, origin, subject, body) "
+            "VALUES (%s, %s, 'candidate', 'Unlinked note', 'Unlinked fixture needle')",
+            (orphan, first),
+        )
     search = SearchStore(url, protector)
     try:
         assert ingest.disable(second)
@@ -190,6 +202,35 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
             assert response.status_code == 200
             assert str(active_id) not in response.text
             assert "Earlier" not in response.text
+        monkeypatch.undo()
+        # Insert another matching synthetic message and disable the conversation after
+        # the cursor captures its ID. No decrypt may occur after disable commits.
+        pending = ingest.ingest(
+            {
+                "sourceUuid": active_sender,
+                "dataMessage": {"timestamp": 1760000000004, "message": "Fixture needle"},
+            }
+        )
+        assert pending is not None
+        take_batch = search._message_batch
+
+        def disable_before_batch(
+            tx: psycopg.Connection[DictRow],
+            scope: UUID,
+            ids: list[UUID],
+            term: str,
+            deadline: float,
+        ) -> tuple[list[UUID], bool]:
+            assert pending in ids
+            assert ingest.disable(first)
+            return take_batch(tx, scope, ids, term, deadline)
+
+        never_decrypt = MagicMock(side_effect=AssertionError("Disabled bodies were decrypted"))
+        monkeypatch.setattr(search, "_body", never_decrypt)
+        monkeypatch.setattr(search, "_message_batch", disable_before_batch)
+        with pytest.raises(SearchUnavailable):
+            search.render("fixture needle", first, lambda matches, _: matches)
+        never_decrypt.assert_not_called()
         with pytest.raises(SearchUnavailable):
             search.render("fixture needle", second, lambda matches, _: matches)
     finally:

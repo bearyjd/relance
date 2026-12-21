@@ -1,4 +1,5 @@
 import secrets
+from contextlib import suppress
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -8,7 +9,7 @@ import pytest
 
 from relance.db.fields import FieldProtector
 from relance.web import search as search_module
-from relance.web.search import SearchStore, SearchUnavailable, _excerpt, normalize
+from relance.web.search import SearchStore, SearchTimedOut, SearchUnavailable, _excerpt, normalize
 
 
 def test_search_validates_the_term_without_echoing_private_text() -> None:
@@ -35,7 +36,7 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
     derived = MagicMock()
     derived.fetchall.return_value = []
     monkeypatch.setattr(search_module, "_remaining", lambda *_: None)
-    connection.execute.side_effect = [derived] * 6
+    connection.execute.side_effect = [derived] * 5
     assert search.render("synthetic", None, lambda result, _: result).messages == []
     connection.cursor.assert_not_called()
     connection.execute.side_effect = [denied]
@@ -51,7 +52,8 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
         "body_enc": protector.protect("message", message, "Synthetic result text"),
         "key_version": protector.key_version,
     }
-    resolved.fetchmany.side_effect = [[row], []]
+    resolved.fetchmany.side_effect = [[{"id": message}], []]
+    connection.transaction.side_effect = lambda: suppress(psycopg.Rollback)
     visible = MagicMock()
     visible.fetchall.return_value = [{"id": scope, "title": "Synthetic scope"}]
     selected = MagicMock()
@@ -60,7 +62,8 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
         eligible,
         derived,
         derived,
-        visible,
+        eligible,
+        selected,
         visible,
         derived,
         derived,
@@ -75,3 +78,16 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
 def test_excerpt_position_accounts_for_unicode_case_folding() -> None:
     excerpt = _excerpt("ß" * 900 + " Focus", "FOCUS")
     assert excerpt is not None and excerpt.endswith("Focus")
+
+
+def test_busy_search_returns_before_opening_a_database_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search = SearchStore("unused", FieldProtector(secrets.token_bytes(32)))
+    unexpected = MagicMock(side_effect=AssertionError("Undesired connection"))
+    monkeypatch.setattr(psycopg, "connect", unexpected)
+    for _ in range(search_module.MAX_CONCURRENT_SEARCHES):
+        assert search._slots.acquire(blocking=False)
+    with pytest.raises(SearchTimedOut):
+        search.render("synthetic", None, lambda results, _: results)
+    unexpected.assert_not_called()

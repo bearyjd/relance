@@ -12,6 +12,7 @@
     </select>
   </label>
   <button>Search</button>
+  {% if results is not none %}<a href="/search">Choose a different conversation</a>{% endif %}
 </form>
 {% if results is not none %}
   {% if results.items %}
@@ -42,7 +43,7 @@
       {% endfor %}
       </ul>
     {% endif %}
-    {% if results.scan_limited %}<p>Message search reached its scan or result limit.</p>{% endif %}
+    {% if results.scan_limited %}<p>Message search reached its scan, message size, or result limit.</p>{% endif %}
   {% endif %}
   {% if not results.items and not results.notes and not results.messages %}<p>No matches.</p>{% endif %}
 {% endif %}
