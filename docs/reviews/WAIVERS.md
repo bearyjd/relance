@@ -158,3 +158,7 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - The ingest feed hides creation and edit events for disabled conversations. A conversation enabled
   again resumes from the current cursor. Re-extracting work skipped while disabled would need an
   explicit owner action and is outside this automatic collector.
+
+- Retraction events for disabled conversations can leave an ID-only quote refresh in the queue.
+  The collector has no model connection or body-read path. The future claim path must recheck the
+  allowlist before reading any source.
