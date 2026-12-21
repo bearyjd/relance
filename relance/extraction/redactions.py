@@ -94,6 +94,7 @@ class DerivedRedactions:
             ), changed AS (
                 UPDATE knowledge.candidates candidate
                    SET subject = %s, body = '', source_redacted = true, updated_at = now(),
+                       revision = candidate.revision + 1,
                        status = CASE WHEN found.status IN ('pending', 'approved')
                                      THEN 'retracted' ELSE found.status END,
                        decided_at = CASE WHEN found.status IN ('pending', 'approved')
@@ -122,18 +123,23 @@ class DerivedRedactions:
                    )
                 RETURNING note.id
             ), deliveries AS (
-                SELECT DISTINCT ON (entry.note_id, entry.sink)
-                       entry.note_id, entry.sink, entry.target_ref
+                SELECT DISTINCT entry.note_id, entry.sink, entry.target_ref
                   FROM knowledge.sink_deliveries entry JOIN redacted ON redacted.id = entry.note_id
                  WHERE entry.op = 'upsert'
-                 ORDER BY entry.note_id, entry.sink, (entry.target_ref IS NULL), entry.id DESC
             ), discarded AS (
                 DELETE FROM knowledge.sink_deliveries entry USING redacted
                  WHERE entry.note_id = redacted.id AND entry.op = 'upsert'
                    AND entry.status <> 'done'
             )
             INSERT INTO knowledge.sink_deliveries (note_id, sink, op, target_ref)
-            SELECT note_id, sink, 'retract', target_ref FROM deliveries
+            SELECT deliveries.note_id, deliveries.sink, 'retract', deliveries.target_ref
+              FROM deliveries
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM knowledge.sink_deliveries existing
+                  WHERE existing.note_id = deliveries.note_id AND existing.sink = deliveries.sink
+                    AND existing.op = 'retract'
+                    AND existing.target_ref IS NOT DISTINCT FROM deliveries.target_ref
+             )
             """,
             (REDACTED, conversation, conversation, message),
         )
