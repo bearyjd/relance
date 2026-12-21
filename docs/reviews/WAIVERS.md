@@ -181,3 +181,41 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - A quote retraction that coalesces into ordinary pending work preserves that work's idle timing and
   provider backoff. Quote-only work has its own readiness path. Claims reflect the consumed cursor.
   The future dispatcher needs a fresh ingest check before it reads sources or sends a model request.
+
+## CRM deduction and review suggestions
+
+- Shared sources can bundle distinct obligations. Overlap and conflicting references are useful
+  matching signals, but a future writer must verify which obligation a proposal concerns before
+  merging or suppressing it. The current helpers have no production writer.
+- Freshness and authorship make a citation eligible for an owner-facing resolution suggestion.
+  Automatic resolution also requires a verified link to the specific obligation. The current
+  policy produces suggestions and cannot close an item automatically.
+
+## Derived source history
+
+- Migration 0008 can only record future uncited context when producers supply it. This repo had no
+  production producer of those dependencies. Verify provenance or redact affected historical
+  derivatives before enabling extraction on imported or restored data.
+
+## Private owner search
+
+- The owner-only initial message scan can read its earlier PostgreSQL snapshot until the final
+  locked selection. It does not log or send that scan to a model. Responses decrypt current
+  matching bodies again under the conversation lock and suppress disabled or remotely erased
+  content. Fresh per-batch consent and transport bounds are reviewed separately in draft PR #47.
+- Candidate-origin notes have no production writer. Enable that writer only when it proves
+  complete and nonempty source history, including uncited input. The pending candidate search
+  view depends on the same lifecycle work.
+
+## Owner contact pages
+
+- If a remote erasure commits while an item link waits for its conversation lock, the link may
+  still resolve through the earlier SQL snapshot. Contact detail performs its own read under the
+  lock and hides the erased item text. A follow-up should acquire the lock first and then reevaluate
+  source privacy for the link.
+- Current manual contact notes require an enabled conversation. A legacy or independently written
+  unscoped manual row can appear when another conversation for the contact is visible. This release
+  has no producer for unscoped manual notes. Reject or properly attribute imported unscoped notes
+  before enabling their production or import.
+- Contact detail uses up to 50 enabled conversations. Contacts with more conversations need
+  pagination before all of their scoped records can be reached through this view.
