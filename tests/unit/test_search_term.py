@@ -25,9 +25,10 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
 ) -> None:
     scope, message = uuid4(), uuid4()
     protector = FieldProtector(secrets.token_bytes(32))
-    manager = MagicMock()
-    connection = manager.__enter__.return_value
-    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: manager)
+    connection = MagicMock()
+    monkeypatch.setattr(
+        search_module._SearchConnection, "connect", lambda *args, **kwargs: connection
+    )
     search = SearchStore("unused", protector)
     eligible = MagicMock()
     eligible.fetchone.return_value = {"id": scope}
@@ -85,7 +86,7 @@ def test_busy_search_returns_before_opening_a_database_connection(
 ) -> None:
     search = SearchStore("unused", FieldProtector(secrets.token_bytes(32)))
     unexpected = MagicMock(side_effect=AssertionError("Undesired connection"))
-    monkeypatch.setattr(psycopg, "connect", unexpected)
+    monkeypatch.setattr(search_module._SearchConnection, "connect", unexpected)
     for _ in range(search_module.MAX_CONCURRENT_SEARCHES):
         assert search._slots.acquire(blocking=False)
     with pytest.raises(SearchTimedOut):
@@ -99,7 +100,7 @@ def test_failed_connection_returns_the_search_slot(
 ) -> None:
     search = SearchStore("unused", FieldProtector(secrets.token_bytes(32)))
     connect = MagicMock(side_effect=error)
-    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr(search_module._SearchConnection, "connect", connect)
     for _ in range(search_module.MAX_CONCURRENT_SEARCHES + 1):
         with pytest.raises(SearchTimedOut):
             search.render("synthetic", None, lambda results, _: results)

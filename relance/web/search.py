@@ -1,6 +1,7 @@
 """Owner search over derived text and one enabled conversation's encrypted messages."""
 
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from threading import BoundedSemaphore
 from time import monotonic
@@ -8,6 +9,7 @@ from typing import TypeVar
 from uuid import UUID
 
 import psycopg
+from psycopg.abc import PQGen
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
@@ -15,6 +17,7 @@ from relance.db.fields import FieldProtector
 MAX_TERM = 160
 MAX_RESULTS = 50
 MAX_MESSAGE_SCAN = 20_000
+MESSAGE_BATCH = 64
 MAX_SEARCH_BODY_BYTES = 262_144
 MAX_CONCURRENT_SEARCHES = 2
 SEARCH_SECONDS = 4
@@ -28,6 +31,27 @@ class SearchUnavailable(LookupError):
 
 class SearchTimedOut(RuntimeError):
     """The search cannot safely return results within its time budget."""
+
+
+class _SearchConnection(psycopg.Connection[DictRow]):
+    deadline: float
+
+    def wait[R](self, gen: PQGen[R], interval: float = 0.1, timeout: float | None = None) -> R:
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            gen.close()
+            self.close()
+            raise SearchTimedOut
+        try:
+            return super().wait(
+                gen,
+                interval=interval,
+                timeout=remaining if timeout is None else min(remaining, timeout),
+            )
+        except psycopg.OperationalError:
+            gen.close()
+            self.close()
+            raise SearchTimedOut from None
 
 
 def normalize(term: str) -> str:
@@ -90,16 +114,15 @@ class SearchStore:
             raise SearchTimedOut
         deadline = monotonic() + SEARCH_SECONDS
         try:
-            with psycopg.connect(
-                self._database_url,
-                row_factory=dict_row,
-                connect_timeout=3,
-                keepalives_idle=5,
-                keepalives_interval=2,
-                keepalives_count=2,
-                tcp_user_timeout=10_000,
-                options="-c statement_timeout=4000 -c idle_in_transaction_session_timeout=6000",
+            with closing(
+                _SearchConnection.connect(
+                    self._database_url,
+                    row_factory=dict_row,
+                    connect_timeout=3,
+                    options="-c statement_timeout=4000 -c idle_in_transaction_session_timeout=6000",
+                )
             ) as connection:
+                connection.deadline = deadline
                 connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
                 results, choices = self._find(connection, term, conversation, deadline)
                 _remaining_for_cpu(deadline)
@@ -254,7 +277,7 @@ class SearchStore:
             )
             while True:
                 _remaining(connection, deadline)
-                rows = cursor.fetchmany(64)
+                rows = cursor.fetchmany(MESSAGE_BATCH)
                 if not rows:
                     return found, limited
                 remaining = MAX_MESSAGE_SCAN - scanned
