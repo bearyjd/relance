@@ -1,25 +1,47 @@
+import asyncio
 import os
 import secrets
+from collections.abc import Iterator
 from uuid import UUID, uuid4
 
+import httpx2
 import psycopg
 import pytest
 from argon2 import PasswordHasher
+from psycopg import sql
 from psycopg.rows import DictRow, dict_row
+from sqlalchemy.engine import make_url
 
-from relance.crm.corrections import CorrectionStore, prune_stale_corrections
+from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.extraction.examples import CorrectionExample
-from relance.extraction.redactions import DerivedRedactions, SourceEvent
+from relance.extraction.queue import ExtractionQueue, collect_events
+from relance.extraction.reader import IngestReader
+from relance.ingest.app import create_app
 from relance.ingest.store import IngestStore
 from relance.web.auth import InactiveSession, Sessions
 
 
-def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() -> None:
-    url = os.environ["DATABASE_URL"]
-    migrate(url)
+@pytest.fixture
+def feedback_database() -> Iterator[str]:
+    original = os.environ["DATABASE_URL"]
+    database = f"relance_feedback_{uuid4().hex}"
+    with psycopg.connect(original, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        url = make_url(original).set(database=database).render_as_string(hide_password=False)
+        try:
+            migrate(url)
+            yield url
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+
+
+def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
+    feedback_database: str,
+) -> None:
+    url = feedback_database
     protector = FieldProtector(secrets.token_bytes(32))
     owner = UUID("00000000-0000-4000-8000-000000000001")
     ingest = IngestStore(url, protector, owner)
@@ -39,6 +61,17 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
         }
     )
     assert message is not None and context is not None
+    queue = ExtractionQueue(url)
+    token = secrets.token_hex(24)
+
+    async def collect() -> int:
+        transport = httpx2.ASGITransport(app=create_app(ingest, token))
+        reader = IngestReader("http://ingest", token, transport=transport)
+        try:
+            return await collect_events(queue, reader)
+        finally:
+            await reader.aclose()
+
     try:
         with psycopg.connect(url, row_factory=dict_row) as connection:
             row = connection.execute(
@@ -118,8 +151,11 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
             }
         )
         assert corrections.load(conversation) == []
+        assert ingest.disable(conversation)
+        assert asyncio.run(collect()) == 1
+        assert ingest.enable(sender, "direct", "Synthetic feedback") == conversation
         with psycopg.connect(url) as pruned:
-            prune_stale_corrections(pruned, conversation, context)
+            assert pruned.execute("SELECT count(*) FROM core.extraction_pending").fetchone() == (0,)
             assert pruned.execute(
                 "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (item,)
             ).fetchone() == (0,)
@@ -144,7 +180,7 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
             )
         with psycopg.connect(url) as detached:
             detached.execute("DELETE FROM crm.item_dependencies WHERE item_id = %s", (item,))
-        DerivedRedactions(url).apply(SourceEvent("message.erased", conversation, context))
+        assert asyncio.run(collect()) == 1
         with psycopg.connect(url) as redacted:
             assert redacted.execute(
                 "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (item,)

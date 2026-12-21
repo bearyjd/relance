@@ -76,22 +76,35 @@ class CorrectionStore:
         ).fetchone()
         if item is None:
             return False
-        latest = connection.execute(
+        capture = connection.execute(
             """
-            SELECT source.id AS message_id, source.body_enc, source.key_version
-              FROM crm.item_sources link JOIN ingest.messages source
+            WITH newest AS (
+                SELECT source.id FROM crm.item_sources link JOIN ingest.messages source
+                  ON source.id = link.message_id AND source.conversation_id = %s
+                 WHERE link.item_id = %s AND source.body_enc IS NOT NULL
+                 ORDER BY source.sent_ts_ms DESC, source.id LIMIT 1
+            )
+            SELECT link.message_id, source.edited_at, source.quote_author_key, source.quote_ts_ms,
+                   source.body_enc IS NOT NULL AS available,
+                   CASE WHEN source.id = (SELECT id FROM newest)
+                        THEN source.body_enc END AS excerpt,
+                   source.key_version
+              FROM crm.item_source_privacy link LEFT JOIN ingest.messages source
                 ON source.id = link.message_id AND source.conversation_id = %s
-             WHERE link.item_id = %s AND source.body_enc IS NOT NULL
-             ORDER BY source.sent_ts_ms DESC, source.id LIMIT 1
+             WHERE link.item_id = %s
+             ORDER BY link.message_id
             """,
-            (conversation, item["id"]),
-        ).fetchone()
+            (conversation, item["id"], conversation, item["id"]),
+        ).fetchall()
+        if not capture or any(not row["available"] for row in capture):
+            return False
+        latest = next((row for row in capture if row["excerpt"] is not None), None)
         if latest is None:
             return False
         excerpt = self._protector.reveal(
-            "message", latest["message_id"], latest["body_enc"], key_version=latest["key_version"]
-        )[:MAX_EXAMPLE_INPUT]
-        if not excerpt:
+            "message", latest["message_id"], latest["excerpt"], key_version=latest["key_version"]
+        )
+        if not 1 <= len(excerpt) <= MAX_EXAMPLE_INPUT:
             return False
         sample = CorrectionExample(
             action=action,
@@ -105,9 +118,7 @@ class CorrectionStore:
             INSERT INTO crm.corrections
               (id, action, item_id, conversation_id, identity_id, source_message_ids,
                input_enc, wrong_enc, right_enc, key_version)
-            SELECT %s, %s, %s, %s, %s,
-                   ARRAY(SELECT message_id FROM crm.item_source_privacy WHERE item_id = %s),
-                   %s, %s, %s, %s
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 row_id,
@@ -115,7 +126,7 @@ class CorrectionStore:
                 item["id"],
                 conversation,
                 item["identity_id"],
-                item["id"],
+                [row["message_id"] for row in capture],
                 self._protector.protect("correction_input", row_id, sample.excerpt),
                 self._protector.protect("correction_wrong", row_id, sample.previous),
                 self._protector.protect("correction_right", row_id, sample.corrected),
@@ -126,12 +137,17 @@ class CorrectionStore:
             """
             INSERT INTO crm.correction_sources
                 (correction_id, message_id, edited_at, quote_author_key, quote_ts_ms)
-            SELECT %s, source.id, source.edited_at, source.quote_author_key, source.quote_ts_ms
-              FROM crm.item_source_privacy link JOIN ingest.messages source
-                ON source.id = link.message_id AND source.conversation_id = %s
-             WHERE link.item_id = %s
+            SELECT %s, deps.message_id, deps.edited_at, deps.quote_author_key, deps.quote_ts_ms
+              FROM unnest(%s::uuid[], %s::timestamptz[], %s::text[], %s::bigint[])
+                   AS deps(message_id, edited_at, quote_author_key, quote_ts_ms)
             """,
-            (row_id, conversation, item["id"]),
+            (
+                row_id,
+                [row["message_id"] for row in capture],
+                [row["edited_at"] for row in capture],
+                [row["quote_author_key"] for row in capture],
+                [row["quote_ts_ms"] for row in capture],
+            ),
         )
         return True
 
@@ -155,15 +171,17 @@ class CorrectionStore:
                   JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
                  WHERE correction.conversation_id = %s AND conversation.enabled
                    AND NOT item.source_redacted AND cardinality(correction.source_message_ids) > 0
-                   AND EXISTS (
-                       SELECT 1 FROM crm.correction_sources WHERE correction_id = correction.id
+                   AND cardinality(correction.source_message_ids) = (
+                       SELECT count(*) FROM crm.correction_sources
+                        WHERE correction_id = correction.id
                    )
                    AND NOT EXISTS (
                       SELECT 1 FROM crm.correction_sources dependency
                       LEFT JOIN ingest.messages source ON source.id = dependency.message_id
                        AND source.conversation_id = conversation.id
                       WHERE dependency.correction_id = correction.id
-                        AND (source.body_enc IS NULL
+                        AND (NOT dependency.message_id = ANY(correction.source_message_ids)
+                             OR source.body_enc IS NULL
                              OR source.edited_at IS DISTINCT FROM dependency.edited_at
                              OR source.quote_author_key IS DISTINCT FROM dependency.quote_author_key
                              OR source.quote_ts_ms IS DISTINCT FROM dependency.quote_ts_ms)

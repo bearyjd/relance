@@ -536,10 +536,12 @@ class IngestStore:
     def events(self, after: int, limit: int) -> list[dict[str, Any]]:
         with self._connect() as connection:
             return connection.execute(
-                "SELECT e.seq, e.type, e.conversation_id, e.message_id, e.contact_id, e.created_at "
+                "SELECT e.seq, CASE WHEN e.type = 'message.edited' AND NOT c.enabled "
+                "THEN 'message.correction_invalidated' ELSE e.type END AS type, "
+                "e.conversation_id, e.message_id, e.contact_id, e.created_at "
                 "FROM ingest.events e JOIN ingest.conversations c ON c.id = e.conversation_id "
                 "WHERE e.seq > %s AND (c.enabled OR "
-                "e.type IN ('message.erased', 'message.quote_erased')) "
+                "e.type IN ('message.erased', 'message.quote_erased', 'message.edited')) "
                 "ORDER BY e.seq LIMIT %s",
                 (after, limit),
             ).fetchall()
