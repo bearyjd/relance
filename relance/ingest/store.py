@@ -544,7 +544,9 @@ class IngestStore:
                 (after, limit),
             ).fetchall()
 
-    def messages(self, conversation: UUID, limit: int) -> list[dict[str, Any]] | None:
+    def messages(
+        self, conversation: UUID, limit: int, *, only: UUID | None = None
+    ) -> list[dict[str, Any]] | None:
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT id FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
@@ -556,8 +558,9 @@ class IngestStore:
                 "SELECT id, from_me, author_key, sent_at, sent_ts_ms, kind, body_enc, key_version, "
                 "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds, edited_at "
                 "FROM ingest.messages WHERE conversation_id = %s "
+                "AND (%s::uuid IS NULL OR id = %s) "
                 "ORDER BY sent_ts_ms DESC, id DESC LIMIT %s",
-                (conversation, limit),
+                (conversation, only, only, limit),
             ).fetchall()
             for record in records:
                 blob = record.pop("body_enc")

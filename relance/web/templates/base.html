@@ -12,6 +12,7 @@
     {% if csrf %}
       <nav aria-label="Main">
         <a href="/">Conversations</a>
+        {% if items_enabled %}<a href="/items">Items</a>{% endif %}
         <a href="/settings">Settings</a>
         <form action="/logout" method="post">
           <input type="hidden" name="csrf" value="{{ csrf }}">

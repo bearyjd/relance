@@ -1,5 +1,6 @@
 """Relance item lifecycle and transactional event writes."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -7,7 +8,7 @@ from typing import Literal
 from uuid import UUID
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 
 Status = Literal["open", "snoozed", "done", "dismissed"]
 Actor = Literal["user", "pipeline", "system"]
@@ -116,17 +117,35 @@ class ItemStore:
         self._url = url
 
     def apply_owner_action(
-        self, conversation: UUID, ref: int, action: Action, *, until: datetime | None = None
+        self,
+        conversation: UUID,
+        ref: int,
+        action: Action,
+        *,
+        until: datetime | None = None,
+        transaction: psycopg.Connection[DictRow] | None = None,
     ) -> ItemState:
         rule = rule_for(action)
         if rule.actor != "user":
             raise InvalidTransition("An owner action must come from the owner action set")
-        with psycopg.connect(
-            self._url,
-            row_factory=dict_row,
-            connect_timeout=3,
-            options="-c statement_timeout=5000",
-        ) as connection:
+        context = (
+            nullcontext(transaction)
+            if transaction is not None
+            else psycopg.connect(
+                self._url,
+                row_factory=dict_row,
+                connect_timeout=3,
+                options="-c statement_timeout=5000",
+            )
+        )
+        with context as connection:
+            if transaction is not None:
+                enabled = connection.execute(
+                    "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
+                    (conversation,),
+                ).fetchone()
+                if enabled is None:
+                    raise ItemNotFound("No item matches this conversation and reference")
             row = connection.execute(
                 "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
                 "closed_at FROM crm.items WHERE conversation_id = %s AND ref = %s FOR UPDATE",
