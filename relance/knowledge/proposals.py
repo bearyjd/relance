@@ -1,5 +1,7 @@
 """Persist scoped knowledge candidates and the source versions reviewed by the model."""
 
+import asyncio
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -8,7 +10,9 @@ import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from relance.extraction.output import Knowledge, validate_output
-from relance.extraction.provider import ExtractionInput
+from relance.extraction.provider import LLMProvider
+from relance.extraction.reader import IngestReader
+from relance.extraction.window import Window, build_window
 
 Connection = psycopg.Connection[DictRow]
 
@@ -25,26 +29,36 @@ class StaleKnowledgeSources(RuntimeError):
     """The supplied knowledge request no longer matches current ingest state."""
 
 
-def propose(
+async def propose(
     url: str,
+    reader: IngestReader,
+    provider: LLMProvider,
     conversation: UUID,
-    request: ExtractionInput,
-    versions: dict[str, SourceRevision],
-    output: object,
+    fresh_ids: set[UUID],
+    *,
+    timezone: str,
 ) -> int:
-    """Validate a knowledge extraction response and apply it in one database transaction."""
-    proposals = validate_output(output, request, crm_enabled=False).knowledge
+    """Submit only a trusted scoped snapshot and commit the result for its original revisions."""
+    snapshot = await reader.snapshot(conversation, fresh_ids)
+    if snapshot is None or not snapshot.policy.knowledge_enabled:
+        return 0
+    # Knowledge staging uses no item summaries or examples until those sources can supply
+    # their own complete privacy lineage.
+    window = build_window(snapshot, fresh_ids, [], timezone=timezone)
+    output = await provider.extract(deepcopy(window.request))
+    proposals = validate_output(output, window.request, crm_enabled=False).knowledge
     if not proposals:
         return 0
-    messages = request["context"] + request["new"]
-    aliases = {row["mid"] for row in messages}
+    return await asyncio.to_thread(_commit, url, window, proposals)
+
+
+def _commit(url: str, window: Window, proposals: list[Knowledge]) -> int:
+    conversation = window.conversation_id
+    versions = {
+        alias: SourceRevision(src.message_id, src.edited_at, src.quote_author, src.quote_timestamp)
+        for alias, src in window.sources.items()
+    }
     by_id = {source.id: source for source in versions.values()}
-    if (
-        request["examples"]
-        or aliases != versions.keys()
-        or not 0 < len(by_id) == len(aliases) <= 50
-    ):
-        raise ValueError("Invalid knowledge source manifest")
     with psycopg.connect(
         url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
     ) as connection:
@@ -68,16 +82,24 @@ def propose(
         ):
             raise StaleKnowledgeSources("A knowledge extraction source changed")
         return sum(
-            stage(
-                connection, conversation, proposal, [versions[alias] for alias in proposal.sources]
+            _stage(
+                connection,
+                conversation,
+                proposal,
+                [versions[alias] for alias in proposal.sources],
+                list(by_id.values()),
             )
             for proposal in proposals
             if proposal.subject.strip() and proposal.text.strip()
         )
 
 
-def stage(
-    connection: Connection, conversation: UUID, proposal: Knowledge, sources: list[SourceRevision]
+def _stage(
+    connection: Connection,
+    conversation: UUID,
+    proposal: Knowledge,
+    sources: list[SourceRevision],
+    dependencies: list[SourceRevision],
 ) -> bool:
     """Store a checked proposal while the caller holds the enabled conversation lock."""
     subject, body = proposal.subject.strip(), proposal.text.strip()
@@ -87,31 +109,41 @@ def stage(
     existing = connection.execute(
         """
         SELECT existing.id, existing.status FROM knowledge.candidates existing
-         WHERE existing.conversation_id = %s AND existing.kind = %s AND existing.subject = %s
-           AND existing.body = %s AND NOT existing.source_redacted
-           AND EXISTS (
-               SELECT 1 FROM knowledge.candidate_sources link
-                WHERE link.candidate_id = existing.id AND link.message_id = ANY(%s)
+         WHERE existing.conversation_id = %s AND existing.kind = %s AND NOT existing.source_redacted
+           AND (
+             (existing.status = 'rejected'
+               AND existing.decided_at > clock_timestamp() - interval '30 days'
+               AND ((existing.original_subject = %s AND existing.original_body = %s)
+                    OR (existing.subject = %s AND existing.body = %s)))
+             OR (existing.status IN ('pending', 'approved')
+               AND existing.original_subject IS NOT NULL
+               AND existing.subject = %s
+               AND existing.body = %s AND EXISTS (
+                 SELECT 1 FROM knowledge.candidate_sources link
+                  WHERE link.candidate_id = existing.id AND link.message_id = ANY(%s)
+               ))
            )
          ORDER BY existing.created_at, existing.id LIMIT 1 FOR UPDATE OF existing
         """,
-        (conversation, proposal.kind, subject, body, ids),
+        (conversation, proposal.kind, subject, body, subject, body, subject, body, ids),
     ).fetchone()
     if existing is not None:
         if existing["status"] != "pending":
             return False
-        return _refresh(connection, existing["id"], sources)
+        return _refresh(connection, existing["id"], sources, dependencies)
     created = connection.execute(
         """
-        INSERT INTO knowledge.candidates (kind, conversation_id, subject, body, confidence)
-        VALUES (%s, %s, %s, %s, %s) RETURNING id
+        INSERT INTO knowledge.candidates
+            (kind, conversation_id, subject, body, confidence, original_subject, original_body)
+        VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
         """,
-        (proposal.kind, conversation, subject, body, proposal.confidence),
+        (proposal.kind, conversation, subject, body, proposal.confidence, subject, body),
     ).fetchone()
     if created is None:
         raise RuntimeError("Could not insert the knowledge candidate")
     candidate = created["id"]
     _save_sources(connection, candidate, sources)
+    _save_dependencies(connection, candidate, dependencies)
     connection.execute(
         "INSERT INTO knowledge.candidate_events "
         "(candidate_id, actor, event, from_status, to_status) "
@@ -121,7 +153,12 @@ def stage(
     return True
 
 
-def _refresh(connection: Connection, candidate: UUID, sources: list[SourceRevision]) -> bool:
+def _refresh(
+    connection: Connection,
+    candidate: UUID,
+    sources: list[SourceRevision],
+    dependencies: list[SourceRevision],
+) -> bool:
     linked = connection.execute(
         "SELECT message_id AS id, source_edited_at AS edited_at, "
         "source_quote_author_key AS quote_author_key, source_quote_ts_ms AS quote_ts_ms "
@@ -132,8 +169,10 @@ def _refresh(connection: Connection, candidate: UUID, sources: list[SourceRevisi
         "SELECT count(*) AS count FROM knowledge.candidate_sources WHERE candidate_id = %s",
         (candidate,),
     ).fetchone()
+    added = _save_dependencies(connection, candidate, dependencies)
     if (
-        total is not None
+        not added
+        and total is not None
         and total["count"] == len(sources)
         and {SourceRevision(**row) for row in linked} == set(sources)
     ):
@@ -173,3 +212,26 @@ def _save_sources(connection: Connection, candidate: UUID, sources: list[SourceR
                 for source in sources
             ],
         )
+
+
+def _save_dependencies(
+    connection: Connection, candidate: UUID, dependencies: list[SourceRevision]
+) -> int:
+    return connection.execute(
+        """
+        INSERT INTO knowledge.candidate_dependencies
+            (candidate_id, message_id, source_version_set, source_edited_at,
+             source_quote_author_key, source_quote_ts_ms)
+        SELECT %s, dep.message_id, true, dep.edited_at, dep.quote_author, dep.quote_at
+          FROM unnest(%s::uuid[], %s::timestamptz[], %s::text[], %s::bigint[])
+               AS dep(message_id, edited_at, quote_author, quote_at)
+        ON CONFLICT (candidate_id, message_id) DO NOTHING
+        """,
+        (
+            candidate,
+            [d.id for d in dependencies],
+            [d.edited_at for d in dependencies],
+            [d.quote_author_key for d in dependencies],
+            [d.quote_ts_ms for d in dependencies],
+        ),
+    ).rowcount

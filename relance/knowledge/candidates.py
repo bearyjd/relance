@@ -141,10 +141,18 @@ class CandidateStore:
                 self._verify_sources(connection, conversation, candidate)
             connection.execute(
                 "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
-                "updated_at = clock_timestamp(), revision = revision + 1, "
-                "decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN now() ELSE NULL END "
+                "updated_at = %s, revision = revision + 1, "
+                "decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN %s ELSE NULL END "
                 "WHERE id = %s",
-                (content.subject, content.body, status, status, candidate),
+                (
+                    content.subject,
+                    content.body,
+                    status,
+                    stamp["checked_at"],
+                    status,
+                    stamp["checked_at"],
+                    candidate,
+                ),
             )
             connection.execute(
                 "INSERT INTO knowledge.candidate_events "
@@ -175,7 +183,8 @@ class CandidateStore:
         connection: psycopg.Connection[DictRow], conversation: UUID, candidate: UUID
     ) -> None:
         total = connection.execute(
-            "SELECT count(*) AS linked FROM knowledge.candidate_sources WHERE candidate_id = %s",
+            "SELECT count(*) AS linked FROM knowledge.candidate_source_privacy "
+            "WHERE candidate_id = %s",
             (candidate,),
         ).fetchone()
         if total is None or not total["linked"]:
@@ -183,7 +192,7 @@ class CandidateStore:
         available = connection.execute(
             """
             SELECT source.id
-              FROM knowledge.candidate_sources link
+              FROM knowledge.candidate_dependencies link
               JOIN ingest.messages source ON source.id = link.message_id
                AND source.conversation_id = %s AND source.body_enc IS NOT NULL
              WHERE link.candidate_id = %s AND link.source_version_set
@@ -210,16 +219,15 @@ class CandidateStore:
                      WHERE NOT source_redacted AND (
                           (status = 'pending' AND updated_at <= now() - interval '30 days')
                        OR (status = 'rejected' AND decided_at <= now() - interval '30 days'
-                          AND body <> '')
+                          AND (subject <> '' OR body <> '' OR original_subject IS NOT NULL
+                               OR original_body IS NOT NULL))
                      )
                      ORDER BY updated_at, id LIMIT %s FOR UPDATE SKIP LOCKED
                 ), expired AS (
                     UPDATE knowledge.candidates candidate
                        SET status = CASE WHEN due.status = 'pending'
                                          THEN 'expired' ELSE 'rejected' END,
-                           subject = CASE WHEN due.status = 'rejected'
-                                          THEN '' ELSE candidate.subject END,
-                           body = CASE WHEN due.status = 'rejected' THEN '' ELSE candidate.body END,
+                           subject = '', body = '', original_subject = NULL, original_body = NULL,
                            updated_at = now(), revision = revision + 1
                       FROM due WHERE candidate.id = due.id
                     RETURNING candidate.id, due.status AS previous, candidate.status

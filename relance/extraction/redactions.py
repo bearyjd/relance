@@ -87,13 +87,15 @@ class DerivedRedactions:
             WITH found AS MATERIALIZED (
                 SELECT candidate.id, candidate.status
                   FROM knowledge.candidates candidate
-                  JOIN knowledge.candidate_source_privacy source ON source.candidate_id = candidate.id
+                  JOIN knowledge.candidate_source_privacy source
+                         ON source.candidate_id = candidate.id
                  WHERE candidate.conversation_id = %s AND source.message_id = %s
                    AND NOT candidate.source_redacted
                  ORDER BY candidate.id FOR UPDATE OF candidate
             ), changed AS (
                 UPDATE knowledge.candidates candidate
-                   SET subject = %s, body = '', source_redacted = true, updated_at = now(),
+                   SET subject = %s, body = '', original_subject = NULL, original_body = NULL,
+                       source_redacted = true, updated_at = now(),
                        revision = candidate.revision + 1,
                        status = CASE WHEN found.status IN ('pending', 'approved')
                                      THEN 'retracted' ELSE found.status END,
@@ -117,7 +119,8 @@ class DerivedRedactions:
                    AND note.conversation_id = %s
                    AND EXISTS (
                        SELECT 1 FROM knowledge.candidates candidate
-                       JOIN knowledge.candidate_source_privacy source ON source.candidate_id = candidate.id
+                       JOIN knowledge.candidate_source_privacy source
+                         ON source.candidate_id = candidate.id
                         WHERE candidate.id = note.candidate_id AND candidate.conversation_id = %s
                           AND source.message_id = %s
                    )

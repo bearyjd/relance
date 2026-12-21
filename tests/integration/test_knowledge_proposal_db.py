@@ -1,76 +1,120 @@
 import asyncio
 import os
 import secrets
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+import httpx2
 import psycopg
 import pytest
-from psycopg.rows import dict_row
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.extraction.fake import FakeLLM
-from relance.extraction.pipeline import ExtractionPipeline
 from relance.extraction.provider import ExtractionInput
+from relance.extraction.queue import ExtractionQueue, collect_events
+from relance.extraction.reader import IngestReader
+from relance.ingest.app import create_app
 from relance.ingest.store import IngestStore
-from relance.knowledge.candidates import Action, CandidateStore, InvalidDecision
-from relance.knowledge.proposals import SourceRevision, propose
+from relance.knowledge.candidates import Action, CandidateStore, CandidateText
+from relance.knowledge.proposals import StaleKnowledgeSources, propose
 
 
-def test_fake_extraction_refreshes_legacy_candidates_and_records_approvable_versions() -> None:
+def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies() -> None:
     url = os.environ["DATABASE_URL"]
     migrate(url)
     ingest = IngestStore(
-        url,
-        FieldProtector(secrets.token_bytes(32)),
-        UUID("00000000-0000-4000-8000-000000000001"),
+        url, FieldProtector(secrets.token_bytes(32)), UUID("00000000-0000-4000-8000-000000000001")
     )
     sender = str(uuid4())
     scope = ingest.enable(sender, "direct", "Synthetic extraction review", knowledge=True)
     body = "We decided to use the synthetic fixture"
-    sent = 1760000000000
+    sent = int(datetime.now(UTC).timestamp() * 1000) - 10_000
+    context = ingest.ingest(
+        {"sourceUuid": sender, "dataMessage": {"timestamp": sent - 1, "message": "Earlier fixture"}}
+    )
     source = ingest.ingest(
         {"sourceUuid": sender, "dataMessage": {"timestamp": sent, "message": body}}
     )
-    candidate = uuid4()
-    assert source is not None
-    request: ExtractionInput = {
-        "now": "2026-02-03T10:00:00+00:00",
-        "timezone": "UTC",
-        "conversation": {"type": "direct", "knowledge": True},
-        "participants": ["me", "p1"],
-        "open_items": [],
-        "examples": [],
-        "context": [],
-        "new": [{"mid": "m1", "from": "p1", "ts": "2026-02-03T10:00:00+00:00", "text": body}],
-    }
-    evidence = {"m1": SourceRevision(source, None, None, None)}
-    result = asyncio.run(ExtractionPipeline(FakeLLM()).extract(request)).model_dump()
-    decisions = CandidateStore(url)
-    try:
-        with psycopg.connect(url) as connection:
-            row = connection.execute(
-                "INSERT INTO knowledge.candidates "
-                "(id, kind, conversation_id, subject, body, confidence) "
-                "VALUES (%s, 'decision', %s, 'Conversation', %s, 0.9) RETURNING ref",
-                (candidate, scope, body),
-            ).fetchone()
-            assert row is not None
-            ref = row[0]
-            connection.execute(
-                "INSERT INTO knowledge.candidate_sources VALUES (%s, %s)", (candidate, source)
+    assert source is not None and context is not None
+    token = secrets.token_hex(24)
+    transport = httpx2.ASGITransport(app=create_app(ingest, token))
+
+    class EditingProvider:
+        async def extract(self, request: ExtractionInput) -> object:
+            assert request["context"][0]["text"] == "Earlier fixture"
+            ingest.ingest(
+                {
+                    "sourceUuid": sender,
+                    "editMessage": {
+                        "targetSentTimestamp": sent - 1,
+                        "dataMessage": {"timestamp": sent + 2, "message": "Changed fixture"},
+                    },
+                }
             )
-        assert propose(url, scope, request, evidence, result) == 1
-        assert propose(url, scope, request, evidence, result) == 0
-        with pytest.raises(InvalidDecision, match="changed since"):
-            decisions.decide(scope, ref, Action.APPROVE, expected_revision=1)
-        with psycopg.connect(url, row_factory=dict_row) as connection:
-            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            with pytest.raises(InvalidDecision, match="read committed"):
-                decisions.decide(
-                    scope, ref, Action.APPROVE, expected_revision=2, transaction=connection
-                )
-        assert decisions.decide(scope, ref, Action.APPROVE, expected_revision=2).note is not None
+            return await FakeLLM().extract(request)
+
+    async def exercise() -> None:
+        reader = IngestReader("http://ingest", token, transport=transport)
+        try:
+            with pytest.raises(StaleKnowledgeSources, match="source changed"):
+                await propose(url, reader, EditingProvider(), scope, {source}, timezone="UTC")
+            assert await propose(url, reader, FakeLLM(), scope, {source}, timezone="UTC") == 1
+            assert await propose(url, reader, FakeLLM(), scope, {source}, timezone="UTC") == 0
+            with psycopg.connect(url) as connection:
+                row = connection.execute(
+                    "SELECT id, ref FROM knowledge.candidates WHERE conversation_id = %s", (scope,)
+                ).fetchone()
+                assert row is not None
+                candidate, ref = row
+                assert set(
+                    connection.execute(
+                        "SELECT message_id FROM knowledge.candidate_dependencies "
+                        "WHERE candidate_id = %s",
+                        (candidate,),
+                    ).fetchall()
+                ) == {(source,), (context,)}
+            reviews = CandidateStore(url)
+            reviews.decide(
+                scope,
+                ref,
+                Action.EDIT,
+                expected_revision=1,
+                text=CandidateText("Edited fixture", "Owner revised the wording"),
+            )
+            reviews.decide(scope, ref, Action.REJECT, expected_revision=2)
+            replay = ingest.ingest(
+                {"sourceUuid": sender, "dataMessage": {"timestamp": sent + 20, "message": body}}
+            )
+            assert replay is not None and replay != source
+            assert await propose(url, reader, FakeLLM(), scope, {replay}, timezone="UTC") == 0
+            reviews.decide(scope, ref, Action.UNDO, expected_revision=3)
+            approved = reviews.decide(scope, ref, Action.APPROVE, expected_revision=4)
+            assert approved.note is not None
+            ingest.ingest(
+                {
+                    "sourceUuid": sender,
+                    "dataMessage": {
+                        "timestamp": sent + 3,
+                        "remoteDelete": {"timestamp": sent + 3, "targetTimestamp": sent - 1},
+                    },
+                }
+            )
+            await collect_events(ExtractionQueue(url), reader)
+            with psycopg.connect(url) as connection:
+                assert connection.execute(
+                    "SELECT status, original_body FROM knowledge.candidates WHERE id = %s",
+                    (candidate,),
+                ).fetchone() == ("retracted", None)
+                assert connection.execute(
+                    "SELECT body, source_redacted FROM knowledge.notes WHERE id = %s",
+                    (approved.note,),
+                ).fetchone() == ("", True)
+        finally:
+            await reader.aclose()
+
+    try:
+        asyncio.run(exercise())
     finally:
         with psycopg.connect(url) as connection:
             connection.execute(

@@ -339,6 +339,8 @@ def test_lease_upgrade_preserves_queued_retry_state(empty_database: str) -> None
             "FROM core.extraction_pending WHERE message_id = %s AND conversation_id = %s",
             (message_id, conversation),
         ).fetchone() == (NOW, future, 3, None, None)
+
+
 def test_candidate_migration_reconciles_a_previously_redacted_note(empty_database: str) -> None:
     migrate_to(empty_database, "0006")
     candidate, conversation, note = uuid4(), uuid4(), uuid4()

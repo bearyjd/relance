@@ -10,6 +10,8 @@ def upgrade() -> None:
     op.execute("""
         ALTER TABLE knowledge.candidates
             ADD COLUMN updated_at timestamptz,
+            ADD COLUMN original_subject text,
+            ADD COLUMN original_body text,
             ADD COLUMN revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0)
     """)
     op.execute("UPDATE knowledge.candidates SET updated_at = COALESCE(decided_at, created_at)")
@@ -35,6 +37,13 @@ def upgrade() -> None:
 
     op.execute("""
         ALTER TABLE knowledge.candidate_sources
+            ADD COLUMN source_version_set boolean NOT NULL DEFAULT false,
+            ADD COLUMN source_edited_at timestamptz,
+            ADD COLUMN source_quote_author_key text,
+            ADD COLUMN source_quote_ts_ms bigint
+    """)
+    op.execute("""
+        ALTER TABLE knowledge.candidate_dependencies
             ADD COLUMN source_version_set boolean NOT NULL DEFAULT false,
             ADD COLUMN source_edited_at timestamptz,
             ADD COLUMN source_quote_author_key text,

@@ -49,6 +49,11 @@ def test_knowledge_approval_is_scoped_and_retraction_is_idempotent() -> None:
             "VALUES (%s, %s, true)",
             (candidate, source),
         )
+        connection.execute(
+            "INSERT INTO knowledge.candidate_dependencies "
+            "(candidate_id, message_id, source_version_set) VALUES (%s, %s, true)",
+            (candidate, source),
+        )
         expired = connection.execute(
             "INSERT INTO knowledge.candidates "
             "(id, kind, conversation_id, subject, body, confidence, updated_at) "
