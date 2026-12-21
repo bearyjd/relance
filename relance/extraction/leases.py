@@ -1,12 +1,10 @@
-"""Claim body-free extraction jobs and settle changes with their work."""
+"""Claim body-free extraction jobs and persist retries or releases."""
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import psycopg
-from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 
 from .schedule import MAX_BATCH, eligible_at, retry_at
@@ -53,13 +51,10 @@ class Leases:
         return row["stamp"]
 
     @staticmethod
-    def _enabled(connection: Connection, conversation: UUID, *, exclusive: bool = False) -> bool:
-        mode = sql.SQL("UPDATE") if exclusive else sql.SQL("SHARE")
+    def _enabled(connection: Connection, conversation: UUID) -> bool:
         return (
             connection.execute(
-                sql.SQL(
-                    "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR {}"
-                ).format(mode),
+                "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
                 (conversation,),
             ).fetchone()
             is not None
@@ -84,14 +79,15 @@ class Leases:
             ).fetchall()
             if not rows:
                 return None
-            activity = max(
-                (row["last_activity_at"] for row in rows if row["last_activity_at"] is not None),
-                default=None,
-            )
-            if activity is not None and now < eligible_at(
-                count=len(rows), last_event=activity, priority=priority
+            activity = [
+                row["last_activity_at"] for row in rows if row["last_activity_at"] is not None
+            ]
+            if activity and now < eligible_at(
+                count=len(activity), last_event=max(activity), priority=priority
             ):
-                return None
+                rows = [row for row in rows if row["last_activity_at"] is None]
+                if not rows:
+                    return None
             lease_id = uuid4()
             deadline = now + timedelta(seconds=LEASE_SECONDS)
             jobs = tuple(Work(row["message_id"], row["event_seq"]) for row in rows)
@@ -102,22 +98,11 @@ class Leases:
             )
             return Lease(lease_id, conversation, jobs, deadline)
 
-    def settle(self, lease: Lease, apply: Callable[[Connection], object]) -> bool:
-        """Commit scoped derivatives and acknowledge the matched jobs in the same transaction."""
+    def release(self, lease: Lease) -> bool:
+        """Release a lease without acknowledging or removing any extraction work."""
         with self._connect() as connection:
             self._locked_time(connection)
-            if not self._enabled(connection, lease.conversation, exclusive=True):
-                self._release(connection, lease)
-                return False
-            if not self._current_rows(connection, lease):
-                self._release(connection, lease)
-                return False
-            apply(connection)
-            connection.execute(
-                "DELETE FROM core.extraction_pending WHERE lease_id = %s AND conversation_id = %s",
-                (lease.id, lease.conversation),
-            )
-            return True
+            return self._release(connection, lease)
 
     def defer(self, lease: Lease) -> bool:
         """Persist a capped retry delay after a transient provider error."""
@@ -127,13 +112,26 @@ class Leases:
             if not rows:
                 self._release(connection, lease)
                 return False
-            for row in rows:
-                attempts = min(row["attempts"] + 1, 2**31 - 1)
-                connection.execute(
-                    "UPDATE core.extraction_pending SET attempts = %s, ready_at = %s, "
-                    "lease_id = NULL, lease_until = NULL WHERE lease_id = %s AND message_id = %s",
-                    (attempts, retry_at(now=now, failures=attempts), lease.id, row["message_id"]),
-                )
+            attempts = [min(row["attempts"] + 1, 2**31 - 1) for row in rows]
+            ready = [retry_at(now=now, failures=count) for count in attempts]
+            connection.execute(
+                """
+                UPDATE core.extraction_pending job
+                   SET attempts = retries.attempts, ready_at = retries.ready_at,
+                       lease_id = NULL, lease_until = NULL
+                  FROM unnest(%s::uuid[], %s::integer[], %s::timestamptz[])
+                       AS retries(message_id, attempts, ready_at)
+                 WHERE job.lease_id = %s AND job.conversation_id = %s
+                   AND job.message_id = retries.message_id
+                """,
+                (
+                    [row["message_id"] for row in rows],
+                    attempts,
+                    ready,
+                    lease.id,
+                    lease.conversation,
+                ),
+            )
             return True
 
     @staticmethod
@@ -148,9 +146,10 @@ class Leases:
         return rows if actual == lease.jobs else []
 
     @staticmethod
-    def _release(connection: Connection, lease: Lease) -> None:
-        connection.execute(
+    def _release(connection: Connection, lease: Lease) -> bool:
+        released = connection.execute(
             "UPDATE core.extraction_pending SET lease_id = NULL, lease_until = NULL "
             "WHERE lease_id = %s AND conversation_id = %s",
             (lease.id, lease.conversation),
         )
+        return released.rowcount > 0

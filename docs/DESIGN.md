@@ -140,6 +140,10 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   pending work without leaving a second message or conversation identifier in the queue. Ingest's
   existing event order and tombstones prevent later edits of a remotely erased message.
   Any future contact or conversation purge must clear remaining pending jobs and derived rows.
+  Claims carry only message identifiers and sequence numbers. A source change invalidates the
+  entire batch lease. Releases and transient-failure retries leave the pending work intact.
+  A writer can acknowledge work only once it verifies the full input provenance and can commit
+  its derivatives and acknowledgement together. This deployment has no acknowledgement path yet.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
 - **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
