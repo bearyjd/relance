@@ -3,13 +3,17 @@ import secrets
 from uuid import UUID, uuid4
 
 import psycopg
-from psycopg.rows import dict_row
+import pytest
+from argon2 import PasswordHasher
+from psycopg.rows import DictRow, dict_row
 
 from relance.crm.corrections import CorrectionStore
+from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.extraction.examples import CorrectionExample
 from relance.ingest.store import IngestStore
+from relance.web.auth import InactiveSession, Sessions
 
 
 def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() -> None:
@@ -56,6 +60,39 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
                 corrected="Synthetic answer",
             )
         ]
+        sessions = Sessions(url, PasswordHasher().hash(secrets.token_urlsafe(20)))
+        session = sessions.create()
+        digest = sessions._digest(b"session", session)
+
+        def expire_during_write(connection: psycopg.Connection[DictRow]) -> None:
+            ItemStore(url).apply_owner_action(
+                conversation, ref, Action.DONE, transaction=connection
+            )
+            assert corrections.record(connection, conversation, ref, "done", "Synthetic completion")
+            connection.execute(
+                "UPDATE core.web_sessions SET expires_at = clock_timestamp() - interval '1 second' "
+                "WHERE token_sha256 = %s",
+                (digest,),
+            )
+
+        try:
+            with pytest.raises(InactiveSession):
+                sessions.authorized_write(session, expire_during_write)
+            with psycopg.connect(url) as verified:
+                assert verified.execute(
+                    "SELECT status FROM crm.items WHERE id = %s", (item,)
+                ).fetchone() == ("open",)
+                assert verified.execute(
+                    "SELECT count(*) FROM crm.item_events WHERE item_id = %s", (item,)
+                ).fetchone() == (0,)
+                assert verified.execute(
+                    "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (item,)
+                ).fetchone() == (1,)
+        finally:
+            with psycopg.connect(url) as verified:
+                verified.execute(
+                    "DELETE FROM core.web_sessions WHERE token_sha256 = %s", (digest,)
+                )
         assert corrections.load(elsewhere) == []
         assert ingest.disable(conversation)
         assert corrections.load(conversation) == []
@@ -71,12 +108,12 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
         )
         assert corrections.load(conversation) == []
     finally:
-        with psycopg.connect(url) as connection:
-            connection.execute("DELETE FROM crm.items WHERE id = %s", (item,))
-            connection.execute(
+        with psycopg.connect(url) as verified:
+            verified.execute("DELETE FROM crm.items WHERE id = %s", (item,))
+            verified.execute(
                 "DELETE FROM ingest.events WHERE conversation_id = ANY(%s)",
                 ([conversation, elsewhere],),
             )
-            connection.execute(
+            verified.execute(
                 "DELETE FROM ingest.conversations WHERE id = ANY(%s)", ([conversation, elsewhere],)
             )
