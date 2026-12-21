@@ -25,21 +25,22 @@ def test_dedupe_uses_scope_kind_counterparty_and_stable_overlap_ordering() -> No
     assert choose(proposal, items[1:4]) == Dedupe("insert")
 
 
-def test_confirmed_alias_never_revives_a_closed_or_redacted_item() -> None:
+def test_closed_or_redacted_refs_only_suppress_prior_evidence() -> None:
     earlier = frozenset({EARLIER})
     fresh = frozenset({FRESH})
     known = Existing(CONVERSATION, 9, "ask", CONTACT, "open", earlier)
     assert choose(Proposal(CONVERSATION, "ask", CONTACT, fresh, 9), [known]) == Dedupe("merge", 9)
     closed = Existing(CONVERSATION, 9, "ask", CONTACT, "done", earlier)
-    assert choose(Proposal(CONVERSATION, "ask", CONTACT, fresh, 9), [closed]) == Dedupe("ignore", 9)
+    assert choose(Proposal(CONVERSATION, "ask", CONTACT, fresh, 9), [closed]) == Dedupe("insert")
+    assert choose(Proposal(CONVERSATION, "ask", CONTACT, earlier, 9), [closed]) == Dedupe(
+        "ignore", 9
+    )
     dismissed = Existing(CONVERSATION, 10, "ask", CONTACT, "dismissed", earlier)
     assert choose(Proposal(CONVERSATION, "ask", CONTACT, earlier), [dismissed]) == Dedupe(
         "ignore", 10
     )
     redacted = Existing(CONVERSATION, 11, "ask", CONTACT, "open", earlier, source_redacted=True)
-    assert choose(Proposal(CONVERSATION, "ask", CONTACT, fresh, 11), [redacted]) == Dedupe(
-        "ignore", 11
-    )
+    assert choose(Proposal(CONVERSATION, "ask", CONTACT, fresh, 11), [redacted]) == Dedupe("insert")
     assert choose(Proposal(CONVERSATION, "ask", CONTACT, fresh), [dismissed]) == Dedupe("insert")
     with pytest.raises(ValueError):
         choose(Proposal(CONVERSATION, "ask", CONTACT, frozenset()), [])

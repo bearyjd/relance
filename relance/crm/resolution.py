@@ -40,8 +40,7 @@ def decide(window: ResolutionEvidence, proposal: Resolution, item: Obligation) -
         return None
     if not window.authors.keys() >= set(proposal.sources):
         return None
-    evidence = window.new_sources.intersection(proposal.sources)
-    if not evidence:
+    if not window.new_sources.intersection(proposal.sources):
         return None
 
     if proposal.outcome == "withdrawn":
@@ -59,7 +58,7 @@ def decide(window: ResolutionEvidence, proposal: Resolution, item: Obligation) -
     else:
         actor = None  # The owner owes asks, questions, and commitments.
 
-    if any(window.authors[source] != actor for source in evidence):
+    if any(window.authors[source] != actor for source in proposal.sources):
         return None
     if proposal.confidence < 0.8:
         return "maybe_done"

@@ -14,7 +14,7 @@ CONVERSATION, CONTACT, OTHER = uuid4(), uuid4(), uuid4()
 def inputs() -> ResolutionEvidence:
     return ResolutionEvidence(
         CONVERSATION,
-        {"m1": None, "m2": None, "m3": CONTACT, "m4": OTHER},
+        {"m1": None, "m2": None, "m3": CONTACT, "m4": OTHER, "m5": OTHER},
         frozenset({"m2", "m3", "m4"}),
         {1: 10},
     )
@@ -23,7 +23,7 @@ def inputs() -> ResolutionEvidence:
 def test_strangers_and_old_owner_text_cannot_close_an_owner_obligation() -> None:
     window = inputs()
     item = Obligation(CONVERSATION, 10, "open", "ask", CONTACT)
-    for evidence in (["m4"], ["m1"], ["m1", "m4"], ["m2", "m4"], ["invented"]):
+    for evidence in (["m4"], ["m1"], ["m1", "m4"], ["m2", "m4"], ["m2", "m5"], ["invented"]):
         proposal = Resolution(ref=1, outcome="done", sources=evidence, confidence=1)
         assert decide(window, proposal, item) is None
     proposal = Resolution(ref=1, outcome="done", sources=["m2"], confidence=0.8)

@@ -49,7 +49,7 @@ def choose(proposal: Proposal, items: list[Existing]) -> Dedupe:
         explicit = item.ref == proposal.same_as_ref
         overlap = len(item.sources & proposal.sources)
         if item.status in {"done", "dismissed"} or item.source_redacted:
-            if explicit or proposal.sources <= item.sources:
+            if proposal.sources <= item.sources:
                 blocked.append(item.ref)
             continue
         if explicit:
