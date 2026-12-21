@@ -1,0 +1,11 @@
+Reviewed commit `906cc6a3f1d58e4c224efe4faa124f37c0602788` against the supplied Relance design and checklist. The findings concern the browser slice. The extraction writer is undeployed, and prompt-text binding and source dependency tracking remain prerequisites for its deployment.
+
+1. **Medium · `relance/crm/items.py:153` · Owner actions can accept stale source evidence.** The browser masks a deleted or missing source directly from ingest state, but the submitted revision covers only `crm.items.updated_at`. An ingest edit or remote deletion can change what the owner would see on a fresh review while the item revision remains unchanged. An action from the earlier page can then commit against superseded evidence. Bind the review revision to the item and its cited evidence, and validate both in the authorized write transaction. Return `409` when either has changed.
+
+2. **Low · `relance/ingest/store.py:558` · An existing direct citation can still resolve after remote erasure.** The CRM list removes the citation, but the single-message lookup still selects the erased row by UUID. A previously issued link can therefore continue to disclose the tombstone’s existence and message metadata. Apply the citation visibility rule to the direct lookup and return a generic `404` for remotely erased sources. The conversation history can retain its separate tombstone behavior.
+
+3. **Low · `relance/deploy.py:104` · The web role can write lifecycle events outside the owner transition rules.** The unrestricted event insert and direct lifecycle-column updates let a connection using that role write inconsistent item and event state without the checks in `ItemStore`. Restrict the role to a narrowly scoped database operation that validates the enabled conversation, item revision, and owner transition and writes the corresponding event atomically.
+
+4. **Low · `tests/unit/test_item_browser.py:111` · Session revocation at the write boundary is unverified.** The route test makes a mock raise `InactiveSession`, and the database test invokes `ItemStore` directly. Those tests would still pass if the real session helper checked the session outside the transaction that commits the item and event writes. Add database-backed coverage for revocation at that boundary and assert that a rejected write leaves both tables unchanged.
+
+VERDICT: pass

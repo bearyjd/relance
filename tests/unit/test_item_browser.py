@@ -23,6 +23,7 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
     csrf = "fixture-csrf"
     shown_at = datetime(2026, 2, 3, tzinfo=UTC)
     version = shown_at.isoformat()
+    evidence = "0" * 64
     sessions.active.side_effect = lambda value: value == token
     sessions.csrf.return_value = csrf
     sessions.authorized_write.side_effect = lambda token, write: write(txn)
@@ -32,6 +33,7 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
             "kind": "ask",
             "status": "open",
             "updated_at": shown_at,
+            "source_revision": evidence,
             "summary": "<synthetic item>",
             "confidence": 0.9,
             "title": "Fixture",
@@ -55,7 +57,8 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
         assert client.get(source_url).status_code == 303
         assert (
             client.post(
-                action_url, data={"version": version, "action": "done", "csrf": csrf}
+                action_url,
+                data={"version": version, "evidence": evidence, "action": "done", "csrf": csrf},
             ).status_code
             == 401
         )
@@ -73,42 +76,59 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
         assert client.get(source_url).status_code == 404
         assert (
             client.post(
-                action_url, data={"version": version, "action": "done", "csrf": "wrong"}
+                action_url,
+                data={"version": version, "evidence": evidence, "action": "done", "csrf": "wrong"},
             ).status_code
             == 403
         )
         assert (
             client.post(
-                action_url, data={"version": version, "action": "auto_done", "csrf": csrf}
+                action_url,
+                data={
+                    "version": version,
+                    "evidence": evidence,
+                    "action": "auto_done",
+                    "csrf": csrf,
+                },
             ).status_code
             == 422
         )
         items.apply_owner_action.assert_not_called()
         completed = client.post(
-            action_url, data={"version": version, "action": "done", "csrf": csrf}
+            action_url,
+            data={"version": version, "evidence": evidence, "action": "done", "csrf": csrf},
         )
         assert completed.status_code == 303 and completed.headers["location"] == "/items"
         items.apply_owner_action.assert_called_once_with(
-            conversation, 1, Action.DONE, until=None, transaction=txn, expected_updated_at=shown_at
+            conversation,
+            1,
+            Action.DONE,
+            until=None,
+            transaction=txn,
+            expected_updated_at=shown_at,
+            expected_sources=evidence,
         )
         items.apply_owner_action.side_effect = ItemNotFound
         assert (
             client.post(
-                action_url, data={"version": version, "action": "undo", "csrf": csrf}
+                action_url,
+                data={"version": version, "evidence": evidence, "action": "undo", "csrf": csrf},
             ).status_code
             == 404
         )
         items.apply_owner_action.side_effect = InvalidTransition
         assert (
             client.post(
-                action_url, data={"version": version, "action": "undo", "csrf": csrf}
+                action_url,
+                data={"version": version, "evidence": evidence, "action": "undo", "csrf": csrf},
             ).status_code
             == 409
         )
         sessions.authorized_write.side_effect = InactiveSession
         assert (
             client.post(
-                action_url, data={"version": version, "action": "undo", "csrf": csrf}
+                action_url,
+                data={"version": version, "evidence": evidence, "action": "undo", "csrf": csrf},
             ).status_code
             == 401
         )

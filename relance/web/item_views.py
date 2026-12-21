@@ -3,6 +3,8 @@
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
+from relance.crm.items import source_revisions
+
 VIEWS = {
     "today": "Today",
     "waiting-on-me": "Waiting on me",
@@ -21,9 +23,10 @@ class ItemViews:
         with psycopg.connect(
             self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
         ) as connection:
-            return connection.execute(
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            rows = connection.execute(
                 """
-                SELECT item.ref, item.kind, item.status, item.confidence, item.updated_at,
+                SELECT item.id, item.ref, item.kind, item.status, item.confidence, item.updated_at,
                        CASE WHEN item.source_redacted OR safety.hidden THEN 'Source deleted'
                             ELSE item.summary END AS summary,
                        CASE WHEN NOT safety.hidden THEN item.due_hint END AS due_hint,
@@ -71,3 +74,7 @@ class ItemViews:
                 """,
                 {"view": view},
             ).fetchall()
+            revisions = source_revisions(connection, [row["id"] for row in rows])
+            for row in rows:
+                row["source_revision"] = revisions[row.pop("id")]
+            return rows

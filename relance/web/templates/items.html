@@ -31,6 +31,7 @@
         <form class="enable item-actions" action="/items/{{ row.conversation_id }}/{{ row.ref }}" method="post">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <input type="hidden" name="version" value="{{ row.updated_at.isoformat() }}">
+          <input type="hidden" name="evidence" value="{{ row.source_revision }}">
           {% if row.status in ("open", "snoozed") %}
             <button name="action" value="done">Done</button>
             {% if row.status == "open" %}

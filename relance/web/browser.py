@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import secrets
 import time
 from collections import deque
@@ -291,7 +292,7 @@ def create_app(
     async def change_item(
         request: Request, conversation: UUID, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
     ) -> Response:
-        token, values = await authorized_form(request, {"action", "version"})
+        token, values = await authorized_form(request, {"action", "version", "evidence"})
         if items is None:
             raise HTTPException(status_code=404, detail="Item unavailable")
         owner_actions = {
@@ -310,7 +311,10 @@ def create_app(
             raise HTTPException(status_code=422, detail="Unknown item action")
         try:
             shown_at = datetime.fromisoformat(values["version"])
-            if shown_at.utcoffset() is None:
+            if (
+                shown_at.utcoffset() is None
+                or re.fullmatch(r"[0-9a-f]{64}", values["evidence"]) is None
+            ):
                 raise ValueError
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid item revision") from None
@@ -326,6 +330,7 @@ def create_app(
                     until=until,
                     transaction=txn,
                     expected_updated_at=shown_at,
+                    expected_sources=values["evidence"],
                 ),
             )
         except ItemNotFound:

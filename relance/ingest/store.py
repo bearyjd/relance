@@ -558,7 +558,7 @@ class IngestStore:
                 "SELECT id, from_me, author_key, sent_at, sent_ts_ms, kind, body_enc, key_version, "
                 "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds, edited_at "
                 "FROM ingest.messages WHERE conversation_id = %s "
-                "AND (%s::uuid IS NULL OR id = %s) "
+                "AND (%s::uuid IS NULL OR (id = %s AND erased_reason IS DISTINCT FROM 'remote')) "
                 "ORDER BY sent_ts_ms DESC, id DESC LIMIT %s",
                 (conversation, only, only, limit),
             ).fetchall()

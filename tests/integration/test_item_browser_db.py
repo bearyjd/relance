@@ -45,6 +45,8 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
             row for row in views.list_rows("today") if row["conversation_id"] == conversation
         )
         assert row["summary"] == "Synthetic item" and row["source_ids"] == [message]
+        old_sources = row["source_revision"]
+        ref = row["ref"]
         assert ingest.messages(conversation, 1, only=uuid4()) == []
         source = ingest.messages(conversation, 1, only=message)
         assert source is not None and source[0]["text"] == "Fixture"
@@ -61,6 +63,20 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
             row for row in views.list_rows("today") if row["conversation_id"] == conversation
         )
         assert row["summary"] == "Source deleted" and row["source_ids"] == []
+        assert row["source_revision"] != old_sources
+        assert ingest.messages(conversation, 1, only=message) == []
+        with psycopg.connect(url, row_factory=dict_row) as connection:
+            with pytest.raises(InvalidTransition, match="sources changed"):
+                ItemStore(url).apply_owner_action(
+                    conversation,
+                    ref,
+                    Action.DONE,
+                    transaction=connection,
+                    expected_sources=old_sources,
+                )
+            assert connection.execute(
+                "SELECT status FROM crm.items WHERE id = %s", (item,)
+            ).fetchone() == {"status": "open"}
         assert ingest.disable(conversation)
         assert not [
             row for row in views.list_rows("today") if row["conversation_id"] == conversation
