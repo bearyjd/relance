@@ -38,3 +38,16 @@ For rotation, stop the browser service, generate a new verifier into a new
 private file, then revoke all active rows in `core.web_sessions`. Replace the
 mounted verifier and restart the browser service. Retain the original verifier
 only according to your credential backup policy.
+
+## Upgrade and rollback at schema revision 0004
+
+1. Stop every ingest writer and let its database transactions finish. Take a
+   backup and run the migration to revision 0004.
+2. Start the updated ingest writers after the migration commits. PostgreSQL
+   rejects inserts from older ingest code after the migration, even if an old
+   process reconnects. Existing messages stay readable.
+3. For rollback, keep ingest stopped and deploy a compatible forward fix.
+   Running a previous binary against revision 0004 leaves ingest unavailable.
+   Restoring a pre-upgrade backup returns the database to the older revision
+   and discards later writes and retractions. Keep ingest stopped until an
+   operator has accounted for those retractions before accepting new messages.

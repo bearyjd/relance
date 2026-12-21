@@ -4,6 +4,7 @@ import os
 from uuid import UUID, uuid4
 
 import psycopg
+import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from psycopg.rows import dict_row
 
@@ -66,6 +67,44 @@ def test_message_lifecycle() -> None:
             ],
         )
         assert message is not None
+        # A preceding worker would use the same author as the delayed delivery
+        # and insert without the revision column. The database must reject it.
+        delayed_id = uuid4()
+        delayed_body = protector.protect("message", delayed_id, "Synthetic tombstoned body")
+        with psycopg.connect(url) as connection:
+            with (
+                pytest.raises(psycopg.errors.NotNullViolation) as rejected,
+                connection.transaction(),
+            ):
+                connection.execute(
+                    "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, "
+                    "author_identity_id, author_key, sent_ts_ms, sent_at, kind, body_enc, "
+                    "key_version) SELECT %s, %s, 'signal', false, id, id::text, %s, now(), "
+                    "'text', %s, %s FROM ingest.identities WHERE channel = 'signal' "
+                    "AND kind = 'aci' AND value = %s "
+                    "ON CONFLICT (conversation_id, author_key, sent_ts_ms, dedupe_ordinal) "
+                    "DO NOTHING",
+                    (
+                        delayed_id,
+                        conversation,
+                        START + 2,
+                        delayed_body,
+                        protector.key_version,
+                        sender,
+                    ),
+                )
+            assert rejected.value.diag.column_name == "writer_revision"
+            assert (
+                connection.execute(
+                    "SELECT 1 FROM ingest.messages WHERE id = %s",
+                    (delayed_id,),
+                ).fetchone()
+                is None
+            )
+            assert connection.execute(
+                "SELECT writer_revision FROM ingest.messages WHERE id = %s",
+                (message,),
+            ).fetchone() == (4,)
         assert receive(4, message="Hidden media", viewOnce=True) is None
         assert receive(5, contacts=[{"name": {"givenName": "Synthetic private card name"}}])
         assert receive(6, sticker={"stickerId": 1})

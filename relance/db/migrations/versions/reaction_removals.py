@@ -1,4 +1,4 @@
-"""Retain the latest reaction removal so delayed deliveries cannot restore it."""
+"""Add retractions, reaction removals, and a message writer compatibility check."""
 
 from alembic import op
 
@@ -7,6 +7,10 @@ down_revision = "0003"
 
 
 def upgrade() -> None:
+    # ALTER TABLE takes an exclusive lock through commit. Existing inserts
+    # finish before this change. Any subsequent insert must name a revision.
+    op.execute("ALTER TABLE ingest.messages ADD COLUMN writer_revision smallint NOT NULL DEFAULT 3")
+    op.execute("ALTER TABLE ingest.messages ALTER COLUMN writer_revision DROP DEFAULT")
     op.execute("ALTER TABLE ingest.reactions ADD COLUMN removed boolean NOT NULL DEFAULT false")
     op.execute("""
         ALTER TABLE ingest.reactions

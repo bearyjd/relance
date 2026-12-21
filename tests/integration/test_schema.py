@@ -49,8 +49,8 @@ def test_schema_loads() -> None:
         )
         connection.execute(
             "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, author_key, "
-            "sent_ts_ms, sent_at, kind, body_enc, key_version) "
-            "VALUES (%s, %s, 'signal', true, 'me', 0, now(), 'attachment', %s, %s)",
+            "sent_ts_ms, sent_at, kind, body_enc, key_version, writer_revision) "
+            "VALUES (%s, %s, 'signal', true, 'me', 0, now(), 'attachment', %s, %s, 4)",
             (
                 message,
                 conversation,

@@ -98,6 +98,10 @@ class IngestStore:
                     cursor = await connection.execute(
                         "SELECT NOT current_setting('transaction_read_only')::boolean AND "
                         "EXISTS (SELECT 1 FROM pg_attribute "
+                        "WHERE attrelid = to_regclass('ingest.messages') "
+                        "AND attname = 'writer_revision' AND attnotnull "
+                        "AND NOT atthasdef AND NOT attisdropped) AND "
+                        "EXISTS (SELECT 1 FROM pg_attribute "
                         "WHERE attrelid = to_regclass('ingest.tombstones') "
                         "AND attname = 'author_aci' AND NOT attisdropped) AND "
                         "EXISTS (SELECT 1 FROM pg_attribute "
@@ -286,8 +290,8 @@ class IngestStore:
             "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, "
             "author_identity_id, "
             "author_key, sent_ts_ms, sent_at, kind, body_enc, key_version, quote_author_key, "
-            "quote_ts_ms, mentions_me, expires_in_seconds) "
-            "VALUES (%s, %s, 'signal', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            "quote_ts_ms, mentions_me, expires_in_seconds, writer_revision) "
+            "VALUES (%s, %s, 'signal', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 4) "
             "ON CONFLICT (conversation_id, author_key, sent_ts_ms, dedupe_ordinal) "
             "DO NOTHING RETURNING id",
             (
