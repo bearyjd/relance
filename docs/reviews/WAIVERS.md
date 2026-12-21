@@ -124,3 +124,10 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - Pattern matching covers common identifier formats. Some formatted IBANs
   can consume short adjacent words, and atypical identifiers may be missed.
   The helper preserves the original text locally for display restoration.
+
+## feat/p2-extraction-validation
+
+- A simulator connection accepted at the instant of shutdown can still delay the
+  listener cleanup. Tests hold an active receive client open across shutdown.
+  Docker CI requires the simulator to restart and replay after the outage.
+  The production daemon uses a separate process and socket mount.

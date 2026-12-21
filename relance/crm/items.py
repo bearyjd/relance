@@ -1,0 +1,160 @@
+"""Relance item lifecycle and transactional event writes."""
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Literal
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import dict_row
+
+Status = Literal["open", "snoozed", "done", "dismissed"]
+Actor = Literal["user", "pipeline", "system"]
+Resolution = Literal["user", "auto", "withdrawn", "aged_out"]
+DismissReason = Literal["not_a_task", "wrong"]
+
+
+class Action(StrEnum):
+    SNOOZE = "snooze"
+    UNSNOOZE = "unsnooze"
+    WAKE = "wake"
+    DONE = "done"
+    AUTO_DONE = "auto_done"
+    WITHDRAWN = "withdrawn"
+    AGED_OUT = "aged_out"
+    NOT_A_TASK = "not_a_task"
+    WRONG = "wrong"
+    REOPEN = "reopen"
+    UNDO = "undo"
+
+
+class InvalidTransition(ValueError):
+    """The action is unavailable for this item in its current state."""
+
+
+class ItemNotFound(LookupError):
+    """No item matches the scoped reference."""
+
+
+@dataclass(frozen=True)
+class ItemState:
+    status: Status
+    kind: str
+    created_at: datetime
+    snoozed_until: datetime | None = None
+    resolution: Resolution | None = None
+    dismiss_reason: DismissReason | None = None
+    closed_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Rule:
+    allowed: frozenset[Status]
+    target: Status
+    actor: Actor
+    resolution: Resolution | None = None
+    dismiss_reason: DismissReason | None = None
+
+
+OPEN: frozenset[Status] = frozenset({"open"})
+SNOOZED: frozenset[Status] = frozenset({"snoozed"})
+ACTIVE = OPEN | SNOOZED
+RULES = {
+    Action.SNOOZE: Rule(OPEN, "snoozed", "user"),
+    Action.UNSNOOZE: Rule(SNOOZED, "open", "user"),
+    Action.WAKE: Rule(SNOOZED, "open", "system"),
+    Action.DONE: Rule(ACTIVE, "done", "user", resolution="user"),
+    Action.AUTO_DONE: Rule(ACTIVE, "done", "pipeline", resolution="auto"),
+    Action.WITHDRAWN: Rule(ACTIVE, "done", "pipeline", resolution="withdrawn"),
+    Action.AGED_OUT: Rule(ACTIVE, "done", "system", resolution="aged_out"),
+    Action.NOT_A_TASK: Rule(ACTIVE, "dismissed", "user", dismiss_reason="not_a_task"),
+    Action.WRONG: Rule(ACTIVE, "dismissed", "user", dismiss_reason="wrong"),
+    Action.REOPEN: Rule(frozenset({"done"}), "open", "user"),
+    Action.UNDO: Rule(frozenset({"done", "dismissed"}), "open", "user"),
+}
+
+
+def rule_for(action: Action) -> Rule:
+    if not isinstance(action, Action):
+        raise InvalidTransition("Unknown item action")
+    return RULES[action]
+
+
+def plan_transition(
+    state: ItemState, action: Action, now: datetime, *, until: datetime | None = None
+) -> ItemState:
+    if now.utcoffset() is None or (until is not None and until.utcoffset() is None):
+        raise InvalidTransition("Item actions require timezone-aware timestamps")
+    rule = rule_for(action)
+    if state.status not in rule.allowed:
+        raise InvalidTransition("Item action is unavailable in its current state")
+    if action == Action.SNOOZE:
+        if until is None or until <= now:
+            raise InvalidTransition("Snoozing requires a future time")
+    elif until is not None:
+        raise InvalidTransition("Only snoozing takes an end time")
+    if action == Action.WAKE and (state.snoozed_until is None or now < state.snoozed_until):
+        raise InvalidTransition("The snooze window has not elapsed")
+    if action == Action.AGED_OUT and (
+        state.kind != "fyi" or now < state.created_at + timedelta(days=7)
+    ):
+        raise InvalidTransition("Only an FYI at least seven days old can age out")
+    return ItemState(
+        status=rule.target,
+        kind=state.kind,
+        created_at=state.created_at,
+        snoozed_until=until,
+        resolution=rule.resolution,
+        dismiss_reason=rule.dismiss_reason,
+        closed_at=now if rule.target in {"done", "dismissed"} else None,
+    )
+
+
+class ItemStore:
+    def __init__(self, url: str) -> None:
+        self._url = url
+
+    def apply_owner_action(
+        self, conversation: UUID, ref: int, action: Action, *, until: datetime | None = None
+    ) -> ItemState:
+        rule = rule_for(action)
+        if rule.actor != "user":
+            raise InvalidTransition("An owner action must come from the owner action set")
+        with psycopg.connect(
+            self._url,
+            row_factory=dict_row,
+            connect_timeout=3,
+            options="-c statement_timeout=5000",
+        ) as connection:
+            row = connection.execute(
+                "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
+                "closed_at FROM crm.items WHERE conversation_id = %s AND ref = %s FOR UPDATE",
+                (conversation, ref),
+            ).fetchone()
+            if row is None:
+                raise ItemNotFound("No item matches this conversation and reference")
+            item = row.pop("id")
+            state = ItemState(**row)
+            # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
+            now = datetime.now(UTC)
+            updated = plan_transition(state, action, now, until=until)
+            connection.execute(
+                "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
+                "dismiss_reason = %s, closed_at = %s, updated_at = %s WHERE id = %s",
+                (
+                    updated.status,
+                    updated.snoozed_until,
+                    updated.resolution,
+                    updated.dismiss_reason,
+                    updated.closed_at,
+                    now,
+                    item,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (item, rule.actor, action.value, state.status, updated.status, now),
+            )
+            return updated
