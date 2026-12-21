@@ -182,3 +182,51 @@ def test_remote_erasure_redacts_only_matching_derivatives_and_is_idempotent(
                 "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
             )
             connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))
+
+
+def test_uncited_model_input_redacts_derived_text_in_its_own_scope() -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    scope, other_scope, cited, uncited = uuid4(), uuid4(), uuid4(), uuid4()
+    tracked, candidate, note = seed_derivatives(url, scope, cited)
+    other_item, other_candidate, other_note = seed_derivatives(url, other_scope, cited)
+    with psycopg.connect(url) as connection:
+        for item, knowledge in [(tracked, candidate), (other_item, other_candidate)]:
+            connection.execute("INSERT INTO crm.item_dependencies VALUES (%s, %s)", (item, uncited))
+            connection.execute(
+                "INSERT INTO knowledge.candidate_dependencies VALUES (%s, %s)", (knowledge, uncited)
+            )
+    try:
+        redactions = DerivedRedactions(url)
+        redactions.apply(SourceEvent("message.erased", scope, uncited))
+        redactions.apply(SourceEvent("message.erased", scope, uncited))
+        with psycopg.connect(url) as connection:
+            assert connection.execute(
+                "SELECT summary FROM crm.items WHERE id = %s", (tracked,)
+            ).fetchone() == (REDACTED,)
+            assert connection.execute(
+                "SELECT summary FROM crm.items WHERE id = %s", (other_item,)
+            ).fetchone() == (CANARY,)
+            assert connection.execute(
+                "SELECT body FROM knowledge.notes WHERE id = %s", (note,)
+            ).fetchone() == ("",)
+            assert connection.execute(
+                "SELECT body FROM knowledge.notes WHERE id = %s", (other_note,)
+            ).fetchone() == (CANARY,)
+            assert connection.execute(
+                "SELECT status FROM knowledge.candidates WHERE id = %s", (candidate,)
+            ).fetchone() == ("retracted",)
+            assert connection.execute(
+                "SELECT count(*) FROM crm.corrections WHERE item_id = %s", (tracked,)
+            ).fetchone() == (0,)
+            assert connection.execute(
+                "SELECT count(*) FROM crm.item_sources WHERE item_id = %s AND message_id = %s",
+                (tracked, uncited),
+            ).fetchone() == (0,)
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute("DELETE FROM crm.items WHERE id = ANY(%s)", ([tracked, other_item],))
+            connection.execute(
+                "DELETE FROM knowledge.candidates WHERE id = ANY(%s)",
+                ([candidate, other_candidate],),
+            )

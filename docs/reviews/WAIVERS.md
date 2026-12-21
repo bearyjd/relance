@@ -175,3 +175,9 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - Fresh review actions may clean up redacted CRM items, consistent with the owner lifecycle.
   Citation links hide remote erasures. General retention and an extractor's binding between
   summary text and the original input versions need a separate review before live extraction.
+
+## Extraction leases
+
+- A quote retraction that coalesces into ordinary pending work preserves that work's idle timing and
+  provider backoff. Quote-only work has its own readiness path. Claims reflect the consumed cursor.
+  The future dispatcher needs a fresh ingest check before it reads sources or sends a model request.

@@ -39,7 +39,7 @@ class ItemViews:
                   JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
                   CROSS JOIN LATERAL (
                       SELECT EXISTS (
-                          SELECT 1 FROM crm.item_sources link
+                          SELECT 1 FROM crm.item_source_privacy link
                           LEFT JOIN ingest.messages message
                             ON message.id = link.message_id
                            AND message.conversation_id = conversation.id
