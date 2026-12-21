@@ -145,7 +145,7 @@ class PodmanTransport:
                             except asyncio.CancelledError:
                                 interrupted = True
                         if interrupted:
-                            raise asyncio.CancelledError
+                            raise asyncio.CancelledError from None
                         raise
 
         except (OSError, runner.RunnerError, TimeoutError):
