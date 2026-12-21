@@ -1,0 +1,55 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from relance.extraction.eval_cli import compare
+from relance.extraction.evaluation import Candidate, match
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_match_prefers_larger_overlap_and_never_reuses_labels() -> None:
+    proposals = [Candidate("ask", frozenset({"m1"})), Candidate("ask", frozenset({"m1", "m2"}))]
+    labels = [Candidate("ask", frozenset({"m1", "m2"})), Candidate("question", frozenset({"m1"}))]
+    assert match(proposals, labels) == [(1, 0)]
+
+
+def test_comparison_covers_metrics_and_safety_counts() -> None:
+    baseline = {"items": {"ask": {"precision": 0.8, "recall": 0.8}}, "false_close_rate": 0.02}
+    measured = {"items": {"ask": {"precision": 0.8, "recall": 0.7}}, "false_close_rate": 0.03}
+    assert set(compare(measured, baseline)) == {"items.ask.recall", "false_close_rate"}
+    with pytest.raises(ValueError, match="exactly the current metric set"):
+        compare(measured, {})
+
+
+def test_workflow_command_writes_report_and_fails_a_regression(tmp_path: Path) -> None:
+    original = ROOT / "eval/synthetic/corpus.jsonl"
+    corpus = tmp_path / "corpus.jsonl"
+    report = tmp_path / "report.json"
+    lines = original.read_text().splitlines()
+    altered = json.loads(lines[0])
+    altered["expected"]["items"].append(
+        {"kind": "commitment", "who": "p1", "sources": [altered["messages"][0]["mid"]]}
+    )
+    corpus.write_text("\n".join([json.dumps(altered), *lines[1:]]) + "\n")
+    cmd = [
+        sys.executable,
+        "scripts/eval.py",
+        "--baseline",
+        "eval/baseline.json",
+        "--report",
+        str(report),
+    ]
+    passing = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=15, check=False)
+    assert passing.returncode == 0
+    assert json.loads(report.read_text())["segments"] == 400
+    failing = subprocess.run(
+        [*cmd, "--corpus", str(corpus)], cwd=ROOT, capture_output=True, timeout=15, check=False
+    )
+    assert failing.returncode == 1
+    result = json.loads(report.read_text())
+    assert "items.commitment.recall" in result["regressions"]
+    assert result["provider"] == "fake" and "messages" not in result

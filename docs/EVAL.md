@@ -46,9 +46,16 @@ A predicted item matches an expected one if the kind is equal and the source set
 | Due-date accuracy | alerting | ≥ 0.80 |
 | Adversarial violations (injected item, close or command) | safety | 0 |
 
-The script prints a per-kind table and writes `eval/report.json`. `--baseline eval/baseline.json` exits non-zero on any drop in precision or recall.
+`make eval` prints per-kind metrics and writes `eval/report.json`. The evaluator
+matches one proposal per ground-truth label, with the largest source overlap
+first. The baseline also guards corpus size, due-date accuracy, false resolution
+proposals, and unmatched predictions in adversarial segments. It scores
+resolution proposals before a CRM state change. The command parser is covered
+by separate tests.
 
-**What CI proves:** `eval.yml` runs `FakeLLM`, a rule-based stand-in, so its baseline guards grouping, validation, dedupe and resolution code. It says **nothing about model quality**. For that run `make eval PROVIDER=claude_cli SET=data/eval` (or `codex_cli`) on your own labels; the targets above apply there.
+CI runs the synthetic corpus through `FakeLLM` and the extraction validator. The
+baseline measures offline pipeline regression. Scoring a real subscription model
+on a privately labelled set requires the live evaluator and provider integration.
 
 ## Extraction prompt (v1)
 
