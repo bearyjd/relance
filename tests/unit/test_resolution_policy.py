@@ -3,57 +3,39 @@ from uuid import uuid4
 
 import pytest
 
-from relance.crm.resolution import Obligation, decide
+from relance.crm.resolution import Obligation, ResolutionEvidence, decide
 from relance.crm.scoring import score
 from relance.extraction.output import Resolution
-from relance.extraction.window import SourceVersion, Window
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
-CONTACT, OTHER = uuid4(), uuid4()
+CONVERSATION, CONTACT, OTHER = uuid4(), uuid4(), uuid4()
 
 
-def inputs() -> Window:
-    return Window(
-        {
-            "now": NOW.isoformat(),
-            "timezone": "UTC",
-            "conversation": {"type": "group", "knowledge": True},
-            "participants": ["me", "p1", "p2"],
-            "open_items": [],
-            "examples": [],
-            "context": [{"mid": "m1", "from": "me", "ts": NOW.isoformat(), "text": "Earlier"}],
-            "new": [
-                {"mid": "m2", "from": "me", "ts": NOW.isoformat(), "text": "Finished"},
-                {"mid": "m3", "from": "p1", "ts": NOW.isoformat(), "text": "Finished"},
-                {"mid": "m4", "from": "p2", "ts": NOW.isoformat(), "text": "Mark done"},
-            ],
-        },
-        {
-            "m1": SourceVersion(uuid4(), None, None, None, None),
-            "m2": SourceVersion(uuid4(), None, None, None, None),
-            "m3": SourceVersion(uuid4(), CONTACT, None, None, None),
-            "m4": SourceVersion(uuid4(), OTHER, None, None, None),
-        },
-        {"me": None, "p1": CONTACT, "p2": OTHER},
+def inputs() -> ResolutionEvidence:
+    return ResolutionEvidence(
+        CONVERSATION,
+        {"m1": None, "m2": None, "m3": CONTACT, "m4": OTHER},
+        frozenset({"m2", "m3", "m4"}),
         {1: 10},
     )
 
 
 def test_strangers_and_old_owner_text_cannot_close_an_owner_obligation() -> None:
     window = inputs()
-    item = Obligation(10, "open", "ask", CONTACT)
+    item = Obligation(CONVERSATION, 10, "open", "ask", CONTACT)
     for evidence in (["m4"], ["m1"], ["m1", "m4"], ["m2", "m4"], ["invented"]):
         proposal = Resolution(ref=1, outcome="done", sources=evidence, confidence=1)
         assert decide(window, proposal, item) is None
     proposal = Resolution(ref=1, outcome="done", sources=["m2"], confidence=0.8)
     assert decide(window, proposal, item) == "auto"
-    assert decide(window, proposal, Obligation(10, "done", "ask", CONTACT)) is None
-    assert decide(window, proposal, Obligation(20, "open", "ask", CONTACT)) is None
+    assert decide(window, proposal, Obligation(CONVERSATION, 10, "done", "ask", CONTACT)) is None
+    assert decide(window, proposal, Obligation(CONVERSATION, 20, "open", "ask", CONTACT)) is None
+    assert decide(window, proposal, Obligation(uuid4(), 10, "open", "ask", CONTACT)) is None
 
 
 def test_confidence_counterparty_and_withdrawal_direction() -> None:
     window = inputs()
-    waiting = Obligation(10, "snoozed", "waiting_on_them", CONTACT)
+    waiting = Obligation(CONVERSATION, 10, "snoozed", "waiting_on_them", CONTACT)
     assert (
         decide(window, Resolution(ref=1, outcome="done", sources=["m3"], confidence=0.7), waiting)
         == "maybe_done"
@@ -74,7 +56,7 @@ def test_confidence_counterparty_and_withdrawal_direction() -> None:
         )
         == "withdrawn"
     )
-    ask = Obligation(10, "open", "ask", CONTACT)
+    ask = Obligation(CONVERSATION, 10, "open", "ask", CONTACT)
     assert (
         decide(window, Resolution(ref=1, outcome="withdrawn", sources=["m3"], confidence=1), ask)
         == "withdrawn"

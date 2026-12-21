@@ -1,11 +1,11 @@
 """Decide whether validated extraction evidence can resolve an open item."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Literal
 from uuid import UUID
 
 from relance.extraction.output import Resolution
-from relance.extraction.window import Window
 
 from .items import Status
 
@@ -14,21 +14,33 @@ Decision = Literal["auto", "withdrawn", "maybe_done"]
 
 @dataclass(frozen=True)
 class Obligation:
+    conversation_id: UUID
     ref: int
     status: Status
     kind: str
     counterparty: UUID | None
 
 
-def decide(window: Window, proposal: Resolution, item: Obligation) -> Decision | None:
-    if item.status not in {"open", "snoozed"} or item.kind == "fyi":
+@dataclass(frozen=True)
+class ResolutionEvidence:
+    conversation_id: UUID
+    authors: Mapping[str, UUID | None] = field(repr=False)
+    new_sources: frozenset[str] = field(repr=False)
+    references: Mapping[int, int] = field(repr=False)
+
+
+def decide(window: ResolutionEvidence, proposal: Resolution, item: Obligation) -> Decision | None:
+    if (
+        item.conversation_id != window.conversation_id
+        or item.status not in {"open", "snoozed"}
+        or item.kind not in {"ask", "question", "commitment", "waiting_on_them"}
+    ):
         return None
     if window.references.get(proposal.ref) != item.ref or proposal.confidence < 0.4:
         return None
-    if not window.sources.keys() >= set(proposal.sources):
+    if not window.authors.keys() >= set(proposal.sources):
         return None
-    new_ids = {row["mid"] for row in window.request["new"]}
-    evidence = new_ids.intersection(proposal.sources)
+    evidence = window.new_sources.intersection(proposal.sources)
     if not evidence:
         return None
 
@@ -47,7 +59,7 @@ def decide(window: Window, proposal: Resolution, item: Obligation) -> Decision |
     else:
         actor = None  # The owner owes asks, questions, and commitments.
 
-    if any(window.sources[source].author != actor for source in evidence):
+    if any(window.authors[source] != actor for source in evidence):
         return None
     if proposal.confidence < 0.8:
         return "maybe_done"

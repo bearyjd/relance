@@ -1,6 +1,6 @@
 """Compute the CRM Today ordering score from trusted local fields."""
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 
 def urgency(today: date, due: date | None) -> float:
@@ -21,5 +21,6 @@ def score(
 ) -> float:
     if now.utcoffset() is None or created_at.utcoffset() is None or not 0 <= confidence <= 1:
         raise ValueError("Invalid item timestamps or confidence")
-    age = max(0.0, min((now - created_at) / timedelta(days=14), 1.0))
+    elapsed = now.astimezone(UTC) - created_at.astimezone(UTC)
+    age = max(0.0, min(elapsed / timedelta(days=14), 1.0))
     return 40 * urgency(now.date(), due) + 30 * vip + 20 * age + 10 * confidence
