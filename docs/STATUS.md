@@ -1,5 +1,11 @@
 # Status
 
+## December 21 draft follow-up
+
+The owner authorized fixes to the five drafts left by the overnight run. The updated PRs
+use the same rule as the original run. Each merge requires a passing defensive review and
+green required CI on the exact current PR commit.
+
 ## Overnight handoff
 
 The 21 December 2026 run started at 02:19 UTC with an eight-hour deadline at 10:19 UTC.
@@ -86,13 +92,13 @@ the check results.
 | P1 PR 10, deployment and link health | merged (#27); Compose replay and live-mode startup account verification tested with the simulator |
 | P2 redaction | offline helper and synthetic tests; live provider dispatch pending |
 | P2 subscription adapters | merged (#29); Claude and Codex event parsing, redaction, result validation, and fallback tested offline |
-| P2 isolated runner | draft [#30](https://github.com/bearyjd/relance/pull/30), `needs-human`; third review requires limits on host relay connections |
+| P2 isolated runner | [#30](https://github.com/bearyjd/relance/pull/30) merged with per-run and host-process relay limits and verified sandbox checks |
 | P2 extraction validation | merged (#31); 400 synthetic segments, new-message evidence, independent consumers, and bounded retry |
 | P2 CRM items | merged (#32); transactional owner state changes and audit events. Proposal persistence, corrections, and automatic resolution are separate work. |
 | P2 eval baseline | merged (#33); 400 synthetic segments, baseline comparison, and CI report artifact |
 | P2 source redactions | merged (#34); atomic, idempotent redaction of CRM and knowledge from scoped ingest events; the queue in #38 consumes these events |
 | P2 ingest reader | merged (#35); bounded read-only event and message requests, plus current policy for enabled conversations |
-| P2 extraction window | draft [#36](https://github.com/bearyjd/relance/pull/36), `needs-human`; final review passed, coverage failed at 84.05% against an 85% floor |
+| P2 extraction window | [#36](https://github.com/bearyjd/relance/pull/36) merged with a scoped snapshot, explicit oversized-source results, tighter quote checks, and bounded optional context |
 | P2 extraction boundary tests | merged (#37); checks scoped authorization, generic ingest errors, and synthetic evaluation outputs |
 | P2 durable extraction queue | merged (#38); atomic cursor, pending work and source redactions. No scheduled dispatcher yet. |
 | P2 CRM resolution policy | merged (#39); evidence checks produce an owner review suggestion. Automatic close requires a fresh, explicitly linked source and a write-time revision check. |
@@ -100,10 +106,10 @@ the check results.
 | P2 owner CRM views | merged (#41); scoped citation access and stale item or evidence rejection |
 | P2 queue leases | merged (#42); metadata-only claims and token releases with durable retries |
 | P2 privacy dependencies | merged (#43); an uncited source erasure hides and redacts affected derivatives |
-| P2 encrypted corrections | draft [#44](https://github.com/bearyjd/relance/pull/44), `needs-human`; needs the source revisions that produced the classified item |
+| P2 encrypted corrections | [#44](https://github.com/bearyjd/relance/pull/44) merged with encrypted feedback limited to the original classification revisions |
 | P2 private search | merged (#45); scoped text and message search, with a real synthetic erasure regression |
 | P2 redaction regression | merged (#46); deterministic check that the full synthetic phone span is replaced and the adjacent date is preserved |
-| P2 search hardening | draft [#47](https://github.com/bearyjd/relance/pull/47), `needs-human`; the third review withheld approval, with remaining connection and test coverage findings |
+| P2 search hardening | [#47](https://github.com/bearyjd/relance/pull/47) merged with consent checked before each decrypted batch, bounded connection setup for Compose, and a ciphertext size limit |
 | P2 contact pages | merged (#48); private contact and CRM links, scoped manual notes, VIP controls, and atomic vault queue writes |
 | `main` protection | 11 required checks including `guard` and `eval`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
