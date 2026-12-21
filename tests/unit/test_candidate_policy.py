@@ -90,3 +90,48 @@ def test_user_edit_and_expiry_inputs_are_bounded() -> None:
         store.decide(uuid4(), 1, Action.EDIT, expected_revision=1)
     with pytest.raises(ValueError, match="batch size"):
         store.expire(limit=501)
+
+
+def test_candidate_approval_checks_dependencies_before_enqueuing_vault_write() -> None:
+    store = CandidateStore("unused")
+    transaction = MagicMock()
+    candidate, note, conversation = uuid4(), uuid4(), uuid4()
+    now = datetime.now(UTC)
+
+    def cursor(*, one: object = None, many: list[object] | None = None) -> MagicMock:
+        result = MagicMock()
+        result.fetchone.return_value = one
+        result.fetchall.return_value = many or []
+        return result
+
+    transaction.execute.side_effect = [
+        cursor(one={"transaction_isolation": "read committed"}),
+        cursor(one={"enabled": True}),
+        cursor(
+            one={
+                "id": candidate,
+                "status": "pending",
+                "source_redacted": False,
+                "subject": "Synthetic subject",
+                "body": "Synthetic fixture",
+                "updated_at": now,
+                "revision": 1,
+            }
+        ),
+        cursor(one={"checked_at": now}),
+        cursor(one={"linked": 1}),
+        cursor(many=[{"id": uuid4()}]),
+        cursor(),
+        cursor(),
+        cursor(one={"id": note}),
+        cursor(),
+    ]
+    decision = store.decide(
+        conversation, 1, Action.APPROVE, expected_revision=1, transaction=transaction
+    )
+    assert decision.note == note and decision.status == "approved"
+    calls = transaction.execute.call_args_list
+    assert "candidate_dependencies" in calls[5].args[0]
+    assert calls[6].args[1][3:6] == (now, "approved", now)
+    assert "VALUES (%s, 'vault', 'upsert')" in calls[-1].args[0]
+    assert calls[-1].args[1] == (note,)
