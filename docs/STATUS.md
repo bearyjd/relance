@@ -1,6 +1,6 @@
 # Status
 
-**Autonomous build: Phase 2 offline redaction has started.** The Phase 1 gateway startup fix passed its authorized follow-up review in [PR #27](https://github.com/bearyjd/relance/pull/27).
+**Overnight build, 21 December 2026, 02:19–10:19 UTC.** The Phase 2 queue starts with the isolated subscription runner, then continues with extraction validation, items and resolution, knowledge, eval, and the review UI in dependency order. Each PR needs a passing defensive review and all required CI checks on its final commit.
 
 | Item | State |
 |---|---|
@@ -16,7 +16,8 @@
 | P1 PR 9, browser | merged (#26); owner authentication and settings tested against synthetic input and Postgres |
 | P1 PR 10, deployment and link health | #27; Compose replay and live-mode startup account verification tested with the simulator |
 | P2 redaction | offline helper and fictional test cases; provider integration pending |
-| P2 subscription adapters | Claude and Codex event parsing, redaction, result validation, and fallback tested offline; isolated CLI runner pending |
+| P2 subscription adapters | merged (#29); Claude and Codex event parsing, redaction, result validation, and fallback tested offline |
+| P2 isolated runner | one-request CLI container with synthetic subprocess and containment checks; live subscription sign-in and extraction wiring pending |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
