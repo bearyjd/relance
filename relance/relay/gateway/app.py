@@ -19,6 +19,7 @@ from starlette.types import Receive, Scope, Send
 
 from relance.json_wire import decode_wire
 
+from .link_health import LinkHealth
 from .signal import MAX_TEXT, TIMEOUT, Json, SignalAdapter, SignalUnavailable, Stream
 
 MAX_BODY = 64 * 1024
@@ -29,9 +30,12 @@ class GatewayTokens:
     ingest: str = field(repr=False)
     self_stream: str = field(repr=False)
     send: str = field(repr=False)
+    discovery: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        tokens = (self.ingest, self.self_stream, self.send)
+        tokens = [self.ingest, self.self_stream, self.send]
+        if self.discovery is not None:
+            tokens.append(self.discovery)
         if any(
             len(token) < 32 or any(not 33 <= ord(char) <= 126 for char in token) for token in tokens
         ):
@@ -104,7 +108,11 @@ async def parse_body(request: Request) -> SelfMessage:
         raise HTTPException(status_code=422, detail="Expected a self-message text") from None
 
 
-def create_app(adapter: SignalAdapter, tokens: GatewayTokens) -> FastAPI:
+def create_app(
+    adapter: SignalAdapter,
+    tokens: GatewayTokens,
+    link_health: LinkHealth | None = None,
+) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     ingest_open = False
     self_queue: asyncio.Queue[bytes | None] | None = None
@@ -120,7 +128,7 @@ def create_app(adapter: SignalAdapter, tokens: GatewayTokens) -> FastAPI:
 
     @app.get("/conversations")
     async def conversations(request: Request, response: Response) -> list[Json]:
-        require_token(request, tokens.ingest)
+        require_token(request, tokens.discovery or tokens.ingest)
         response.headers["Cache-Control"] = "no-store"
         try:
             return await adapter.list_conversations()
@@ -138,7 +146,29 @@ def create_app(adapter: SignalAdapter, tokens: GatewayTokens) -> FastAPI:
     async def ingest_frames() -> AsyncGenerator[bytes, None]:
         try:
             async with aclosing(adapter.events()) as events:
-                async for destination, envelope in events:
+                while True:
+                    try:
+                        if link_health is None:
+                            destination, envelope = await anext(events)
+                        else:
+                            pending = asyncio.create_task(anext(events))
+                            try:
+                                done, _ = await asyncio.wait(
+                                    {pending}, timeout=link_health.silence_seconds
+                                )
+                                if not done:
+                                    await link_health.unavailable()
+                                destination, envelope = await pending
+                            finally:
+                                if not pending.done():
+                                    pending.cancel()
+                                    await asyncio.gather(pending, return_exceptions=True)
+                    except StopAsyncIteration:
+                        if link_health is not None:
+                            await link_health.unavailable()
+                        return
+                    if link_health is not None:
+                        link_health.received()
                     frame = (
                         json.dumps(envelope, ensure_ascii=True, allow_nan=False) + "\n"
                     ).encode("ascii")
@@ -147,7 +177,9 @@ def create_app(adapter: SignalAdapter, tokens: GatewayTokens) -> FastAPI:
                     elif self_queue is not None:
                         with suppress(asyncio.QueueFull):
                             self_queue.put_nowait(frame)
-        except SignalUnavailable:
+        except (SignalUnavailable, TimeoutError):
+            if link_health is not None:
+                await link_health.unavailable()
             return
 
     async def self_frames(queue: asyncio.Queue[bytes | None]) -> AsyncGenerator[bytes, None]:
@@ -185,9 +217,13 @@ def from_env() -> FastAPI:
         UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
         notify_self=notify == "true",
     )
+    discovery_file = os.environ.get("RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE")
     tokens = GatewayTokens(
         ingest=Path(os.environ["RELANCE_GATEWAY_INGEST_TOKEN_FILE"]).read_text().strip(),
         self_stream=Path(os.environ["RELANCE_GATEWAY_SELF_TOKEN_FILE"]).read_text().strip(),
         send=Path(os.environ["RELANCE_GATEWAY_SEND_TOKEN_FILE"]).read_text().strip(),
+        discovery=Path(discovery_file).read_text().strip() if discovery_file else None,
     )
-    return create_app(adapter, tokens)
+    topic = os.environ.get("RELANCE_NTFY_TOPIC_URL", "")
+    health = LinkHealth(float(os.environ.get("RELANCE_SIGNAL_SILENCE_SECONDS", "86400")), topic)
+    return create_app(adapter, tokens, health if topic else None)

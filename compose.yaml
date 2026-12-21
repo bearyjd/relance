@@ -1,33 +1,165 @@
+x-app: &app
+  image: localhost/relance:dev
+  build:
+    context: .
+    dockerfile: Containerfile
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-owner: &owner
+  RELANCE_DEPLOY_MODE: simulator
+  RELANCE_BIND_HOST: 0.0.0.0
+  RELANCE_SIGNAL_OWNER_ACI: ${RELANCE_SIGNAL_OWNER_ACI:-00000000-0000-4000-8000-000000000001}
+
+x-db: &db
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+
 services:
   postgres:
     image: docker.io/library/postgres:16-alpine@sha256:5d522d0586817f1c679d9ae2c1952fc2989fefe65d48738982b48501c558f6ee
     environment:
+      <<: *db
       POSTGRES_USER: relance
       POSTGRES_DB: relance
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    networks: [backend]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [database]
     security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "relance"]
+      interval: 2s
+      retries: 30
 
-  web:
+  initialize:
+    <<: *app
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    command: ["python", "-m", "relance.deploy", "initialize"]
+    environment:
+      <<: *owner
+      RELANCE_WEB_PASSWORD_HASH: ${RELANCE_WEB_PASSWORD_HASH:-}
+    volumes:
+      - gateway-ingest:/run/relance/gateway-ingest
+      - gateway-self:/run/relance/gateway-self
+      - gateway-send:/run/relance/gateway-send
+      - gateway-discovery:/run/relance/gateway-discovery
+      - ingest-read:/run/relance/ingest-read
+      - web-password:/run/relance/web-password
+      - web-db:/run/relance/web-db
+      - ingest-db:/run/relance/ingest-db
+      - signal-socket:/run/relance/socket
+
+  migrate:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "migrate"]
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    environment:
+      <<: [*owner, *db]
+    volumes:
+      - field:/run/relance/field
+      - web-db:/run/relance/web-db:ro
+      - ingest-db:/run/relance/ingest-db:ro
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+      initialize: {condition: service_completed_successfully}
+
+  fake-signal:
     build:
-      context: .
+      context: tools/fake-signal
       dockerfile: Containerfile
-    image: localhost/relance:dev
-    ports:
-      - "127.0.0.1:${RELANCE_PORT:-8000}:8000"
+    command: ["--socket", "/run/fake-signal/signal.sock", "--mode", "${RELANCE_FAKE_SIGNAL_MODE:-replay}"]
+    network_mode: none
     read_only: true
-    tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    depends_on: [postgres]
-    networks: [backend, frontend]
+    volumes: [signal-socket:/run/fake-signal]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+
+  gateway:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "gateway"]
+    environment:
+      <<: *owner
+      RELANCE_SIGNAL_SOCKET: /run/relance/socket/signal.sock
+      RELANCE_GATEWAY_INGEST_TOKEN_FILE: /run/relance/gateway-ingest/value
+      RELANCE_GATEWAY_SELF_TOKEN_FILE: /run/relance/gateway-self/value
+      RELANCE_GATEWAY_SEND_TOKEN_FILE: /run/relance/gateway-send/value
+      RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE: /run/relance/gateway-discovery/value
+      RELANCE_SIGNAL_NOTIFY_SELF: ${RELANCE_SIGNAL_NOTIFY_SELF:-false}
+      RELANCE_NTFY_TOPIC_URL: ${RELANCE_NTFY_TOPIC_URL:-}
+      RELANCE_SIGNAL_SILENCE_SECONDS: ${RELANCE_SIGNAL_SILENCE_SECONDS:-86400}
+    volumes:
+      - signal-socket:/run/relance/socket:ro
+      - gateway-ingest:/run/relance/gateway-ingest:ro
+      - gateway-self:/run/relance/gateway-self:ro
+      - gateway-send:/run/relance/gateway-send:ro
+      - gateway-discovery:/run/relance/gateway-discovery:ro
+    networks: [signal-link, alerts]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  ingest:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "ingest"]
+    environment:
+      <<: *owner
+      RELANCE_FIELD_KEY_FILE: /run/relance/field/value
+      RELANCE_INGEST_READ_TOKEN_FILE: /run/relance/ingest-read/value
+      RELANCE_GATEWAY_INGEST_TOKEN_FILE: /run/relance/gateway-ingest/value
+      RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+    volumes:
+      - field:/run/relance/field:ro
+      - ingest-read:/run/relance/ingest-read:ro
+      - ingest-db:/run/relance/ingest-db:ro
+      - gateway-ingest:/run/relance/gateway-ingest:ro
+    networks: [database, signal-link]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_started}
+
+  web:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "web"]
+    environment:
+      <<: *owner
+      RELANCE_FIELD_KEY_FILE: /run/relance/field/value
+      RELANCE_WEB_PASSWORD_FILE: /run/relance/web-password/value
+      RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE: /run/relance/gateway-discovery/value
+      RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+      RELANCE_WEB_HOSTS: ${RELANCE_WEB_HOSTS:-localhost,127.0.0.1}
+    ports:
+      - "127.0.0.1:${RELANCE_PORT:-8000}:8000"
+    volumes:
+      - field:/run/relance/field:ro
+      - web-password:/run/relance/web-password:ro
+      - web-db:/run/relance/web-db:ro
+      - gateway-discovery:/run/relance/gateway-discovery:ro
+    networks: [database, signal-link, frontend]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
 
 networks:
-  backend:
-    internal: true
+  database: {internal: true}
+  signal-link: {internal: true}
+  alerts: {}
   frontend: {}
 
 volumes:
   pgdata: {}
+  web-db: {}
+  ingest-db: {}
+  field: {}
+  gateway-ingest: {}
+  gateway-self: {}
+  gateway-send: {}
+  gateway-discovery: {}
+  ingest-read: {}
+  web-password: {}
+  signal-socket: {}

@@ -352,7 +352,7 @@ def from_env() -> FastAPI:
         Sessions(database, Path(os.environ["RELANCE_WEB_PASSWORD_FILE"]).read_text().strip()),
         GatewayDiscovery(
             os.environ["RELANCE_GATEWAY_ORIGIN"],
-            Path(os.environ["RELANCE_GATEWAY_INGEST_TOKEN_FILE"]).read_text().strip(),
+            Path(os.environ["RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE"]).read_text().strip(),
         ),
         [host.strip() for host in os.environ["RELANCE_WEB_HOSTS"].split(",")],
     )

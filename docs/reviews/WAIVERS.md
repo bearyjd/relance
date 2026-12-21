@@ -93,3 +93,24 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   conflicting edits or adds keep the first admitted change. Removal wins
   against an equal-time reaction add. Mutation times allow five minutes of
   skew against the server receipt time, capped by the local clock.
+
+## feat/p1-health-and-runbook
+
+- The link watchdog observes active receive subscriptions. It cannot prove
+  remote Signal authorization while PostgreSQL is down and the gateway has
+  intentionally unsubscribed. It can report after ingest reconnects.
+- ntfy receives a fixed warning, and may observe incident timing and the topic.
+  The operator configures and controls the HTTPS topic. The service makes one
+  publish attempt per incident and logs a generic warning on delivery failure.
+- Live QR linking, mount permissions for the operator's socket, and Tailscale
+  exposure require validation on the owner's host. The synthetic smoke uses
+  the internal simulator and the deployed database roles.
+- The gateway has outbound network access for an optional HTTPS alert. Its API
+  requires route-specific credentials on every interface and Compose publishes
+  no gateway port. Keep unrelated containers off its networks.
+- Compose provisioning is for its own cluster. Built-in role attributes and
+  memberships are checked. Importing an existing cluster with arbitrary
+  grants or an unbound schema requires a separately reviewed migration.
+- The smoke checks recovery from PostgreSQL downtime and the simulator replay.
+  Browser login and the discovery token are tested separately. After a host
+  reboot, use the normal Compose startup procedure to run provisioning first.
