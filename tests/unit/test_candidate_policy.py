@@ -1,6 +1,16 @@
+from unittest.mock import MagicMock
+from uuid import uuid4
+
 import pytest
 
-from relance.knowledge.candidates import Action, CandidateText, InvalidDecision, target_status
+from relance.knowledge.candidates import (
+    Action,
+    CandidateNotFound,
+    CandidateStore,
+    CandidateText,
+    InvalidDecision,
+    target_status,
+)
 
 
 def test_knowledge_owner_transitions() -> None:
@@ -21,3 +31,50 @@ def test_candidate_edits_normalize_and_limit_text() -> None:
         CandidateText(" ", "text").normalized()
     with pytest.raises(InvalidDecision, match="unsupported"):
         CandidateText("Fixture", "a\x00b").normalized()
+
+
+def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
+    store = CandidateStore("unused")
+    transaction = MagicMock()
+    conversation = uuid4()
+
+    def decision() -> None:
+        store.decide(conversation, 1, Action.APPROVE, transaction=transaction)
+
+    transaction.execute.return_value.fetchone.return_value = None
+    with pytest.raises(CandidateNotFound):
+        decision()
+    transaction.execute.assert_called_once()
+
+    consent = MagicMock()
+    consent.fetchone.return_value = {"?column?": 1}
+    candidate = MagicMock()
+    candidate.fetchone.return_value = {
+        "id": uuid4(),
+        "status": "pending",
+        "source_redacted": True,
+        "subject": "Synthetic subject",
+        "body": "Synthetic body",
+    }
+    transaction.reset_mock()
+    transaction.execute.side_effect = [consent, candidate]
+    with pytest.raises(InvalidDecision, match="source has been deleted"):
+        decision()
+    assert transaction.execute.call_count == 2
+
+    unavailable = MagicMock()
+    unavailable.fetchone.return_value = {"linked": 1, "available": 0}
+    candidate.fetchone.return_value["source_redacted"] = False
+    transaction.reset_mock()
+    transaction.execute.side_effect = [consent, candidate, unavailable]
+    with pytest.raises(InvalidDecision, match="unavailable sources"):
+        decision()
+    assert transaction.execute.call_count == 3
+
+
+def test_user_edit_and_expiry_inputs_are_bounded() -> None:
+    store = CandidateStore("unused")
+    with pytest.raises(InvalidDecision, match="requires candidate text"):
+        store.decide(uuid4(), 1, Action.EDIT)
+    with pytest.raises(ValueError, match="batch size"):
+        store.expire(limit=501)
