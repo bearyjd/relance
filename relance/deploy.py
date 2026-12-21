@@ -108,7 +108,7 @@ GRANTS = (
     "GRANT INSERT ON crm.item_events TO relance_web",
     "GRANT USAGE ON SEQUENCE crm.item_events_id_seq TO relance_web",
     "GRANT USAGE ON SCHEMA knowledge TO relance_web",
-    "GRANT SELECT ON knowledge.notes, knowledge.candidate_sources TO relance_web",
+    "GRANT SELECT ON knowledge.notes, knowledge.candidate_source_privacy TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",

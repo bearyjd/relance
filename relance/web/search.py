@@ -63,7 +63,7 @@ class SearchStore:
                    AND (%(scope)s::uuid IS NULL OR c.id = %(scope)s)
                    AND to_tsvector('simple', i.summary) @@ plainto_tsquery('simple', %(term)s)
                    AND NOT EXISTS (
-                       SELECT 1 FROM crm.item_sources link
+                       SELECT 1 FROM crm.item_source_privacy link
                        LEFT JOIN ingest.messages source ON source.id = link.message_id
                         AND source.conversation_id = c.id
                        WHERE link.item_id = i.id
@@ -84,7 +84,7 @@ class SearchStore:
                       @@ plainto_tsquery('simple', %(term)s)
                    AND (n.origin <> 'candidate' OR (
                        c.knowledge_enabled AND NOT EXISTS (
-                           SELECT 1 FROM knowledge.candidate_sources link
+                           SELECT 1 FROM knowledge.candidate_source_privacy link
                            LEFT JOIN ingest.messages source ON source.id = link.message_id
                             AND source.conversation_id = c.id
                            WHERE link.candidate_id = n.candidate_id
