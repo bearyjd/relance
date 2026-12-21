@@ -91,6 +91,14 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies() 
             reviews.decide(scope, ref, Action.UNDO, expected_revision=3)
             approved = reviews.decide(scope, ref, Action.APPROVE, expected_revision=4)
             assert approved.note is not None
+            with psycopg.connect(url) as connection:
+                connection.execute(
+                    "INSERT INTO knowledge.sink_deliveries (note_id, sink, op, status, target_ref) "
+                    "VALUES (%s, 'vault', 'upsert', 'done', 'fixture-a'), "
+                    "(%s, 'vault', 'upsert', 'done', 'fixture-b'), "
+                    "(%s, 'vault', 'retract', 'pending', 'fixture-a')",
+                    (approved.note, approved.note, approved.note),
+                )
             ingest.ingest(
                 {
                     "sourceUuid": sender,
@@ -110,6 +118,13 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies() 
                     "SELECT body, source_redacted FROM knowledge.notes WHERE id = %s",
                     (approved.note,),
                 ).fetchone() == ("", True)
+                deliveries = connection.execute(
+                    "SELECT target_ref FROM knowledge.sink_deliveries "
+                    "WHERE note_id = %s AND op = 'retract'",
+                    (approved.note,),
+                ).fetchall()
+                assert len(deliveries) == 3
+                assert set(deliveries) == {(None,), ("fixture-a",), ("fixture-b",)}
         finally:
             await reader.aclose()
 
