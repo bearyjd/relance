@@ -149,6 +149,11 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   its derivatives and acknowledgement together. This deployment has no acknowledgement path yet.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
+- **Source deletion:** model citations are for display and evidence validation. Privacy dependencies
+  use every trusted message shown in a request, even when the model omits it from the citations.
+  Add those dependencies in the same transaction as the derivative. Preserve them when adding
+  evidence to a derivative. The redaction consumer checks both relations and clears the scoped
+  derivative when any linked source is erased.
 - **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
 - **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done.
 - **Dedupe:** merge into an open item of the same kind with overlapping sources or a model-proposed `same_as`. Dismissed items are not recreated from the same sources.
