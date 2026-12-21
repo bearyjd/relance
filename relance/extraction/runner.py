@@ -5,18 +5,22 @@ import json
 import os
 import re
 import signal
+import stat
 import sys
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from relance.json_wire import decode_wire
 
+from .egress import close, relay
 from .output import ExtractionOutput
 from .subscription import EXTRACTION_PROMPT, MAX_INPUT, MAX_OUTPUT, CLIResponse, Provider
 
 SECRET = Path("/run/secrets/relance_provider_auth")
 SCRATCH = Path("/run/relance-llm")
+EGRESS_SOCKET = Path("/run/relance-egress.sock")
 MAX_CREDENTIAL = 64 * 1024
 MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 
@@ -25,19 +29,84 @@ class RunnerError(RuntimeError):
     """A generic worker failure safe to report without model or credential text."""
 
 
-def require_isolation() -> None:
+def require_isolation(*, require_provider_mounts: bool = False) -> None:
     root_read_only = False
     scratch_is_memory = False
+    provider_mounts = {str(SECRET), str(EGRESS_SOCKET)}
+    system_files = {
+        "/etc/hosts",
+        "/etc/hostname",
+        "/etc/resolv.conf",
+        "/etc/passwd",
+        "/etc/group",
+        "/run/.containerenv",
+    }
     for entry in Path("/proc/self/mountinfo").read_text().splitlines():
         fields = entry.split()
-        if fields[4] == "/":
-            root_read_only = "ro" in fields[5].split(",")
-        if fields[4] == str(SCRATCH):
-            scratch_is_memory = fields[fields.index("-") + 1] == "tmpfs"
-    if os.geteuid() == 0 or not root_read_only or not scratch_is_memory:
+        target = fields[4]
+        options = set(fields[5].split(","))
+        filesystem = fields[fields.index("-") + 1]
+        if target == "/":
+            root_read_only = "ro" in options
+        elif target == str(SCRATCH):
+            scratch_is_memory = filesystem == "tmpfs" and {"nodev", "nosuid", "noexec"} <= options
+        elif target in system_files or target in provider_mounts:
+            if "ro" not in options:
+                raise RunnerError("The LLM runner received an unexpected writable mount")
+            provider_mounts.discard(target)
+        elif target.split("/")[1] in {"dev", "proc", "sys"} and filesystem in {
+            "tmpfs",
+            "proc",
+            "sysfs",
+            "cgroup",
+            "cgroup2",
+            "devpts",
+            "mqueue",
+            "devtmpfs",
+        }:
+            continue
+        else:
+            raise RunnerError("The LLM runner received an unexpected mount")
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+    if (
+        os.geteuid() == 0
+        or os.getpid() != 1
+        or not root_read_only
+        or not scratch_is_memory
+        or status.get("NoNewPrivs", "").strip() != "1"
+        or status.get("CapBnd", "").strip() != "0000000000000000"
+        or {path.name for path in Path("/sys/class/net").iterdir()} != {"lo"}
+    ):
         raise RunnerError(
-            "The LLM runner requires a non-root user, read-only root, and private tmpfs"
+            "The LLM runner requires a hardened non-root container with loopback-only networking"
         )
+    if require_provider_mounts and provider_mounts:
+        raise RunnerError("The LLM runner requires read-only credential and proxy mounts")
+
+
+@asynccontextmanager
+async def loopback_proxy(provider: Provider) -> AsyncIterator[str]:
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            upstream_in, upstream_out = await asyncio.open_unix_connection(EGRESS_SOCKET)
+            try:
+                upstream_out.write(provider.encode("ascii") + b"\n")
+                await upstream_out.drain()
+                await relay(reader, writer, upstream_in, upstream_out)
+            finally:
+                await close(upstream_out)
+        except (OSError, ExceptionGroup):
+            pass
+        finally:
+            await close(writer)
+
+    # The only interface is the private loopback inside the worker namespace.
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    async with server:
+        if not server.sockets:
+            raise RunnerError("Could not open the private proxy listener")
+        port = server.sockets[0].getsockname()[1]
+        yield f"http://127.0.0.1:{port}"
 
 
 def environment(provider: Provider, scratch: Path, credential: bytes) -> dict[str, str]:
@@ -187,16 +256,13 @@ async def invoke(
         raise RunnerError("The CLI runner could not open its private pipes")
     writer = asyncio.create_task(submit(process.stdin, payload))
     reader = asyncio.create_task(capture(process.stdout))
-    finished = False
     try:
         async with asyncio.timeout(timeout):
             _, output = await asyncio.gather(writer, reader)
             exit_code = await process.wait()
-            finished = True
     finally:
-        if not finished:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
         writer.cancel()
         reader.cancel()
         await asyncio.gather(writer, reader, return_exceptions=True)
@@ -219,6 +285,9 @@ async def run(provider: Provider, payload: bytes, model: str | None = None) -> C
         raise RunnerError("Expected a JSON extraction request") from None
     if not isinstance(request, dict):
         raise RunnerError("Expected a JSON extraction request")
+    info = SECRET.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise RunnerError("The provider secret must be private to the worker user")
     with SECRET.open("rb") as source:
         credential = source.read(MAX_CREDENTIAL + 1)
     if len(credential) > MAX_CREDENTIAL:
@@ -226,7 +295,14 @@ async def run(provider: Provider, payload: bytes, model: str | None = None) -> C
     with TemporaryDirectory(prefix="relance-llm-", dir=SCRATCH) as folder:
         scratch = Path(folder)
         env = environment(provider, scratch, credential)
-        return await invoke(command(provider, scratch, model), env, scratch, payload)
+        async with loopback_proxy(provider) as proxy_url:
+            env.update(
+                HTTPS_PROXY=proxy_url,
+                HTTP_PROXY=proxy_url,
+                https_proxy=proxy_url,
+                http_proxy=proxy_url,
+            )
+            return await invoke(command(provider, scratch, model), env, scratch, payload)
 
 
 def main() -> int:
@@ -235,7 +311,7 @@ def main() -> int:
         return 2
     provider: Provider = "claude" if sys.argv[1] == "claude" else "codex"
     try:
-        require_isolation()
+        require_isolation(require_provider_mounts=True)
         payload = sys.stdin.buffer.read(MAX_INPUT + 1)
         result = asyncio.run(run(provider, payload, os.environ.get("RELANCE_LLM_MODEL")))
         sys.stdout.buffer.write(result.stdout)
