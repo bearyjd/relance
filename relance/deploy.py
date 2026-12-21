@@ -226,6 +226,8 @@ def main(service: str) -> None:
             "uvicorn",
             APPS[service],
             "--factory",
+            "--lifespan",
+            "on",
             "--host",
             os.environ["RELANCE_BIND_HOST"],
             "--port",

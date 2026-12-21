@@ -102,6 +102,10 @@ outside that mount. Configure these values locally before the first start.
   in the list if you also use the loopback health probe.
 
 Start with `podman compose -p relance-live -f compose.yaml -f compose.signal.yaml up -d --build`.
+The live gateway checks that the socket returns exactly the configured account
+before it starts serving HTTP, and checks again on each Signal connection. If
+startup fails, check the daemon, socket permissions, and configured ACI locally,
+then restart the gateway.
 Run the owner-operated read-only contract check documented in
 [the Signal contract](signal-cli-contract.md) before enabling conversations.
 The live overlay has not been tested with a linked account.

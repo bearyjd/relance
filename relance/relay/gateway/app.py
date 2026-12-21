@@ -5,7 +5,7 @@ import json
 import os
 import secrets
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
@@ -112,8 +112,16 @@ def create_app(
     adapter: SignalAdapter,
     tokens: GatewayTokens,
     link_health: LinkHealth | None = None,
+    *,
+    verify_owner_on_startup: bool = False,
 ) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        if verify_owner_on_startup:
+            await adapter.verify_owner()
+        yield
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     ingest_open = False
     self_queue: asyncio.Queue[bytes | None] | None = None
 
@@ -209,6 +217,9 @@ def create_app(
 
 def from_env() -> FastAPI:
     """ASGI factory for the private socket-mounted gateway service."""
+    mode = os.environ.get("RELANCE_DEPLOY_MODE", "simulator")
+    if mode not in {"simulator", "live"}:
+        raise ValueError("Invalid Signal gateway deployment mode")
     notify = os.environ.get("RELANCE_SIGNAL_NOTIFY_SELF", "false")
     if notify not in {"false", "true"}:
         raise ValueError("RELANCE_SIGNAL_NOTIFY_SELF must be true or false")
@@ -226,4 +237,6 @@ def from_env() -> FastAPI:
     )
     topic = os.environ.get("RELANCE_NTFY_TOPIC_URL", "")
     health = LinkHealth(float(os.environ.get("RELANCE_SIGNAL_SILENCE_SECONDS", "86400")), topic)
-    return create_app(adapter, tokens, health if topic else None)
+    return create_app(
+        adapter, tokens, health if topic else None, verify_owner_on_startup=mode == "live"
+    )
