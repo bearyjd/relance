@@ -6,7 +6,13 @@ import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector, InvalidProtectedField
-from relance.extraction.examples import MAX_EXAMPLE_INPUT, MAX_EXAMPLES, CorrectionExample, Feedback
+from relance.extraction.examples import (
+    MAX_EXAMPLE_ANSWER,
+    MAX_EXAMPLE_INPUT,
+    MAX_EXAMPLES,
+    CorrectionExample,
+    Feedback,
+)
 
 MAX_FEEDBACK_SOURCES = 30
 
@@ -62,7 +68,10 @@ class CorrectionStore:
         if not excerpt:
             return False
         sample = CorrectionExample(
-            action=action, excerpt=excerpt, previous=item["summary"], corrected=corrected
+            action=action,
+            excerpt=excerpt,
+            previous=item["summary"][:MAX_EXAMPLE_ANSWER],
+            corrected=corrected,
         )
         row_id = uuid4()
         connection.execute(

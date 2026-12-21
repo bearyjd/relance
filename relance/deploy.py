@@ -106,6 +106,7 @@ GRANTS = (
     "GRANT UPDATE (status, snoozed_until, resolution, dismiss_reason, closed_at, updated_at) "
     "ON crm.items TO relance_web",
     "GRANT INSERT ON crm.item_events TO relance_web",
+    "GRANT INSERT ON crm.corrections TO relance_web",
     "GRANT USAGE ON SEQUENCE crm.item_events_id_seq TO relance_web",
     "GRANT USAGE ON SCHEMA knowledge TO relance_web",
     "GRANT SELECT ON knowledge.notes, knowledge.candidate_source_privacy TO relance_web",
