@@ -91,3 +91,16 @@ def test_busy_search_returns_before_opening_a_database_connection(
     with pytest.raises(SearchTimedOut):
         search.render("synthetic", None, lambda results, _: results)
     unexpected.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [psycopg.errors.QueryCanceled, psycopg.OperationalError])
+def test_failed_connection_returns_the_search_slot(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    search = SearchStore("unused", FieldProtector(secrets.token_bytes(32)))
+    connect = MagicMock(side_effect=error)
+    monkeypatch.setattr(psycopg, "connect", connect)
+    for _ in range(search_module.MAX_CONCURRENT_SEARCHES + 1):
+        with pytest.raises(SearchTimedOut):
+            search.render("synthetic", None, lambda results, _: results)
+    assert connect.call_count == search_module.MAX_CONCURRENT_SEARCHES + 1

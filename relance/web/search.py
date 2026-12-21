@@ -94,7 +94,11 @@ class SearchStore:
                 self._database_url,
                 row_factory=dict_row,
                 connect_timeout=3,
-                options="-c statement_timeout=4000",
+                keepalives_idle=5,
+                keepalives_interval=2,
+                keepalives_count=2,
+                tcp_user_timeout=10_000,
+                options="-c statement_timeout=4000 -c idle_in_transaction_session_timeout=6000",
             ) as connection:
                 connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
                 results, choices = self._find(connection, term, conversation, deadline)
@@ -102,7 +106,7 @@ class SearchStore:
                 rendered = draw(results, choices)
                 _remaining_for_cpu(deadline)
                 return rendered
-        except psycopg.errors.QueryCanceled:
+        except (psycopg.errors.QueryCanceled, psycopg.OperationalError):
             raise SearchTimedOut from None
         finally:
             self._slots.release()
@@ -151,13 +155,13 @@ class SearchStore:
             note_ids=[row["id"] for row in notes],
             visible=[row["id"] for row in visible],
         )
-        messages = (
+        messages, final_limited = (
             self._message_results(connection, conversation, scanned, term, deadline)
             if conversation is not None and scanned
-            else []
+            else ([], False)
         )
         choices = [row for row in visible if row["id"] == conversation]
-        return Matches(items, notes, messages, limited), choices
+        return Matches(items, notes, messages, limited or final_limited), choices
 
     @staticmethod
     def _derived(
@@ -313,23 +317,29 @@ class SearchStore:
         ids: list[UUID],
         term: str,
         deadline: float,
-    ) -> list[DictRow]:
+    ) -> tuple[list[DictRow], bool]:
         _remaining(connection, deadline)
         rows = connection.execute(
             """
-            SELECT id, sent_at, body_enc, key_version FROM ingest.messages
-             WHERE conversation_id = %s AND id = ANY(%s) AND octet_length(body_enc) <= %s
+            SELECT id, sent_at, key_version,
+                   CASE WHEN octet_length(body_enc) <= %s THEN body_enc END AS body_enc
+              FROM ingest.messages
+             WHERE conversation_id = %s AND id = ANY(%s) AND body_enc IS NOT NULL
              ORDER BY sent_ts_ms DESC, id DESC
             """,
-            (conversation, ids, MAX_SEARCH_BODY_BYTES),
+            (MAX_SEARCH_BODY_BYTES, conversation, ids),
         ).fetchall()
         hits = []
+        limited = False
         for row in rows:
             _remaining_for_cpu(deadline)
+            if row["body_enc"] is None:
+                limited = True
+                continue
             excerpt = _excerpt(self._body(row), term)
             if excerpt is not None:
                 hits.append({"id": row["id"], "sent_at": row["sent_at"], "excerpt": excerpt})
-        return hits
+        return hits, limited
 
     def _body(self, row: DictRow) -> str:
         return self._protector.reveal(
