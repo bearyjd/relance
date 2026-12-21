@@ -54,7 +54,7 @@ class DerivedRedactions:
                        source_redacted = true, updated_at = now()
                  WHERE item.conversation_id = %s AND NOT item.source_redacted
                    AND EXISTS (
-                       SELECT 1 FROM crm.item_sources source
+                       SELECT 1 FROM crm.item_source_privacy source
                         WHERE source.item_id = item.id AND source.message_id = %s
                    )
                  RETURNING item.id, item.status
@@ -69,7 +69,7 @@ class DerivedRedactions:
             DELETE FROM crm.corrections correction
              WHERE correction.conversation_id = %s
                AND (correction.source_message_ids @> ARRAY[%s]::uuid[] OR EXISTS (
-                   SELECT 1 FROM crm.item_sources source
+                   SELECT 1 FROM crm.item_source_privacy source
                     JOIN crm.items item ON item.id = source.item_id
                     WHERE source.item_id = correction.item_id AND source.message_id = %s
                       AND item.conversation_id = correction.conversation_id
