@@ -34,9 +34,11 @@ class Leases:
         self._url = url
 
     def _connect(self) -> Connection:
-        return psycopg.connect(
+        connection = psycopg.connect(
             self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
         )
+        connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        return connection
 
     @staticmethod
     def _locked_time(connection: Connection) -> datetime:
@@ -103,11 +105,11 @@ class Leases:
     def settle(self, lease: Lease, apply: Callable[[Connection], object]) -> bool:
         """Commit scoped derivatives and acknowledge the matched jobs in the same transaction."""
         with self._connect() as connection:
-            now = self._locked_time(connection)
-            if not self._current_rows(connection, lease, now):
+            self._locked_time(connection)
+            if not self._enabled(connection, lease.conversation, exclusive=True):
                 self._release(connection, lease)
                 return False
-            if not self._enabled(connection, lease.conversation, exclusive=True):
+            if not self._current_rows(connection, lease):
                 self._release(connection, lease)
                 return False
             apply(connection)
@@ -121,7 +123,7 @@ class Leases:
         """Persist a capped retry delay after a transient provider error."""
         with self._connect() as connection:
             now = self._locked_time(connection)
-            rows = self._current_rows(connection, lease, now)
+            rows = self._current_rows(connection, lease)
             if not rows:
                 self._release(connection, lease)
                 return False
@@ -135,11 +137,12 @@ class Leases:
             return True
 
     @staticmethod
-    def _current_rows(connection: Connection, lease: Lease, now: datetime) -> list[DictRow]:
+    def _current_rows(connection: Connection, lease: Lease) -> list[DictRow]:
         rows = connection.execute(
             "SELECT message_id, event_seq, attempts FROM core.extraction_pending "
-            "WHERE lease_id = %s AND conversation_id = %s AND lease_until > %s ORDER BY event_seq",
-            (lease.id, lease.conversation, now),
+            "WHERE lease_id = %s AND conversation_id = %s AND lease_until > clock_timestamp() "
+            "ORDER BY event_seq",
+            (lease.id, lease.conversation),
         ).fetchall()
         actual = tuple(Work(row["message_id"], row["event_seq"]) for row in rows)
         return rows if actual == lease.jobs else []

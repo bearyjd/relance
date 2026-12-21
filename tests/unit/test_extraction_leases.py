@@ -52,6 +52,7 @@ def test_lease_acknowledges_only_current_generation_and_defers_without_dropping_
     apply = MagicMock()
     connection.execute.side_effect = [
         *clock,
+        enabled,
         response(rows=[{"message_id": message, "event_seq": 2, "attempts": 0}]),
         response(),
     ]
@@ -68,6 +69,6 @@ def test_lease_acknowledges_only_current_generation_and_defers_without_dropping_
         message,
     )
 
-    connection.execute.side_effect = [*clock, current, enabled, response()]
+    connection.execute.side_effect = [*clock, enabled, current, response()]
     assert leases.settle(claimed, apply)
     apply.assert_called_once_with(connection)
