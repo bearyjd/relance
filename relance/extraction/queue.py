@@ -7,6 +7,8 @@ from uuid import UUID
 
 import psycopg
 
+from relance.crm.corrections import prune_stale_corrections
+
 from .reader import IngestReader
 from .redactions import RETRACTIONS, DerivedRedactions, SourceEvent
 
@@ -69,7 +71,8 @@ class ExtractionQueue:
     def _record(
         self, connection: psycopg.Connection[tuple[object, ...]], event: IngestEvent
     ) -> None:
-        if event.type not in WORK and event.type not in RETRACTIONS:
+        cleanup_only = event.type == "message.correction_invalidated"
+        if not cleanup_only and event.type not in WORK and event.type not in RETRACTIONS:
             return
         conversation = event.conversation_id
         message = event.message_id
@@ -77,6 +80,9 @@ class ExtractionQueue:
             raise ValueError(
                 "Relevant ingest events require conversation and message IDs and a timestamp"
             )
+        if cleanup_only:
+            prune_stale_corrections(connection, conversation, message)
+            return
         current = connection.execute(
             "SELECT conversation_id, lease_id FROM core.extraction_pending WHERE message_id = %s",
             (message,),
@@ -91,6 +97,8 @@ class ExtractionQueue:
                     "WHERE conversation_id = %s AND lease_id = %s",
                     (conversation, current[1]),
                 )
+        if event.type == "message.edited":
+            prune_stale_corrections(connection, conversation, message)
         if event.type in RETRACTIONS:
             self._redactions.apply(
                 SourceEvent(event.type, conversation, message), connection=connection

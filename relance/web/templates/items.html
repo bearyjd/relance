@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
+{% if feedback_unavailable %}<p role="status">Feedback needs an available source.</p>{% endif %}
 <nav aria-label="Item views">
   {% for key, label in views.items() %}
     <a href="/items?view={{ key }}"{% if key == current_view %} aria-current="page"{% endif %}>{{ label }}</a>

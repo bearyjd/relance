@@ -6,6 +6,9 @@ from collections.abc import Mapping
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pydantic import ValidationError
+
+from .examples import MAX_EXAMPLES, CorrectionExample
 from .provider import ExtractionInput, Message, OpenItem
 
 # Match URLs before email and account numbers so one placeholder covers a whole URL.
@@ -60,8 +63,12 @@ class Redactions:
 
 def redact(request: ExtractionInput) -> tuple[ExtractionInput, Redactions]:
     """Copy the request with detectable identifiers replaced. Keep the map local."""
-    if request["examples"]:
-        raise ValueError("Cloud extraction examples require a redaction schema")
+    if len(request["examples"]) > MAX_EXAMPLES:
+        raise ValueError("Cloud extraction has too many correction examples")
+    try:
+        examples = [CorrectionExample.model_validate(row) for row in request["examples"]]
+    except ValidationError:
+        raise ValueError("Cloud extraction examples require a redaction schema") from None
     try:
         timezone = ZoneInfo(request["timezone"]).key
     except (TypeError, ValueError, ZoneInfoNotFoundError):
@@ -115,13 +122,24 @@ def redact(request: ExtractionInput) -> tuple[ExtractionInput, Redactions]:
             "summary": SENSITIVE.sub(replace, item["summary"]),
         }
 
+    def example_replacement(match: re.Match[str]) -> str:
+        return match[0] if match["date"] is not None else "[redacted example value]"
+
     result: ExtractionInput = {
         "now": timestamp(request["now"]),
         "timezone": timezone,
         "conversation": {"type": conversation["type"], "knowledge": conversation["knowledge"]},
         "participants": [alias(value, PARTICIPANT) for value in request["participants"]],
         "open_items": [open_item(item) for item in request["open_items"]],
-        "examples": [],
+        "examples": [
+            {
+                "action": example.action,
+                "excerpt": SENSITIVE.sub(example_replacement, example.excerpt),
+                "previous": SENSITIVE.sub(example_replacement, example.previous),
+                "corrected": SENSITIVE.sub(example_replacement, example.corrected),
+            }
+            for example in examples
+        ],
         "context": [message(row) for row in request["context"]],
         "new": [message(row) for row in request["new"]],
     }

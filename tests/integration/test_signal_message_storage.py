@@ -260,6 +260,7 @@ def test_message_lifecycle() -> None:
         assert store.messages(conversation, 100) is None
         events = [row for row in store.events(0, 100) if row["conversation_id"] == conversation]
         assert [(row["type"], row["message_id"]) for row in events] == [
+            ("message.correction_invalidated", message),
             ("message.erased", message),
             ("message.quote_erased", quoted),
         ]

@@ -135,7 +135,9 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   Work keeps one row per distinct pending message. Repeated edits update its activity time and can
   reset retry eligibility. Quote retractions preserve provider backoff and leave the conversation's
   idle timestamp unchanged. Quote-only work becomes eligible when its retry timestamp is reached.
-  Disabling a conversation hides its work events from the extraction feed. Re-enabling resumes
+  Disabling a conversation hides extraction work from the feed. A previously committed edit can
+  still produce a body-free correction invalidation while the conversation is disabled.
+  Re-enabling resumes
   from the current cursor and does not replay history skipped while disabled. A remote erasure removes
   pending work without leaving a second message or conversation identifier in the queue. Ingest's
   existing event order and tombstones prevent later edits of a remotely erased message.
@@ -174,7 +176,11 @@ Details, prompt, schema and metrics are in `EVAL.md`.
 
 ## Q4. Correction loop
 
-Done, Not-a-task, Wrong and edits write a `corrections` row: the input snippet (encrypted), what the model said, what you said. Extraction adds up to 6 examples from the **same conversation, then same contact**, plus fixed synthetic ones. Real text never crosses into another conversation's prompt. Examples die with their source messages.
+Done, Not-a-task and Wrong record encrypted feedback when reviewable sources are available.
+Each example keeps a bounded input excerpt, the model's item classification, and the owner's decision.
+A source longer than the excerpt budget is omitted, so clipping never exposes part of an identifier.
+The feedback captures the full set of privacy dependencies and their source revisions. An edit or
+erasure invalidates the saved example, even when it affected an uncited input. Extraction adds up to 6 examples from the **same conversation, then same contact**, plus fixed synthetic ones. Real text never crosses into another conversation's prompt. Examples die with their source messages.
 **Trade-off:** slower learning than a global pool, in exchange for no cross-conversation leakage.
 
 ## Q5. Identity

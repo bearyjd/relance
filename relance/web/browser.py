@@ -21,10 +21,13 @@ from fastapi import Path as RoutePath
 from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from psycopg.rows import DictRow
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.extraction.examples import Feedback
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
 
@@ -37,6 +40,11 @@ ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
 LOGIN_CSRF = "__Host-relance-login"
 MAX_FORM = 8192
+CORRECTIONS: dict[Action, tuple[Feedback, str]] = {
+    Action.DONE: ("done", "Completed by the owner"),
+    Action.NOT_A_TASK: ("not_a_task", "Not a task"),
+    Action.WRONG: ("wrong", "Incorrect extraction"),
+}
 LOGIN_WINDOW = 60
 LOGIN_FAILURES = 5
 
@@ -109,6 +117,7 @@ def create_app(
     items: ItemStore | None = None,
     search: SearchStore | None = None,
     contacts: Contacts | None = None,
+    corrections: CorrectionStore | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -284,7 +293,7 @@ def create_app(
         )
 
     @app.get("/items")
-    async def list_items(request: Request, view: str = "today") -> Response:
+    async def list_items(request: Request, view: str = "today", feedback: str = "") -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
@@ -300,6 +309,7 @@ def create_app(
             current_view=view,
             items=rows[:100],
             overflow=len(rows) > 100,
+            feedback_unavailable=corrections is not None and feedback == "unavailable",
         )
 
     @app.post("/items/{conversation}/{ref}")
@@ -333,25 +343,31 @@ def create_app(
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid item revision") from None
         until = datetime.now(UTC) + timedelta(hours=24) if action == Action.SNOOZE else None
-        try:
-            await asyncio.to_thread(
-                sessions.authorized_write,
-                token,
-                lambda txn: items.apply_owner_action(
-                    conversation,
-                    ref,
-                    action,
-                    until=until,
-                    transaction=txn,
-                    expected_updated_at=shown_at,
-                    expected_sources=values["evidence"],
-                ),
+
+        def apply(transaction: psycopg.Connection[DictRow]) -> bool:
+            items.apply_owner_action(
+                conversation,
+                ref,
+                action,
+                until=until,
+                transaction=transaction,
+                expected_updated_at=shown_at,
+                expected_sources=values["evidence"],
             )
+            feedback = CORRECTIONS.get(action)
+            return (
+                corrections.record(transaction, conversation, ref, *feedback)
+                if corrections is not None and feedback is not None
+                else True
+            )
+
+        try:
+            recorded = await asyncio.to_thread(sessions.authorized_write, token, apply)
         except ItemNotFound:
             raise HTTPException(status_code=404, detail="Item unavailable") from None
         except InvalidTransition:
             raise HTTPException(status_code=409, detail="Item state changed") from None
-        return RedirectResponse("/items", 303)
+        return RedirectResponse("/items" if recorded else "/items?feedback=unavailable", 303)
 
     def show_search(
         request: Request,
@@ -618,4 +634,5 @@ def from_env() -> FastAPI:
         items=ItemStore(database),
         search=SearchStore(database, protector),
         contacts=Contacts(),
+        corrections=CorrectionStore(database, protector),
     )
