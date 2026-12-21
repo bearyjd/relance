@@ -136,3 +136,20 @@ def test_host_cancellation_removes_worker_before_stopping_its_controller(
         assert order == ["remove", "controller stopped"]
 
     asyncio.run(exercise())
+
+
+def test_engine_removal_failure_preserves_generic_exchange_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    credential = tmp_path / "fixture"
+    credential.write_text("synthetic credential")
+    credential.chmod(0o400)
+    process = AsyncMock(side_effect=[TimeoutError, CLIResponse(4, b"synthetic engine details")])
+    monkeypatch.setattr(runner, "invoke", process)
+
+    with pytest.raises(ProviderInterrupted, match="could not be verified") as failure:
+        asyncio.run(launcher.PodmanTransport(IMAGE, {"claude": credential})(REQUEST))
+
+    assert "Could not confirm isolated worker removal" in caplog.text
+    assert "synthetic engine details" not in caplog.text
+    assert "synthetic engine details" not in str(failure.value)
