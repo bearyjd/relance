@@ -3,6 +3,8 @@
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
+from ipaddress import ip_address
+from subprocess import DEVNULL, PIPE, TimeoutExpired, run
 from threading import BoundedSemaphore
 from time import monotonic
 from typing import TypeVar
@@ -10,6 +12,7 @@ from uuid import UUID
 
 import psycopg
 from psycopg.abc import PQGen
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
@@ -52,6 +55,35 @@ class _SearchConnection(psycopg.Connection[DictRow]):
             gen.close()
             self.close()
             raise SearchTimedOut from None
+
+
+def _numeric_dsn(database_url: str, deadline: float) -> str:
+    parameters = conninfo_to_dict(database_url)
+    host = str(parameters.get("host", ""))
+    if not host or host.startswith(("/", "@")):
+        return database_url
+    if "," in host or "," in str(parameters.get("hostaddr", "")):
+        raise SearchTimedOut
+    if parameters.get("hostaddr"):
+        return database_url
+    try:
+        address = str(ip_address(host))
+    except ValueError:
+        try:
+            result = run(  # noqa: S603 - fixed executable, separate hostname argument
+                ["/usr/bin/getent", "ahosts", "--", host],
+                stdin=DEVNULL,
+                stdout=PIPE,
+                stderr=DEVNULL,
+                timeout=min(1.0, deadline - monotonic()),
+                check=False,
+            )
+            if result.returncode != 0 or not result.stdout:
+                raise SearchTimedOut
+            address = str(ip_address(result.stdout.split()[0].decode("ascii")))
+        except (TimeoutExpired, OSError, ValueError):
+            raise SearchTimedOut from None
+    return make_conninfo(database_url, hostaddr=address)
 
 
 def normalize(term: str) -> str:
@@ -116,7 +148,7 @@ class SearchStore:
         try:
             with closing(
                 _SearchConnection.connect(
-                    self._database_url,
+                    _numeric_dsn(self._database_url, deadline),
                     row_factory=dict_row,
                     connect_timeout=3,
                     options="-c statement_timeout=4000 -c idle_in_transaction_session_timeout=6000",

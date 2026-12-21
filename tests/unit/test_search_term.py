@@ -29,7 +29,7 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
     monkeypatch.setattr(
         search_module._SearchConnection, "connect", lambda *args, **kwargs: connection
     )
-    search = SearchStore("unused", protector)
+    search = SearchStore("", protector)
     eligible = MagicMock()
     eligible.fetchone.return_value = {"id": scope}
     denied = MagicMock()
@@ -84,7 +84,7 @@ def test_excerpt_position_accounts_for_unicode_case_folding() -> None:
 def test_busy_search_returns_before_opening_a_database_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    search = SearchStore("unused", FieldProtector(secrets.token_bytes(32)))
+    search = SearchStore("", FieldProtector(secrets.token_bytes(32)))
     unexpected = MagicMock(side_effect=AssertionError("Undesired connection"))
     monkeypatch.setattr(search_module._SearchConnection, "connect", unexpected)
     for _ in range(search_module.MAX_CONCURRENT_SEARCHES):
@@ -98,10 +98,24 @@ def test_busy_search_returns_before_opening_a_database_connection(
 def test_failed_connection_returns_the_search_slot(
     monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
-    search = SearchStore("unused", FieldProtector(secrets.token_bytes(32)))
+    search = SearchStore("", FieldProtector(secrets.token_bytes(32)))
     connect = MagicMock(side_effect=error)
     monkeypatch.setattr(search_module._SearchConnection, "connect", connect)
     for _ in range(search_module.MAX_CONCURRENT_SEARCHES + 1):
         with pytest.raises(SearchTimedOut):
             search.render("synthetic", None, lambda results, _: results)
     assert connect.call_count == search_module.MAX_CONCURRENT_SEARCHES + 1
+
+
+def test_search_bounds_named_database_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    from subprocess import CompletedProcess, TimeoutExpired
+    from time import monotonic
+
+    resolution = MagicMock(return_value=CompletedProcess([], 0, b"192.0.2.10 STREAM postgres\n"))
+    monkeypatch.setattr(search_module, "run", resolution)
+    dsn = search_module._numeric_dsn("host=postgres dbname=relance", monotonic() + 4)
+    assert "host=postgres" in dsn and "hostaddr=192.0.2.10" in dsn
+    assert resolution.call_args.kwargs["timeout"] == 1
+    resolution.side_effect = TimeoutExpired([], 1)
+    with pytest.raises(SearchTimedOut):
+        search_module._numeric_dsn("host=postgres dbname=relance", monotonic() + 4)

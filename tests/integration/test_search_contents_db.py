@@ -166,7 +166,12 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
                 tx: psycopg.Connection[DictRow], *_args: object
             ) -> tuple[Matches, list[DictRow]]:
                 opened.append(tx)
-                tx.execute("SELECT pg_sleep(2)")
+                start = monotonic()
+                try:
+                    tx.execute("SELECT pg_sleep(2)")
+                except SearchTimedOut:
+                    assert tx.closed and monotonic() - start < 1.5
+                    raise
                 raise AssertionError("The wait deadline did not interrupt the read")
 
             local.setattr(search, "_find", slow_read)
@@ -219,6 +224,8 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
         assert after.items == []
         assert [row["subject"] for row in after.notes] == ["Note"]
         assert [row["id"] for row in after.messages] == [active_id]
+        with psycopg.connect(url) as change:
+            change.execute("UPDATE ingest.messages SET body_enc = NULL WHERE id = %s", (large,))
         collect_ids = search._message_ids
 
         with monkeypatch.context() as local:
@@ -230,7 +237,7 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
                 tx: psycopg.Connection[DictRow], scope: UUID, term: str, deadline: float
             ) -> tuple[list[UUID], bool]:
                 ids, limited = collect_ids(tx, scope, term, deadline)
-                assert active_id in ids
+                assert active_id in ids and not limited
                 with psycopg.connect(url) as change:
                     change.execute(
                         "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE",
@@ -301,6 +308,13 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
             }
         )
         assert pending is not None
+        followup = ingest.ingest(
+            {
+                "sourceUuid": active_sender,
+                "dataMessage": {"timestamp": 1760000000007, "message": "Fixture needle again"},
+            }
+        )
+        assert followup is not None
         take_batch = search._message_batch
 
         read_batches: list[list[UUID]] = []
@@ -314,22 +328,25 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
         ) -> tuple[list[UUID], bool]:
             read_batches.append(ids)
             if len(read_batches) == 1:
-                assert ids == [pending]
+                assert ids == [followup]
                 result = take_batch(tx, scope, ids, term, deadline)
-                assert result[0] == [pending]
+                assert result[0] == [followup]
                 assert ingest.disable(first)
                 never_decrypt = MagicMock(
                     side_effect=AssertionError("Disabled bodies were decrypted")
                 )
                 monkeypatch.setattr(search, "_body", never_decrypt)
                 return result
-            return take_batch(tx, scope, ids, term, deadline)
+            assert ids == [pending]
+            with pytest.raises(SearchUnavailable):
+                take_batch(tx, scope, ids, term, deadline)
+            raise SearchUnavailable
 
         monkeypatch.setattr(search_module, "MESSAGE_BATCH", 1)
         monkeypatch.setattr(search, "_message_batch", disable_between_batches)
         with pytest.raises(SearchUnavailable):
             search.render("fixture needle", first, lambda matches, _: matches)
-        assert read_batches == [[pending], [large]]
+        assert read_batches == [[followup], [pending]]
         with pytest.raises(SearchUnavailable):
             search.render("fixture needle", second, lambda matches, _: matches)
     finally:
