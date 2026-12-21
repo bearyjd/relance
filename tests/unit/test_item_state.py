@@ -1,8 +1,10 @@
 from datetime import UTC, datetime, timedelta
+from typing import cast
+from uuid import uuid4
 
 import pytest
 
-from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
+from relance.crm.items import Action, InvalidTransition, ItemState, ItemStore, plan_transition
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 OLD = NOW - timedelta(days=8)
@@ -66,3 +68,9 @@ def test_invalid_times_and_transitions_fail_closed() -> None:
         plan_transition(state, Action.AGED_OUT, NOW)
     with pytest.raises(InvalidTransition, match="current state"):
         plan_transition(plan_transition(state, Action.DONE, NOW), Action.AUTO_DONE, NOW)
+
+
+def test_raw_action_is_rejected_before_opening_a_transaction() -> None:
+    for value in ("done", "unsupported"):
+        with pytest.raises(InvalidTransition, match="Unknown item action"):
+            ItemStore("unused").apply_owner_action(uuid4(), 1, cast(Action, value))

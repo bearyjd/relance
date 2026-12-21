@@ -75,12 +75,18 @@ RULES = {
 }
 
 
+def rule_for(action: Action) -> Rule:
+    if not isinstance(action, Action):
+        raise InvalidTransition("Unknown item action")
+    return RULES[action]
+
+
 def plan_transition(
     state: ItemState, action: Action, now: datetime, *, until: datetime | None = None
 ) -> ItemState:
     if now.utcoffset() is None or (until is not None and until.utcoffset() is None):
         raise InvalidTransition("Item actions require timezone-aware timestamps")
-    rule = RULES[action]
+    rule = rule_for(action)
     if state.status not in rule.allowed:
         raise InvalidTransition("Item action is unavailable in its current state")
     if action == Action.SNOOZE:
@@ -112,7 +118,7 @@ class ItemStore:
     def apply_owner_action(
         self, conversation: UUID, ref: int, action: Action, *, until: datetime | None = None
     ) -> ItemState:
-        rule = RULES[action]
+        rule = rule_for(action)
         if rule.actor != "user":
             raise InvalidTransition("An owner action must come from the owner action set")
         with psycopg.connect(
