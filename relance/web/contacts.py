@@ -50,6 +50,7 @@ class Contacts:
 
     def page(self, contact: UUID) -> ContactPage:
         with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             scope = connection.execute(
                 """
                 SELECT conversation.id, conversation.title
@@ -93,7 +94,7 @@ class Contacts:
                  WHERE identity.contact_id = %s AND conversation.id = ANY(%s)
                    AND conversation.enabled AND NOT item.source_redacted
                    AND NOT EXISTS (
-                       SELECT 1 FROM crm.item_sources link
+                       SELECT 1 FROM crm.item_source_privacy link
                        LEFT JOIN ingest.messages source ON source.id = link.message_id
                         AND source.conversation_id = conversation.id
                        WHERE link.item_id = item.id

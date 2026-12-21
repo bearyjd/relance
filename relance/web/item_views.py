@@ -31,12 +31,13 @@ class ItemViews:
                             ELSE item.summary END AS summary,
                        CASE WHEN NOT safety.hidden THEN item.due_hint END AS due_hint,
                        CASE WHEN NOT safety.hidden THEN item.due_at END AS due_at,
-                       item.snoozed_until, item.maybe_done,
+                       item.snoozed_until, item.maybe_done, identity.contact_id,
                        (item.source_redacted OR safety.hidden) AS source_redacted,
                        conversation.id AS conversation_id,
                        conversation.title, COALESCE(src.ids, ARRAY[]::uuid[]) AS source_ids
                   FROM crm.items item
                   JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
+                  LEFT JOIN ingest.identities identity ON identity.id = item.identity_id
                   CROSS JOIN LATERAL (
                       SELECT EXISTS (
                           SELECT 1 FROM crm.item_source_privacy link
