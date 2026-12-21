@@ -24,4 +24,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Restore the pre-upgrade backup to revert this schema")
+    raise RuntimeError("Revision 0004 requires a compatible forward fix. See docs/HUMAN_STEPS.md.")

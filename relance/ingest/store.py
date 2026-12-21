@@ -97,6 +97,7 @@ class IngestStore:
                 async with connection:
                     cursor = await connection.execute(
                         "SELECT NOT current_setting('transaction_read_only')::boolean AND "
+                        "has_schema_privilege('ingest', 'USAGE') AND "
                         "EXISTS (SELECT 1 FROM pg_attribute "
                         "WHERE attrelid = to_regclass('ingest.messages') "
                         "AND attname = 'writer_revision' AND attnotnull "

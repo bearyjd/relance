@@ -39,15 +39,28 @@ private file, then revoke all active rows in `core.web_sessions`. Replace the
 mounted verifier and restart the browser service. Retain the original verifier
 only according to your credential backup policy.
 
-## Upgrade and rollback at schema revision 0004
+## Upgrade and recover at schema revision 0004
 
 1. Stop every ingest writer and let its database transactions finish. Take a
    backup and run the migration to revision 0004.
 2. Start the updated ingest writers after the migration commits. PostgreSQL
    rejects inserts from older ingest code after the migration, even if an old
    process reconnects. Existing messages stay readable.
-3. For rollback, keep ingest stopped and deploy a compatible forward fix.
-   Running a previous binary against revision 0004 leaves ingest unavailable.
-   Restoring a pre-upgrade backup returns the database to the older revision
-   and discards later writes and retractions. Keep ingest stopped until an
-   operator has accounted for those retractions before accepting new messages.
+### Recovery after a committed upgrade
+
+Deploy a compatible forward fix against revision 0004. A previous ingest binary
+cannot write to this revision.
+
+Restore a pre-upgrade backup only to a separate offline recovery target.
+Preserve the original revision 0004 database for a forward fix. Before the
+restore, stop all ingest writers, readers, and event consumers for the
+recovery target. Isolate the restored database from application traffic
+and keep its downstream outputs unavailable.
+
+Returning a restored copy to service requires reapplying every post-backup
+erasure and tombstone with a compatible recovery writer, reconciling affected
+downstream outputs, and verifying that both the restored database and the
+outputs exclude retracted content. Keep the copy isolated until those checks
+can be completed. Phase 5 will provide restore and reconciliation tooling.
+Use a compatible forward fix on the original database to recover revision
+0004 in the current release.

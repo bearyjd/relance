@@ -1,9 +1,6 @@
 # Status
 
-**Autonomous build: Phase 1 is blocked at integration.** Draft #24 needs
-an owner decision after the fourth defensive review flagged a mixed-version
-ingest rollout hazard. An older writer can re-admit a message covered by a
-new writer's delete tombstone. Compose and link-health integration remain pending.
+**Autonomous build: Phase 1 in progress.** Compose and link-health integration remain pending.
 
 | Item | State |
 |---|---|
@@ -14,7 +11,7 @@ new writer's delete tombstone. Compose and link-health integration remain pendin
 | P1 PR 4, database migrations | merged (#20); repeated and concurrent migrations tested against PostgreSQL |
 | P1 PR 5, Signal gateway | merged (#22); strict JSON decoding and routing review completed |
 | P1 PR 6, allowlisted text ingest | merged (#23); synthetic corpus replay verified |
-| P1 PR 7, message types | draft (#24); reaction finding fixed, mixed-version writer rollout requires review |
+| P1 PR 7, message types | merged (#24); simulated message handling and PostgreSQL cutover verified |
 | P1 PR 8, Signal identity | merged (#25); encrypted number observations, merge and undo verified |
 | P1 PR 9, browser | owner authentication and settings tested against synthetic input and Postgres |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
