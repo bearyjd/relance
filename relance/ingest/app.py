@@ -94,6 +94,23 @@ def create_app(
             raise HTTPException(status_code=404, detail="Conversation not available")
         return policy
 
+    @app.get("/v1/conversations/{conversation}/window")
+    def extraction_window(
+        conversation: UUID,
+        ids: Annotated[list[UUID], Query(min_length=1, max_length=30)],
+        authorization: Annotated[str, Header()] = "",
+    ) -> dict[str, Any]:
+        authorize(authorization)
+        try:
+            snapshot = store.extraction_window(conversation, ids)
+        except (psycopg.Error, InvalidProtectedField):
+            raise HTTPException(status_code=503, detail="Extraction window unavailable") from None
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Message IDs must be distinct") from None
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="Extraction window not available")
+        return snapshot
+
     return app
 
 

@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
@@ -19,6 +20,10 @@ from .message_types import Deletion, Reaction, edit_body, message_action, messag
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_TS = 253402300799999
+MESSAGE_COLUMNS = sql.SQL(
+    "id, from_me, author_key, sent_at, sent_ts_ms, kind, body_enc, key_version, "
+    "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds, edited_at"
+)
 
 
 @dataclass(frozen=True)
@@ -553,23 +558,56 @@ class IngestStore:
             if row is None:
                 return None
             records = connection.execute(
-                "SELECT id, from_me, author_key, sent_at, sent_ts_ms, kind, body_enc, key_version, "
-                "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds, edited_at "
-                "FROM ingest.messages WHERE conversation_id = %s "
-                "ORDER BY sent_ts_ms DESC, id DESC LIMIT %s",
+                sql.SQL(
+                    "SELECT {} FROM ingest.messages WHERE conversation_id = %s "
+                    "ORDER BY sent_ts_ms DESC, id DESC LIMIT %s"
+                ).format(MESSAGE_COLUMNS),
                 (conversation, limit),
             ).fetchall()
-            for record in records:
-                blob = record.pop("body_enc")
-                version = record.pop("key_version")
-                record["text"] = (
-                    None
-                    if blob is None
-                    else self._protector.reveal(
-                        "message",
-                        record["id"],
-                        blob,
-                        key_version=version,
-                    )
-                )
-            return list(reversed(records))
+            return self._decoded_messages(list(reversed(records)))
+
+    def extraction_window(self, conversation: UUID, ids: list[UUID]) -> dict[str, Any] | None:
+        if not 1 <= len(ids) <= 30 or len(set(ids)) != len(ids):
+            raise ValueError("An extraction window needs 1–30 distinct message IDs")
+        with self._connect() as connection:
+            policy = connection.execute(
+                "SELECT channel, type, knowledge_enabled FROM ingest.conversations "
+                "WHERE id = %s AND enabled FOR SHARE",
+                (conversation,),
+            ).fetchone()
+            if policy is None:
+                return None
+            fresh = connection.execute(
+                sql.SQL(
+                    "SELECT {} FROM ingest.messages WHERE conversation_id = %s "
+                    "AND id = ANY(%s) ORDER BY sent_ts_ms, id"
+                ).format(MESSAGE_COLUMNS),
+                (conversation, ids),
+            ).fetchall()
+            if len(fresh) != len(ids):
+                return None
+            first = fresh[0]
+            context = connection.execute(
+                sql.SQL(
+                    "SELECT {} FROM ingest.messages "
+                    "WHERE conversation_id = %s AND (sent_ts_ms, id) < (%s, %s) "
+                    "AND body_enc IS NOT NULL AND sent_at >= now() - interval '72 hours' "
+                    "ORDER BY sent_ts_ms DESC, id DESC LIMIT 20"
+                ).format(MESSAGE_COLUMNS),
+                (conversation, first["sent_ts_ms"], first["id"]),
+            ).fetchall()
+            return {
+                "policy": policy,
+                "messages": self._decoded_messages([*reversed(context), *fresh]),
+            }
+
+    def _decoded_messages(self, records: list[DictRow]) -> list[dict[str, Any]]:
+        for record in records:
+            blob = record.pop("body_enc")
+            version = record.pop("key_version")
+            record["text"] = (
+                None
+                if blob is None
+                else self._protector.reveal("message", record["id"], blob, key_version=version)
+            )
+        return records
