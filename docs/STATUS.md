@@ -1,6 +1,6 @@
 # Status
 
-**Phase 1 deployment and link health passed the simulator checks and reached the defensive review limit.** The live gateway startup check is the remaining high finding. Other Phase 1 work is merged.
+**Autonomous build: Phase 2 offline redaction has started.** Phase 1 Compose and link health are held at the defensive review limit on [draft PR #27](https://github.com/bearyjd/relance/pull/27).
 
 | Item | State |
 |---|---|
@@ -14,7 +14,8 @@
 | P1 PR 7, message types | merged (#24); simulated message handling and PostgreSQL cutover verified |
 | P1 PR 8, Signal identity | merged (#25); encrypted number observations, merge and undo verified |
 | P1 PR 9, browser | merged (#26); owner authentication and settings tested against synthetic input and Postgres |
-| P1 PR 10, deployment and link health | `needs-human`; see `reviews/feat-p1-health-and-runbook-3.md` |
+| P1 PR 10, deployment and link health | draft #27, `needs-human`; live startup account verification remains open |
+| P2 redaction | offline helper and fictional test cases; provider integration pending |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 

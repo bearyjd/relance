@@ -114,3 +114,13 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - The smoke checks recovery from PostgreSQL downtime and the simulator replay.
   Browser login and the discovery token are tested separately. After a host
   reboot, use the normal Compose startup procedure to run provisioning first.
+
+## feat/p2-redaction
+
+- The offline helper validates the shape of request-local aliases. The future
+  request builder owns alias allocation and reference validation because it
+  has the source records. Provider integration will restore only at explicit
+  display paths on validated results.
+- Pattern matching covers common identifier formats. Some formatted IBANs
+  can consume short adjacent words, and atypical identifiers may be missed.
+  The helper preserves the original text locally for display restoration.
