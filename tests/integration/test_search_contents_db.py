@@ -13,9 +13,16 @@ from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
+from relance.web import search as search_module
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
-from relance.web.search import MAX_SEARCH_BODY_BYTES, Matches, SearchStore, SearchUnavailable
+from relance.web.search import (
+    MAX_SEARCH_BODY_BYTES,
+    Matches,
+    SearchStore,
+    SearchTimedOut,
+    SearchUnavailable,
+)
 
 
 def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
@@ -151,6 +158,23 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
             restricted, _ = search._find(role_connection, "fixture needle", first, monotonic() + 4)
             assert [row["id"] for row in restricted.messages] == [active_id]
             role_connection.rollback()
+        with monkeypatch.context() as local:
+            local.setattr(search_module, "SEARCH_SECONDS", 0.25)
+            opened: list[psycopg.Connection[DictRow]] = []
+
+            def slow_read(
+                tx: psycopg.Connection[DictRow], *_args: object
+            ) -> tuple[Matches, list[DictRow]]:
+                opened.append(tx)
+                tx.execute("SELECT pg_sleep(2)")
+                raise AssertionError("The wait deadline did not interrupt the read")
+
+            local.setattr(search, "_find", slow_read)
+            for _ in range(search_module.MAX_CONCURRENT_SEARCHES + 1):
+                with pytest.raises(SearchTimedOut):
+                    search.render("fixture needle", first, lambda matches, _: matches)
+            assert len(opened) == search_module.MAX_CONCURRENT_SEARCHES + 1
+            assert all(tx.closed for tx in opened)
         original = search._derived
 
         def erase_during_search(
@@ -197,6 +221,42 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
         assert [row["id"] for row in after.messages] == [active_id]
         collect_ids = search._message_ids
 
+        with monkeypatch.context() as local:
+            oversized = protector.protect(
+                "message", active_id, "Fixture needle " + "a" * MAX_SEARCH_BODY_BYTES
+            )
+
+            def enlarge_selected_message(
+                tx: psycopg.Connection[DictRow], scope: UUID, term: str, deadline: float
+            ) -> tuple[list[UUID], bool]:
+                ids, limited = collect_ids(tx, scope, term, deadline)
+                assert active_id in ids
+                with psycopg.connect(url) as change:
+                    change.execute(
+                        "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE",
+                        (scope,),
+                    )
+                    original = change.execute(
+                        "SELECT body_enc FROM ingest.messages WHERE id = %s", (active_id,)
+                    ).fetchone()
+                    assert original is not None
+                    original_body.append(original[0])
+                    change.execute(
+                        "UPDATE ingest.messages SET body_enc = %s WHERE id = %s",
+                        (oversized, active_id),
+                    )
+                return ids, limited
+
+            original_body: list[bytes] = []
+            local.setattr(search, "_message_ids", enlarge_selected_message)
+            enlarged = search.render("fixture needle", first, lambda matches, _: matches)
+            assert enlarged.messages == [] and enlarged.scan_limited
+            with psycopg.connect(url) as change:
+                change.execute(
+                    "UPDATE ingest.messages SET body_enc = %s WHERE id = %s",
+                    (original_body[0], active_id),
+                )
+
         def erase_selected_message(
             tx: psycopg.Connection[DictRow], scope: UUID, term: str, deadline: float
         ) -> tuple[list[UUID], bool]:
@@ -231,34 +291,45 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
             assert str(active_id) not in response.text
             assert "Earlier" not in response.text
         monkeypatch.undo()
-        # Insert another matching synthetic message and disable the conversation after
-        # the cursor captures its ID. No decrypt may occur after disable commits.
+        # Disable after one real batch, with the cursor and outer transaction still open.
+        # Its savepoint lock must already have been released, and the next batch must
+        # see the committed revocation before it can decrypt another body.
         pending = ingest.ingest(
             {
                 "sourceUuid": active_sender,
-                "dataMessage": {"timestamp": 1760000000004, "message": "Fixture needle"},
+                "dataMessage": {"timestamp": 1760000000006, "message": "Fixture needle"},
             }
         )
         assert pending is not None
         take_batch = search._message_batch
 
-        def disable_before_batch(
+        read_batches: list[list[UUID]] = []
+
+        def disable_between_batches(
             tx: psycopg.Connection[DictRow],
             scope: UUID,
             ids: list[UUID],
             term: str,
             deadline: float,
         ) -> tuple[list[UUID], bool]:
-            assert pending in ids
-            assert ingest.disable(first)
+            read_batches.append(ids)
+            if len(read_batches) == 1:
+                assert ids == [pending]
+                result = take_batch(tx, scope, ids, term, deadline)
+                assert result[0] == [pending]
+                assert ingest.disable(first)
+                never_decrypt = MagicMock(
+                    side_effect=AssertionError("Disabled bodies were decrypted")
+                )
+                monkeypatch.setattr(search, "_body", never_decrypt)
+                return result
             return take_batch(tx, scope, ids, term, deadline)
 
-        never_decrypt = MagicMock(side_effect=AssertionError("Disabled bodies were decrypted"))
-        monkeypatch.setattr(search, "_body", never_decrypt)
-        monkeypatch.setattr(search, "_message_batch", disable_before_batch)
+        monkeypatch.setattr(search_module, "MESSAGE_BATCH", 1)
+        monkeypatch.setattr(search, "_message_batch", disable_between_batches)
         with pytest.raises(SearchUnavailable):
             search.render("fixture needle", first, lambda matches, _: matches)
-        never_decrypt.assert_not_called()
+        assert read_batches == [[pending], [large]]
         with pytest.raises(SearchUnavailable):
             search.render("fixture needle", second, lambda matches, _: matches)
     finally:
