@@ -199,7 +199,11 @@ WhatsApp says an account [may be temporarily or permanently banned](https://faq.
 - Summaries, notes and names: plaintext, protected by disk encryption, so they can be indexed.
 - **Search:** Postgres full-text over summaries and saved notes. Pending candidate search is
   deferred with the candidate review lifecycle. The owner browser rechecks source erasure and renders
-  the selected records while holding their conversation locks. Message search decrypts and scans within a conversation or date filter (cap 20,000 messages). No embeddings in v1.
+  the selected records while holding their conversation locks. Message search scans up to 20,000
+  messages in one enabled conversation, with current consent checked before each batch is decrypted.
+  The browser admits two simultaneous searches per worker. A scan skips encrypted bodies over 256
+  KiB and indicates the limit in the results. Candidate-origin notes require recorded source links.
+  No embeddings in v1.
 - **Retention:** bodies 90 days; items and notes until purged.
 
 ## LLM providers and redaction
