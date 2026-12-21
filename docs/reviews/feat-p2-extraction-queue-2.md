@@ -1,0 +1,9 @@
+Reviewed commit `6034fecd330fab0c964d9f81b079a581fc36be16` against the supplied Relance design and checklist.
+
+1. **Medium — `relance/extraction/queue.py:55`.** The durable cursor can skip committed work when conversation visibility changes. The ingest feed hides creation and edit events while a conversation is disabled, but still returns higher-sequence events from other conversations. Once the collector commits that higher sequence, re-enabling the conversation cannot recover the skipped work. This also affects the initial replay after upgrading to `0006`. Give the trusted extraction feed stable event visibility and enforce current enablement when taking work, or make re-enable publish a durable reconciliation event for that conversation.
+
+2. **Medium — `relance/extraction/queue.py:99`.** Quote retractions postpone the conversation’s idle deadline. The upsert advances `last_event_at` for `message.quote_erased`, and the scheduler uses the latest activity time to compute the idle window. A retraction can therefore restart the two- or ten-minute wait in a quiet conversation below the batch threshold, even though it only invalidates prior extraction. Track conversational activity separately from retraction-driven work. Preserve provider backoff and give quote-only work an explicit timing rule.
+
+3. **Low — `tests/integration/test_extraction_queue_db.py:36`.** The database fixture migrates an empty database directly to head. It leaves the populated `0005` to `0006` upgrade and its first replay unverified. Add upgrade coverage with existing ingest events and derived rows, and verify that replay advances the cursor, retracts the affected derivatives, and leaves pending work only for surviving sources.
+
+VERDICT: pass

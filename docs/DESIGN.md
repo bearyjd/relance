@@ -128,6 +128,18 @@ A message is identified by (conversation, author, sent timestamp).
 Details, prompt, schema and metrics are in `EVAL.md`.
 
 - **When:** a conversation idle for 10 minutes, or 30 new messages. VIP or deadline-like text shortens the wait to 2 minutes.
+  The durable cursor advances only with its pending-work and redaction transaction. Its input is the
+  ingest feed, where a transaction lock serializes sequence assignment through commit. The initial
+  cursor replays all visible events since zero. A restored deployment must preserve the matching
+  complete ingest event history or rebuild derived state before enabling consumers.
+  Work keeps one row per distinct pending message. Repeated edits update its activity time and can
+  reset retry eligibility. Quote retractions preserve provider backoff and leave the conversation's
+  idle timestamp unchanged. Quote-only work becomes eligible when its retry timestamp is reached.
+  Disabling a conversation hides its work events from the extraction feed. Re-enabling resumes
+  from the current cursor and does not replay history skipped while disabled. A remote erasure removes
+  pending work without leaving a second message or conversation identifier in the queue. Ingest's
+  existing event order and tombstones prevent later edits of a remotely erased message.
+  Any future contact or conversation purge must clear remaining pending jobs and derived rows.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
 - **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
