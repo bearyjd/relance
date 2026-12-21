@@ -1,0 +1,11 @@
+Static review of `e8e3e6f72d1def63f06b1f4e18efba86b4522c9a` using the supplied material.
+
+1. **Medium** `relance/web/search.py:88` — The four-second deadline is cooperative. A PostgreSQL statement timeout can cancel server-side work, but a synchronous database call waiting on a stalled connection can retain its semaphore permit past the deadline. Two stalled calls can leave the worker rejecting every subsequent search. Bound database I/O through transaction cleanup and verify that both timeout and error paths return the permit.
+
+2. **Low** `relance/web/search.py:318` — An initially matching body can be edited above 256 KiB between the batch scan and final selection. The final query safely drops the oversized body, but the response can omit the size-limit notice because the flag comes from the earlier scan. Detect oversize in the locked final read without fetching the ciphertext, and propagate that flag to the rendered result.
+
+3. **Low** `tests/integration/test_search_contents_db.py:202` — The new consent test covers disablement before the first batch. It does not establish that a completed batch releases its row lock, that committed erasure is observed by a later batch, or that a change after scanning is observed before rendering. Add PostgreSQL assertions for those boundaries and for lock coverage during rendering. Also assert that oversized bodies never reach the decryptor and that permits are recovered after failed searches.
+
+The cursor projects IDs only. Under PostgreSQL `READ COMMITTED`, each batch reads enabled consent and current ciphertext under a `FOR SHARE` lock that conflicts with the supplied ingest writer’s `FOR UPDATE` lock. Rolling back the nested transaction releases locks acquired in that savepoint. Both body reads enforce the size cap before returning ciphertext, and candidate-origin notes with zero recorded privacy links fail closed. The supplied excerpt shows the final ciphertext re-read, but omits the final lock statement and retention and purge writers, so their lock coverage could not be independently verified.
+
+VERDICT: pass
