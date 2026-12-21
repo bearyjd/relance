@@ -226,3 +226,56 @@ def test_window_uses_one_snapshot_during_a_concurrent_erasure(
             connection.execute(
                 "DELETE FROM ingest.conversations WHERE id = ANY(%s)", ([conversation, elsewhere],)
             )
+
+
+def test_window_omits_quote_when_an_out_of_window_record_makes_it_ambiguous() -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    store = IngestStore(url, FieldProtector(secrets.token_bytes(32)), OWNER)
+    sender = str(uuid4())
+    conversation = store.enable(sender, "direct", "Synthetic quotes")
+    now = int(datetime.now(UTC).timestamp() * 1000)
+    target = store.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": now - 2000, "message": "Synthetic context"},
+        }
+    )
+    reply = store.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {
+                "timestamp": now - 1000,
+                "message": "Synthetic reply",
+                "quote": {"id": now - 2000, "authorUuid": sender},
+            },
+        }
+    )
+    assert target is not None and reply is not None
+    try:
+        snapshot = store.extraction_window(conversation, [reply])
+        assert snapshot is not None
+        assert snapshot["quote_targets"] == {reply: target}
+        with psycopg.connect(url) as connection:
+            connection.execute(
+                """
+                INSERT INTO ingest.messages
+                  (conversation_id, channel, from_me, author_identity_id, author_key,
+                   sent_ts_ms, sent_at, kind, dedupe_ordinal, erased_at, erased_reason,
+                   writer_revision)
+                SELECT conversation_id, channel, from_me, author_identity_id, author_key,
+                       sent_ts_ms, sent_at, kind, 1, now(), 'remote', writer_revision
+                  FROM ingest.messages WHERE id = %s
+                """,
+                (target,),
+            )
+        ambiguous = store.extraction_window(conversation, [reply])
+        assert ambiguous is not None
+        assert [record["id"] for record in ambiguous["messages"]] == [target, reply]
+        assert ambiguous["quote_targets"] == {}
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute(
+                "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
+            )
+            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))

@@ -138,8 +138,7 @@ def build_window(
         "context": messages[: len(context)],
         "new": messages[len(context) :],
     }
-    if len(json.dumps(request, ensure_ascii=True, allow_nan=False)) > MAX_WINDOW_BYTES:
-        raise UnavailableWindow("The extraction window exceeds its serialized size limit")
+    _fit_context(request, sources)
     return Window(
         snapshot.conversation_id,
         frozenset(message["mid"] for message in request["new"]),
@@ -148,3 +147,14 @@ def build_window(
         participants,
         references,
     )
+
+
+def _fit_context(request: ExtractionInput, sources: dict[str, SourceVersion]) -> None:
+    while len(json.dumps(request, ensure_ascii=True, allow_nan=False)) > MAX_WINDOW_BYTES:
+        if not request["context"]:
+            raise UnavailableWindow("The new extraction batch exceeds its serialized size limit")
+        removed = request["context"].pop(0)["mid"]
+        del sources[removed]
+        for message in request["context"] + request["new"]:
+            if message.get("quote") == removed:
+                del message["quote"]
