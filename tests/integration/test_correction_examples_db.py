@@ -1,0 +1,82 @@
+import os
+import secrets
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg.rows import dict_row
+
+from relance.crm.corrections import CorrectionStore
+from relance.db.fields import FieldProtector
+from relance.db.migrate import migrate
+from relance.extraction.examples import CorrectionExample
+from relance.ingest.store import IngestStore
+
+
+def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    protector = FieldProtector(secrets.token_bytes(32))
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    ingest = IngestStore(url, protector, owner)
+    corrections = CorrectionStore(url, protector)
+    sender, foreign = str(uuid4()), str(uuid4())
+    conversation = ingest.enable(sender, "direct", "Synthetic feedback")
+    elsewhere = ingest.enable(foreign, "direct", "Synthetic unrelated conversation")
+    item = uuid4()
+    original = "Synthetic earlier text"
+    message = ingest.ingest(
+        {"sourceUuid": sender, "dataMessage": {"timestamp": 1760000000000, "message": original}}
+    )
+    assert message is not None
+    try:
+        with psycopg.connect(url, row_factory=dict_row) as connection:
+            row = connection.execute(
+                "INSERT INTO crm.items (id, kind, channel, conversation_id, summary, confidence) "
+                "VALUES (%s, 'question', 'signal', %s, 'Synthetic question', 0.9) RETURNING ref",
+                (item, conversation),
+            ).fetchone()
+            assert row is not None
+            ref = row["ref"]
+            connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item, message))
+            assert not corrections.record(connection, elsewhere, ref, "wrong", "Ignore")
+            assert corrections.record(connection, conversation, ref, "wrong", "Synthetic answer")
+            blobs = connection.execute(
+                "SELECT input_enc, wrong_enc, right_enc FROM crm.corrections WHERE item_id = %s",
+                (item,),
+            ).fetchone()
+            assert blobs is not None
+            assert original.encode() not in blobs["input_enc"]
+            assert b"Synthetic question" not in blobs["wrong_enc"]
+            assert b"Synthetic answer" not in blobs["right_enc"]
+        assert corrections.load(conversation) == [
+            CorrectionExample(
+                action="wrong",
+                excerpt=original,
+                previous="Synthetic question",
+                corrected="Synthetic answer",
+            )
+        ]
+        assert corrections.load(elsewhere) == []
+        assert ingest.disable(conversation)
+        assert corrections.load(conversation) == []
+        assert ingest.enable(sender, "direct", "Synthetic feedback") == conversation
+        ingest.ingest(
+            {
+                "sourceUuid": sender,
+                "dataMessage": {
+                    "timestamp": 1760000000001,
+                    "remoteDelete": {"timestamp": 1760000000001, "targetTimestamp": 1760000000000},
+                },
+            }
+        )
+        assert corrections.load(conversation) == []
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute("DELETE FROM crm.items WHERE id = %s", (item,))
+            connection.execute(
+                "DELETE FROM ingest.events WHERE conversation_id = ANY(%s)",
+                ([conversation, elsewhere],),
+            )
+            connection.execute(
+                "DELETE FROM ingest.conversations WHERE id = ANY(%s)", ([conversation, elsewhere],)
+            )
