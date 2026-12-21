@@ -29,6 +29,7 @@
 | P2 CRM resolution policy | evidence checks produce an owner review suggestion. Automatic close requires a fresh, explicitly linked source and a write-time revision check. |
 | P2 knowledge lifecycle | draft [#40](https://github.com/bearyjd/relance/pull/40), `needs-human`; the final review requires binding exact prompt text and retaining every model-visible source as a privacy dependency |
 | P2 CRM browser | merged (#41); owner views, direct citations, revised-state checks and owner actions on the authenticated browser |
+| P2 extraction leases | merged (#42); metadata-only claims, retry delays, permission revision checks and token releases |
 | `main` protection | 11 required checks including `guard` and `eval`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
