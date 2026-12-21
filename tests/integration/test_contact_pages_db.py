@@ -1,0 +1,78 @@
+import os
+import secrets
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from psycopg.rows import dict_row
+
+from relance.db.fields import FieldProtector
+from relance.db.migrate import migrate
+from relance.ingest.store import IngestStore
+from relance.web.contacts import Contacts, ContactUnavailable
+
+
+def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    ingest = IngestStore(
+        url,
+        FieldProtector(secrets.token_bytes(32)),
+        UUID("00000000-0000-4000-8000-000000000001"),
+    )
+    sender = str(uuid4())
+    scope = ingest.enable(sender, "direct", "Synthetic contact conversation")
+    contact_name = "Synthetic owner contact"
+    message = ingest.ingest(
+        {
+            "sourceUuid": sender,
+            "sourceName": contact_name,
+            "dataMessage": {"timestamp": 1760000000000, "message": "Synthetic fixture"},
+        }
+    )
+    assert message is not None
+    with psycopg.connect(url) as connection:
+        selected = connection.execute(
+            "SELECT contact_id FROM ingest.identities WHERE value = %s", (sender,)
+        ).fetchone()
+        assert selected is not None
+        contact = selected[0]
+    views = Contacts(url)
+    try:
+        page = views.page(contact)
+        assert [row["id"] for row in page.conversations] == [scope]
+        assert not page.contact["vip"]
+        assert any(row["id"] == contact for row in views.list_rows())
+        with psycopg.connect(url, row_factory=dict_row) as connection:
+            views.set_vip(connection, contact, True)
+            views.note(connection, contact, "Synthetic title", "A private fixture")
+        page = views.page(contact)
+        assert page.contact["vip"]
+        assert page.notes == [{"subject": "Synthetic title", "body": "A private fixture"}]
+        with psycopg.connect(url) as connection:
+            assert connection.execute(
+                "SELECT entry.sink, entry.op FROM knowledge.sink_deliveries entry "
+                "JOIN knowledge.notes note ON note.id = entry.note_id WHERE note.contact_id = %s",
+                (contact,),
+            ).fetchall() == [("vault", "upsert")]
+        assert ingest.disable(scope)
+        with pytest.raises(ContactUnavailable):
+            views.page(contact)
+        with psycopg.connect(url, row_factory=dict_row) as connection:
+            with pytest.raises(ContactUnavailable):
+                views.set_vip(connection, contact, False)
+            with pytest.raises(ContactUnavailable):
+                views.note(connection, contact, "Synthetic title", "A different private fixture")
+        assert not any(row["id"] == contact for row in views.list_rows())
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute(
+                "DELETE FROM knowledge.sink_deliveries USING knowledge.notes note "
+                "WHERE note_id = note.id AND note.contact_id = %s",
+                (contact,),
+            )
+            connection.execute("DELETE FROM knowledge.notes WHERE contact_id = %s", (contact,))
+            connection.execute("DELETE FROM crm.contact_prefs WHERE contact_id = %s", (contact,))
+            connection.execute("DELETE FROM ingest.events WHERE conversation_id = %s", (scope,))
+            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (scope,))
+            connection.execute("DELETE FROM ingest.contacts WHERE id = %s", (contact,))

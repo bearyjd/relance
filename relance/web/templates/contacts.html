@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+{% if contacts %}
+  <ul class="rows">
+  {% for contact in contacts %}
+    <li><a href="/contacts/{{ contact.id }}">{{ contact.display_name }}</a>{% if contact.vip %}<small>VIP</small>{% endif %}</li>
+  {% endfor %}
+  </ul>
+  {% if overflow %}<p>Showing the first 100 contacts.</p>{% endif %}
+{% else %}
+  <p>No contacts in enabled conversations.</p>
+{% endif %}
+{% endblock %}

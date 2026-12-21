@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block content %}
+<form action="/contacts/{{ contact_id }}/vip" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button name="vip" value="{{ 'off' if page.contact.vip else 'on' }}">
+    {{ 'Remove VIP status' if page.contact.vip else 'Mark as VIP' }}
+  </button>
+</form>
+<h2>Conversations</h2>
+<ul class="rows">
+  {% for conversation in page.conversations %}
+    <li><a href="/conversations/{{ conversation.id }}">{{ conversation.title }}</a></li>
+  {% endfor %}
+</ul>
+<h2>Notes</h2>
+{% if page.notes %}
+  <ul class="messages">
+    {% for note in page.notes %}
+      <li><strong>{{ note.subject }}</strong><p>{{ note.body }}</p></li>
+    {% endfor %}
+  </ul>
+{% endif %}
+<form class="contact-note" action="/contacts/{{ contact_id }}/notes" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Subject <input name="subject" maxlength="200" required></label>
+  <label>Note <textarea name="body" rows="4" maxlength="4000" required></textarea></label>
+  <button>Add note</button>
+</form>
+{% endblock %}
