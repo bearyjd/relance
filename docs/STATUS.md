@@ -19,7 +19,8 @@
 | P2 subscription adapters | merged (#29); Claude and Codex event parsing, redaction, result validation, and fallback tested offline |
 | P2 isolated runner | draft [#30](https://github.com/bearyjd/relance/pull/30), `needs-human`; third review requires limits on host relay connections |
 | P2 extraction validation | merged (#31); 400 synthetic segments, new-message evidence, independent consumers, and bounded retry |
-| P2 CRM items | transactional owner state changes and audit events; proposal persistence and automatic resolution are separate work |
+| P2 CRM items | merged (#32); transactional owner state changes and audit events. Proposal persistence, corrections, and automatic resolution are separate work. |
+| P2 eval baseline | 400 synthetic segments, baseline comparison, and CI report artifact |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
