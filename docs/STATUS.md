@@ -16,6 +16,7 @@
 | P1 PR 9, browser | merged (#26); owner authentication and settings tested against synthetic input and Postgres |
 | P1 PR 10, deployment and link health | #27; Compose replay and live-mode startup account verification tested with the simulator |
 | P2 redaction | offline helper and fictional test cases; provider integration pending |
+| P2 subscription adapters | Claude and Codex event parsing, redaction, result validation, and fallback tested offline; isolated CLI runner pending |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 

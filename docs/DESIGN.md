@@ -185,8 +185,8 @@ WhatsApp says an account [may be temporarily or permanently banned](https://faq.
 | Call | unmodified `claude -p`, `--model claude-opus-5-5` (configurable) | unmodified `codex exec`, CLI default model (configurable) |
 | Credential | one-year token from `claude setup-token`; it cannot fetch claude.ai connectors | its own `codex login` into a volume used by nothing else |
 | No tools | `--tools "" --strict-mcp-config --setting-sources "" --safe-mode --disable-slash-commands --no-session-persistence` | `--ephemeral --ignore-user-config --ignore-rules -s read-only` and `--disable` for every tool feature |
-| Schema | `--json-schema` | `--output-schema` |
-| Runtime check | refuse unless the init event lists no tools and no MCP servers | discard and alert if any event is not a message or reasoning |
+| Schema | Schema in the instruction, with JSON validated locally | `--output-schema`, with JSON validated locally |
+| Runtime check | require empty tool and MCP lists in the init event | require the documented lifecycle events with only message and reasoning items |
 | Probed 2026-12-15 | 0 tools, 0 MCP servers | could not read a test file; its code-execution call failed closed |
 
 - **Containment does not rest on flags.** The `llm` container has no database, signal socket, body key or data mount; read-only root; empty working directory on tmpfs; no transcripts on persistent disk.
@@ -194,6 +194,11 @@ WhatsApp says an account [may be temporarily or permanently banned](https://faq.
 - **Terms.** Anthropic says subscription sign-in is for [ordinary use of its own apps](https://code.claude.com/docs/en/legal-and-compliance), that developers building services should use API keys, and that it does not stop a user signing in to the unmodified CLI with their own subscription. `claude -p` [currently draws on plan limits](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan). OpenAI calls API keys [the right default for automation](https://learn.chatgpt.com/docs/non-interactive-mode), allows ChatGPT sign-in on trusted private runners, and says not to use it in public-repository CI. A personal service with your own credentials looks permitted to us but is a judgment call that either vendor can change. Anyone else running Relance must sign in with their own accounts. `ollama` is the exit.
 - **Training and retention.** Consumer accounts may be used for training unless you turn it off: [Claude privacy settings](https://claude.ai/settings/data-privacy-controls) (30-day retention when off, 5 years when on) and ChatGPT's "Improve the model for everyone", which [also covers Codex](https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance). Turn both off before linking.
 - **CI never has these credentials.** It uses `FakeLLM`.
+
+Claude Code's structured-output option adds `StructuredOutput` to the session's
+tool list. Relance's Claude adapter keeps the required empty tool list by asking
+for JSON using the schema in the instruction and validating the result locally.
+[Claude Code structured outputs](https://code.claude.com/docs/en/agent-sdk/structured-outputs#recognize-the-structuredoutput-tool-call).
 
 Structured output is validated locally with one retry. Participants are sent as `p1`, `p2`. `Redactor` swaps emails, phone numbers, IBANs, card numbers and URLs for placeholders and restores them after; it runs for every non-local provider. Names inside message text are **not** redacted.
 
