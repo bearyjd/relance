@@ -1,5 +1,6 @@
 """Consume ID-only ingest events to remove deleted content from derivatives."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -22,16 +23,24 @@ class DerivedRedactions:
     def __init__(self, url: str) -> None:
         self._url = url
 
-    def apply(self, event: SourceEvent) -> None:
+    def apply(
+        self,
+        event: SourceEvent,
+        *,
+        connection: psycopg.Connection[tuple[object, ...]] | None = None,
+    ) -> None:
         if event.type not in RETRACTIONS:
             return
         if event.conversation_id is None or event.message_id is None:
             raise ValueError("A retraction event requires conversation and message identifiers")
-        with psycopg.connect(
-            self._url, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
-            self._redact_crm(connection, event.conversation_id, event.message_id)
-            self._redact_knowledge(connection, event.conversation_id, event.message_id)
+        context = (
+            nullcontext(connection)
+            if connection is not None
+            else psycopg.connect(self._url, connect_timeout=3, options="-c statement_timeout=5000")
+        )
+        with context as transaction:
+            self._redact_crm(transaction, event.conversation_id, event.message_id)
+            self._redact_knowledge(transaction, event.conversation_id, event.message_id)
 
     @staticmethod
     def _redact_crm(
