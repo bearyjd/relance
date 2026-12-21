@@ -154,15 +154,13 @@ podman run --rm --network none --log-driver none --read-only \
 
 An individual worker invocation selects one provider, `claude` or `codex`,
 and receives only that provider's secret at `/run/secrets/relance_provider_auth`.
-Use a dedicated Claude subscription token or a dedicated Codex ChatGPT auth
-file. The credential file belongs to UID 10001 inside the worker and is mounted
-read-only with mode `0400`. To give the CLI outbound HTTPS, start the relay with
-`python -m relance.extraction.egress PROVIDER SOCKET` in an owner-only directory
-outside the worker. Bind-mount only its socket, read-only, at
-`/run/relance-egress.sock`. Keep the worker on `--network none`. It uses a
-loopback listener for the CLI and the host relay permits only that provider's
-explicit HTTPS hosts. Launch the disposable worker with Podman's `--timeout 85`
-and `--rm` to bound the whole process, including stdin and stdout. Keep the checkout,
+The host-side `PodmanTransport` takes the locally built image ID and private
+`0400` credential files for the configured providers. It mounts only the selected
+credential and a per-request relay socket, read-only. Each run gets separate
+network and PID namespaces, no non-loopback network interface, a bounded tmpfs,
+and a container lifetime limit. The host relay only accepts CONNECT requests for
+the selected provider's configured HTTPS endpoints. The CLI verifies upstream
+TLS through the tunnel. Keep the checkout,
 database credentials, Signal socket, field key, and container engine socket
 outside the worker. The worker places Codex's temporary auth copy and both
 providers' scratch state in its private tmpfs directory. Codex login refreshes in

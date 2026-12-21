@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import socket
 import sys
 from pathlib import Path
 
@@ -101,7 +102,7 @@ def test_worker_requires_disposable_runtime(
             mounts if path.name == "mountinfo" else "NoNewPrivs: 1\nCapBnd: 0000000000000000\n"
         ),
     )
-    monkeypatch.setattr(Path, "iterdir", lambda _: iter([Path("lo")]))
+    monkeypatch.setattr(socket, "if_nameindex", lambda: [(1, "lo")])
     monkeypatch.setattr(os, "geteuid", lambda: uid)
     monkeypatch.setattr(os, "getpid", lambda: 1)
     if accepted:

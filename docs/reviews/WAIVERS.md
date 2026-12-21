@@ -238,3 +238,6 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   failures needed to classify availability. Keep container logging disabled.
   Durable backoff, refresh of the external Codex auth file, and real subscription
   compatibility are later operator or integration work.
+- The egress relay restricts CONNECT hostnames, rejects nonpublic destinations,
+  and connects to a resolved IPv4 address on port 443. The pinned client handles
+  TLS certificate verification. The relay leaves the TLS stream opaque.
