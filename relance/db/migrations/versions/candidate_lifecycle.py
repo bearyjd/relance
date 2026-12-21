@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0010"
-down_revision = "0009"
+revision = "0011"
+down_revision = "0010"
 
 
 def upgrade() -> None:
@@ -73,4 +73,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0007 needs a forward fix to preserve candidate redaction state")
+    raise RuntimeError("Revision 0011 needs a forward fix to preserve candidate redaction state")
