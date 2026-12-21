@@ -22,7 +22,7 @@ def test_search_requires_owner_and_csrf_and_does_not_redirect_the_query() -> Non
         {"id": scope, "enabled": True, "title": "Synthetic visible"},
         {"id": uuid4(), "enabled": False, "title": "Synthetic hidden"},
     ]
-    search.find.return_value = Matches(
+    matches = Matches(
         [
             {
                 "kind": "ask",
@@ -34,6 +34,9 @@ def test_search_requires_owner_and_csrf_and_does_not_redirect_the_query() -> Non
         [],
         [],
     )
+    search.render.side_effect = lambda term, selected, draw: draw(
+        matches, store.configured_conversations.return_value[:1]
+    )
     app = create_app(store, sessions, MagicMock(), ["relance.example.test"], search=search)
     with TestClient(app, base_url="https://relance.example.test", follow_redirects=False) as web:
         form = {"csrf": "fixture", "term": "synthetic request", "conversation": str(scope)}
@@ -44,14 +47,14 @@ def test_search_requires_owner_and_csrf_and_does_not_redirect_the_query() -> Non
         assert page.status_code == 200 and "Synthetic hidden" not in page.text
         assert web.post("/search", data={**form, "csrf": "invalid"}).status_code == 403
         assert web.post("/search", data={**form, "term": "x"}).status_code == 422
-        search.find.assert_not_called()
+        search.render.assert_not_called()
         result = web.post("/search", data=form)
         assert result.status_code == 200 and "location" not in result.headers
         assert "&lt;synthetic result&gt;" in result.text
         assert result.headers["cache-control"] == "no-store"
-        search.find.assert_called_once_with("synthetic request", scope)
-        search.find.side_effect = SearchUnavailable
+        assert search.render.call_args.args[:2] == ("synthetic request", scope)
+        search.render.side_effect = SearchUnavailable
         assert web.post("/search", data=form).status_code == 404
 
-        search.find.side_effect = SearchTimedOut
+        search.render.side_effect = SearchTimedOut
         assert web.post("/search", data=form).json() == {"detail": "Search timed out"}

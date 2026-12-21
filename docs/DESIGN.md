@@ -197,7 +197,9 @@ WhatsApp says an account [may be temporarily or permanently banned](https://faq.
 
 - Message bodies, attachment filenames and correction examples: AES-256-GCM in the application, key from a podman secret. I chose this over pgcrypto so the key never appears in SQL or Postgres logs.
 - Summaries, notes and names: plaintext, protected by disk encryption, so they can be indexed.
-- **Search:** Postgres full-text over summaries, candidates and notes. Message search decrypts and scans within a conversation or date filter (cap 20,000 messages). No embeddings in v1.
+- **Search:** Postgres full-text over summaries and saved notes. Pending candidate search is
+  deferred with the candidate review lifecycle. The owner browser rechecks source erasure and renders
+  the selected records while holding their conversation locks. Message search decrypts and scans within a conversation or date filter (cap 20,000 messages). No embeddings in v1.
 - **Retention:** bodies 90 days; items and notes until purged.
 
 ## LLM providers and redaction

@@ -35,12 +35,12 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
     derived = MagicMock()
     derived.fetchall.return_value = []
     monkeypatch.setattr(search_module, "_remaining", lambda *_: None)
-    connection.execute.side_effect = [derived] * 5
-    assert search.find("synthetic").messages == []
+    connection.execute.side_effect = [derived] * 6
+    assert search.render("synthetic", None, lambda result, _: result).messages == []
     connection.cursor.assert_not_called()
     connection.execute.side_effect = [denied]
     with pytest.raises(SearchUnavailable):
-        search.find("synthetic", scope)
+        search.render("synthetic", scope, lambda result, _: result)
     connection.cursor.assert_not_called()
 
     resolved = connection.cursor.return_value.__enter__.return_value
@@ -53,7 +53,7 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
     }
     resolved.fetchmany.side_effect = [[row], []]
     visible = MagicMock()
-    visible.fetchall.return_value = [{"id": scope}]
+    visible.fetchall.return_value = [{"id": scope, "title": "Synthetic scope"}]
     selected = MagicMock()
     selected.fetchall.return_value = [row]
     connection.execute.side_effect = [
@@ -61,11 +61,12 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
         derived,
         derived,
         visible,
+        visible,
         derived,
         derived,
         selected,
     ]
-    matches = search.find("SYNTHETIC RESULT", scope)
+    matches = search.render("SYNTHETIC RESULT", scope, lambda result, _: result)
     assert matches.messages == [{"id": message, "sent_at": now, "excerpt": "Synthetic result text"}]
     assert resolved.execute.call_args.args[1][0] == scope
     assert not matches.scan_limited

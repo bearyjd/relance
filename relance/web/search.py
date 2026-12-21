@@ -1,7 +1,9 @@
 """Owner search over derived text and one enabled conversation's encrypted messages."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import TypeVar
 from uuid import UUID
 
 import psycopg
@@ -14,6 +16,7 @@ MAX_RESULTS = 50
 MAX_MESSAGE_SCAN = 20_000
 SEARCH_SECONDS = 4
 Connection = psycopg.Connection[DictRow]
+T = TypeVar("T")
 
 
 class SearchUnavailable(LookupError):
@@ -40,15 +43,22 @@ def _remaining(connection: Connection, deadline: float) -> None:
 
 def _excerpt(body: str, term: str) -> str | None:
     readable = " ".join(body.split())
-    offset = readable.casefold().find(term.casefold())
+    pattern = term.casefold()
+    offset = readable.casefold().find(pattern)
     if offset < 0:
         return None
-    original = 0
-    while offset > 0 and original < len(readable):
-        offset -= len(readable[original].casefold())
-        if offset >= 0:
-            original += 1
-    start = max(0, original - 80)
+    width = first = end = 0
+    for index, character in enumerate(readable):
+        next_width = width + len(character.casefold())
+        if width <= offset < next_width:
+            first = index
+        if next_width >= offset + len(pattern):
+            end = index + 1
+            break
+        width = next_width
+    start = max(0, end - 400, first - 80)
+    if start > first:
+        return "…" + readable[start + 1 : start + 400]
     return readable[start : start + 400]
 
 
@@ -65,7 +75,12 @@ class SearchStore:
         self._database_url = database_url
         self._protector = protector
 
-    def find(self, term: str, conversation: UUID | None = None) -> Matches:
+    def render(
+        self,
+        term: str,
+        conversation: UUID | None,
+        draw: Callable[[Matches, list[DictRow]], T],
+    ) -> T:
         term = normalize(term)
         deadline = monotonic() + SEARCH_SECONDS
         try:
@@ -76,13 +91,17 @@ class SearchStore:
                 options="-c statement_timeout=4000",
             ) as connection:
                 connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
-                return self._find(connection, term, conversation, deadline)
+                results, choices = self._find(connection, term, conversation, deadline)
+                _remaining_for_cpu(deadline)
+                rendered = draw(results, choices)
+                _remaining_for_cpu(deadline)
+                return rendered
         except psycopg.errors.QueryCanceled:
             raise SearchTimedOut from None
 
     def _find(
         self, connection: Connection, term: str, conversation: UUID | None, deadline: float
-    ) -> Matches:
+    ) -> tuple[Matches, list[DictRow]]:
         if conversation is not None:
             _remaining(connection, deadline)
             scope = connection.execute(
@@ -97,17 +116,23 @@ class SearchStore:
             if conversation is not None
             else ([], False)
         )
+        _remaining(connection, deadline)
+        dropdown = connection.execute(
+            "SELECT id FROM ingest.conversations WHERE enabled ORDER BY title, id LIMIT 100"
+        ).fetchall()
+        dropdown_ids = {row["id"] for row in dropdown}
         scopes = sorted(
             {
                 row["conversation_id"]
                 for row in [*items, *notes]
                 if row["conversation_id"] is not None
             }
+            | dropdown_ids
             | ({conversation} if conversation is not None else set())
         )
         _remaining(connection, deadline)
         visible = connection.execute(
-            "SELECT id FROM ingest.conversations WHERE id = ANY(%s) AND enabled "
+            "SELECT id, title FROM ingest.conversations WHERE id = ANY(%s) AND enabled "
             "ORDER BY id FOR SHARE",
             (scopes,),
         ).fetchall()
@@ -129,7 +154,11 @@ class SearchStore:
             if conversation is not None and scanned
             else []
         )
-        return Matches(items, notes, messages, limited)
+        choices = sorted(
+            (row for row in visible if row["id"] in dropdown_ids or row["id"] == conversation),
+            key=lambda row: (row["title"], row["id"]),
+        )
+        return Matches(items, notes, messages, limited), choices
 
     @staticmethod
     def _derived(

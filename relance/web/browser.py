@@ -364,7 +364,7 @@ def create_app(
             "search.html",
             title="Search",
             csrf=sessions.csrf(token),
-            conversations=[row for row in conversations if row["enabled"]],
+            conversations=conversations,
             term=term,
             selected=selected,
             results=results,
@@ -376,7 +376,9 @@ def create_app(
         if token is None:
             return RedirectResponse("/login", 303)
         conversations = await asyncio.to_thread(store.configured_conversations)
-        return show_search(request, token, conversations=conversations)
+        return show_search(
+            request, token, conversations=[row for row in conversations if row["enabled"]]
+        )
 
     @app.post("/search")
     async def search_submit(request: Request) -> Response:
@@ -390,21 +392,24 @@ def create_app(
             raise HTTPException(
                 status_code=422, detail="Invalid search term or conversation"
             ) from None
-        conversations = await asyncio.to_thread(store.configured_conversations)
         try:
-            results = await asyncio.to_thread(search.find, term, selected)
+            return await asyncio.to_thread(
+                search.render,
+                term,
+                selected,
+                lambda results, conversations: show_search(
+                    request,
+                    token,
+                    term=values["term"],
+                    selected=selected,
+                    results=results,
+                    conversations=conversations,
+                ),
+            )
         except SearchUnavailable:
             raise HTTPException(status_code=404, detail="Conversation unavailable") from None
         except SearchTimedOut:
             raise HTTPException(status_code=503, detail="Search timed out") from None
-        return show_search(
-            request,
-            token,
-            term=values["term"],
-            selected=selected,
-            results=results,
-            conversations=conversations,
-        )
 
     @app.get("/settings")
     async def settings(request: Request) -> Response:

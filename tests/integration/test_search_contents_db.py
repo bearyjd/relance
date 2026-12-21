@@ -1,16 +1,20 @@
 import os
 import secrets
 from time import monotonic
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
+from relance.web.auth import Sessions
+from relance.web.browser import SESSION, create_app
 from relance.web.search import SearchStore, SearchUnavailable
 
 
@@ -84,11 +88,11 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
     search = SearchStore(url, protector)
     try:
         assert ingest.disable(second)
-        general = search.find("fixture needle")
+        general = search.render("fixture needle", None, lambda matches, _: matches)
         assert general.messages == []
         assert [row["conversation_id"] for row in general.items] == [first]
         assert [row["conversation_id"] for row in general.notes] == [first, first]
-        scoped = search.find("FIXTURE NEEDLE", first)
+        scoped = search.render("FIXTURE NEEDLE", first, lambda matches, _: matches)
         assert [row["id"] for row in scoped.messages] == [active_id]
         assert "Fixture needle" in scoped.messages[0]["excerpt"]
         with psycopg.connect(url, row_factory=dict_row) as role_connection:
@@ -104,7 +108,7 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
                         ).replace("relance_web", "relance_search_fixture")
                     )
             role_connection.execute("SET LOCAL ROLE relance_search_fixture")
-            restricted = search._find(role_connection, "fixture needle", first, monotonic() + 4)
+            restricted, _ = search._find(role_connection, "fixture needle", first, monotonic() + 4)
             assert [row["id"] for row in restricted.messages] == [active_id]
             role_connection.rollback()
         original = search._derived
@@ -145,14 +149,49 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
             return result
 
         monkeypatch.setattr(search, "_derived", erase_during_search)
-        interrupted = search.find("fixture needle")
+        interrupted = search.render("fixture needle", None, lambda matches, _: matches)
         assert interrupted.items == [] and [row["subject"] for row in interrupted.notes] == ["Note"]
-        after = search.find("fixture needle", first)
+        after = search.render("fixture needle", first, lambda matches, _: matches)
         assert after.items == []
         assert [row["subject"] for row in after.notes] == ["Note"]
         assert [row["id"] for row in after.messages] == [active_id]
+        collect_ids = search._message_ids
+
+        def erase_selected_message(
+            tx: psycopg.Connection[DictRow], scope: UUID, term: str, deadline: float
+        ) -> tuple[list[UUID], bool]:
+            ids, limited = collect_ids(tx, scope, term, deadline)
+            assert active_id in ids
+            ingest.ingest(
+                {
+                    "sourceUuid": active_sender,
+                    "dataMessage": {
+                        "timestamp": 1760000000003,
+                        "remoteDelete": {
+                            "timestamp": 1760000000003,
+                            "targetTimestamp": 1760000000000,
+                        },
+                    },
+                }
+            )
+            return ids, limited
+
+        monkeypatch.setattr(search, "_message_ids", erase_selected_message)
+        sessions = MagicMock(spec=Sessions)
+        sessions.active.return_value = True
+        sessions.csrf.return_value = "synthetic"
+        app = create_app(ingest, sessions, MagicMock(), ["relance.example.test"], search=search)
+        with TestClient(app, base_url="https://relance.example.test") as browser:
+            browser.cookies.set(SESSION, secrets.token_urlsafe(32), domain="relance.example.test")
+            response = browser.post(
+                "/search",
+                data={"csrf": "synthetic", "term": "Fixture needle", "conversation": str(first)},
+            )
+            assert response.status_code == 200
+            assert str(active_id) not in response.text
+            assert "Earlier" not in response.text
         with pytest.raises(SearchUnavailable):
-            search.find("fixture needle", second)
+            search.render("fixture needle", second, lambda matches, _: matches)
     finally:
         with psycopg.connect(url) as connection:
             scopes = [first, second]
