@@ -4,10 +4,11 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from relance.extraction.reader import ConversationPolicy, Message
+from relance.extraction.reader import ConversationPolicy, Message, Snapshot
 from relance.extraction.window import OpenReference, UnavailableWindow, build_window
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
+CONVERSATION = uuid4()
 POLICY = ConversationPolicy(channel="signal", type="direct", knowledge_enabled=True)
 
 
@@ -30,6 +31,16 @@ def message(index: int, author: UUID | None = None, **updates: object) -> Messag
     return Message.model_validate(fields)
 
 
+def snapshot(rows: list[Message], quotes: dict[UUID, UUID] | None = None) -> Snapshot:
+    return Snapshot(
+        conversation_id=CONVERSATION,
+        captured_at=NOW,
+        quote_targets=quotes or {},
+        policy=POLICY,
+        messages=rows,
+    )
+
+
 def test_window_bounds_and_uses_only_request_local_aliases() -> None:
     contact = uuid4()
     old = message(1, sent_at=NOW - timedelta(hours=73))
@@ -37,11 +48,9 @@ def test_window_bounds_and_uses_only_request_local_aliases() -> None:
     ask = message(28, contact, quote_author_key="me", quote_ts_ms=27)
     followup = message(29, contact, quote_author_key="me", quote_ts_ms=1)
     window = build_window(
-        POLICY,
-        [followup, old, *reversed(context), ask],
+        snapshot([followup, old, *reversed(context), ask], {ask.id: context[-1].id}),
         {ask.id, followup.id},
-        [OpenReference(200_010, "waiting_on_them", contact, "Synthetic item")],
-        now=NOW,
+        [OpenReference(CONVERSATION, 200_010, "waiting_on_them", contact, "Synthetic item")],
         timezone="UTC",
     )
     request = window.request
@@ -51,6 +60,7 @@ def test_window_bounds_and_uses_only_request_local_aliases() -> None:
     assert "quote" not in request["new"][1]
     assert window.participants == {"me": None, "p1": contact}
     assert window.sources["m21"].message_id == ask.id
+    assert window.new_sources == {"m21", "m22"}
     assert window.references == {1: 200_010}
     serialized = json.dumps(request)
     assert str(contact) not in serialized
@@ -63,15 +73,28 @@ def test_ambiguous_quotes_never_choose_a_source() -> None:
     first = message(2)
     other = message(2)
     fresh = message(3, uuid4(), quote_author_key="me", quote_ts_ms=2)
-    window = build_window(POLICY, [first, other, fresh], {fresh.id}, [], now=NOW, timezone="UTC")
+    window = build_window(snapshot([first, other, fresh]), {fresh.id}, [], timezone="UTC")
     assert "quote" not in window.request["new"][0]
 
 
 def test_revoked_missing_and_duplicate_windows_fail_closed() -> None:
     fresh = message(1)
     with pytest.raises(UnavailableWindow, match="conversation is unavailable"):
-        build_window(None, [fresh], {fresh.id}, [], now=NOW, timezone="UTC")
+        build_window(None, {fresh.id}, [], timezone="UTC")
     with pytest.raises(UnavailableWindow, match="outside the available snapshot"):
-        build_window(POLICY, [fresh], {uuid4()}, [], now=NOW, timezone="UTC")
+        build_window(snapshot([fresh]), {uuid4()}, [], timezone="UTC")
     with pytest.raises(UnavailableWindow, match="duplicate messages"):
-        build_window(POLICY, [fresh, fresh], {fresh.id}, [], now=NOW, timezone="UTC")
+        build_window(snapshot([fresh, fresh]), {fresh.id}, [], timezone="UTC")
+
+
+def test_open_items_must_belong_to_current_conversation() -> None:
+    fresh = message(1)
+    foreign = OpenReference(uuid4(), 1, "ask", None, "Synthetic item")
+    with pytest.raises(UnavailableWindow, match="belong to"):
+        build_window(snapshot([fresh]), {fresh.id}, [foreign], timezone="UTC")
+
+
+def test_window_rejects_a_serialized_request_over_its_limit() -> None:
+    rows = [message(index, text="☀" * 4000) for index in range(10)]
+    with pytest.raises(UnavailableWindow, match="serialized size"):
+        build_window(snapshot(rows), {row.id for row in rows}, [], timezone="UTC")

@@ -3,12 +3,16 @@
 import asyncio
 import os
 import secrets
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
+import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi.testclient import TestClient
+from psycopg.rows import DictRow
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
@@ -111,10 +115,13 @@ def test_allowlist_controls_storage_and_worker_api(tmp_path: Path) -> None:
                 client.get(window, params={"ids": [oldest, oldest]}, headers=auth).status_code
                 == 422
             )
-            assert client.get(window, params={"ids": str(uuid4())}, headers=auth).status_code == 404
+            assert client.get(window, params={"ids": oldest}).status_code == 401
+            missing = client.get(window, params={"ids": [oldest, str(uuid4())]}, headers=auth)
+            assert missing.status_code == 200 and missing.json() is None
             assert store.disable(conversation)
             assert client.get(policy, headers=auth).status_code == 404
-            assert client.get(window, params={"ids": oldest}, headers=auth).status_code == 404
+            unavailable = client.get(window, params={"ids": oldest}, headers=auth)
+            assert unavailable.status_code == 200 and unavailable.json() is None
             assert client.get(route, headers=auth).status_code == 404
             watermark = events[0]["seq"]
             assert client.get("/v1/events", headers=auth, params={"after": watermark}).json() == []
@@ -153,4 +160,69 @@ def test_allowlist_controls_storage_and_worker_api(tmp_path: Path) -> None:
                 "DELETE FROM ingest.contacts WHERE id IN "
                 "(SELECT contact_id FROM ingest.identities WHERE value = %s)",
                 (allow,),
+            )
+
+
+def test_window_uses_one_snapshot_during_a_concurrent_erasure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    store = IngestStore(url, FieldProtector(secrets.token_bytes(32)), OWNER)
+    sender, outsider = str(uuid4()), str(uuid4())
+    conversation = store.enable(sender, "direct", "Synthetic source")
+    elsewhere = store.enable(outsider, "direct", "Synthetic elsewhere")
+    now = int(datetime.now(UTC).timestamp() * 1000)
+    prior = store.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": now - 3000, "message": "Synthetic context"},
+        }
+    )
+    fresh = store.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": now - 2000, "message": "Synthetic task"},
+        }
+    )
+    foreign = store.ingest(
+        {
+            "sourceUuid": outsider,
+            "dataMessage": {"timestamp": now - 1000, "message": "Synthetic other"},
+        }
+    )
+    assert prior is not None and fresh is not None and foreign is not None
+    try:
+        assert store.extraction_window(conversation, [fresh, foreign]) is None
+        decode = store._decoded_messages
+
+        def erase_between_reads(rows: list[DictRow]) -> list[dict[str, Any]]:
+            monkeypatch.undo()
+            store.ingest(
+                {
+                    "sourceUuid": sender,
+                    "dataMessage": {
+                        "timestamp": now,
+                        "remoteDelete": {"timestamp": now, "targetTimestamp": now - 3000},
+                    },
+                }
+            )
+            return decode(rows)
+
+        monkeypatch.setattr(store, "_decoded_messages", erase_between_reads)
+        before = store.extraction_window(conversation, [fresh])
+        assert before is not None
+        assert [record["id"] for record in before["messages"]] == [prior, fresh]
+        after = store.extraction_window(conversation, [fresh])
+        assert after is not None
+        assert [record["id"] for record in after["messages"]] == [fresh]
+        assert store.extraction_window(conversation, [prior]) is None
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute(
+                "DELETE FROM ingest.events WHERE conversation_id = ANY(%s)",
+                ([conversation, elsewhere],),
+            )
+            connection.execute(
+                "DELETE FROM ingest.conversations WHERE id = ANY(%s)", ([conversation, elsewhere],)
             )

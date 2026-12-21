@@ -129,6 +129,12 @@ Details, prompt, schema and metrics are in `EVAL.md`.
 
 - **When:** a conversation idle for 10 minutes, or 30 new messages. VIP or deadline-like text shortens the wait to 2 minutes.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
+  Ingest reads the enabled policy and bounded records in one PostgreSQL snapshot. Quotes use unique
+  earlier targets present in the same window. Local aliases and raw evidence versions stay scoped to that window.
+  Deploy the ingest window route before consumers. An older server's route-level 404 is a read failure.
+- **Persistence boundary:** the window only prepares a request. Before enabling any result writer, bind
+  results to the source versions and enabled policy inside the commit boundary with ingest mutation and
+  erasure processing. A second HTTP read followed by an independent write can still race a source change.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
 - **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
 - **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done.
