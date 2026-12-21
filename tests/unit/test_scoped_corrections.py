@@ -20,6 +20,8 @@ def test_owner_feedback_binds_ciphertexts_to_row_and_field() -> None:
     protector = FieldProtector(secrets.token_bytes(32))
     store = CorrectionStore("synthetic", protector)
     connection = MagicMock()
+    connection.autocommit = False
+    isolation = cursor(row={"transaction_isolation": "read committed"})
     contact, scope, item, message = uuid4(), uuid4(), uuid4(), uuid4()
     source = {
         "message_id": message,
@@ -27,14 +29,17 @@ def test_owner_feedback_binds_ciphertexts_to_row_and_field() -> None:
         "key_version": protector.key_version,
     }
     connection.execute.side_effect = [
+        isolation,
         cursor(row=(1,)),
-        cursor(row={"id": item, "identity_id": contact, "summary": "Synthetic proposal"}),
-        cursor(rows=[source]),
+        cursor(row={"id": item, "identity_id": contact, "kind": "ask"}),
+        cursor(row=source),
+        cursor(),
         cursor(),
     ]
     assert store.record(connection, scope, 1, "wrong", "Synthetic correction")
-    written = connection.execute.call_args.args[1]
-    assert written[1:6] == ("wrong", item, scope, contact, [message])
+    written = connection.execute.call_args_list[-2].args[1]
+    assert written[1:6] == ("wrong", item, scope, contact, item)
+    assert connection.execute.call_args.args[1] == (written[0], scope, item)
     assert (
         protector.reveal("correction_input", written[0], written[6], key_version=written[9])
         == "Synthetic task evidence"
@@ -43,9 +48,9 @@ def test_owner_feedback_binds_ciphertexts_to_row_and_field() -> None:
         protector.reveal("correction_wrong", written[0], written[6], key_version=written[9])
 
     connection.reset_mock()
-    connection.execute.side_effect = [cursor()]
+    connection.execute.side_effect = [isolation, cursor()]
     assert not store.record(connection, scope, 1, "done", "Completed")
-    connection.execute.assert_called_once()
+    assert connection.execute.call_count == 2
 
 
 def test_correction_loader_returns_generic_errors_for_unreadable_rows(

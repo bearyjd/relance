@@ -293,7 +293,7 @@ def create_app(
         )
 
     @app.get("/items")
-    async def list_items(request: Request, view: str = "today") -> Response:
+    async def list_items(request: Request, view: str = "today", feedback: str = "") -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
@@ -309,6 +309,7 @@ def create_app(
             current_view=view,
             items=rows[:100],
             overflow=len(rows) > 100,
+            feedback_unavailable=corrections is not None and feedback == "unavailable",
         )
 
     @app.post("/items/{conversation}/{ref}")
@@ -343,7 +344,7 @@ def create_app(
             raise HTTPException(status_code=422, detail="Invalid item revision") from None
         until = datetime.now(UTC) + timedelta(hours=24) if action == Action.SNOOZE else None
 
-        def apply(transaction: psycopg.Connection[DictRow]) -> None:
+        def apply(transaction: psycopg.Connection[DictRow]) -> bool:
             items.apply_owner_action(
                 conversation,
                 ref,
@@ -354,16 +355,19 @@ def create_app(
                 expected_sources=values["evidence"],
             )
             feedback = CORRECTIONS.get(action)
-            if corrections is not None and feedback is not None:
+            return (
                 corrections.record(transaction, conversation, ref, *feedback)
+                if corrections is not None and feedback is not None
+                else True
+            )
 
         try:
-            await asyncio.to_thread(sessions.authorized_write, token, apply)
+            recorded = await asyncio.to_thread(sessions.authorized_write, token, apply)
         except ItemNotFound:
             raise HTTPException(status_code=404, detail="Item unavailable") from None
         except InvalidTransition:
             raise HTTPException(status_code=409, detail="Item state changed") from None
-        return RedirectResponse("/items", 303)
+        return RedirectResponse("/items" if recorded else "/items?feedback=unavailable", 303)
 
     def show_search(
         request: Request,
