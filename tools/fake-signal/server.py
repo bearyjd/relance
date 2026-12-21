@@ -194,6 +194,8 @@ class Connection:
 
 
 async def serve(socket_path: Path, mode: str) -> None:
+    clients: set[asyncio.Task[None]] = set()
+
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connection = Connection(writer, mode)
         try:
@@ -203,6 +205,11 @@ async def serve(socket_path: Path, mode: str) -> None:
             return
         finally:
             await connection.close()
+
+    def connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.create_task(handle(reader, writer))
+        clients.add(task)
+        task.add_done_callback(clients.discard)
 
     # Refuse to replace an existing UNIX socket (including a real daemon's).
     parent = socket_path.parent.stat()
@@ -217,9 +224,16 @@ async def serve(socket_path: Path, mode: str) -> None:
         listener.bind(str(socket_path))
         bound = socket_path.lstat()
         try:
-            server = await asyncio.start_unix_server(handle, sock=listener)
-            async with server:
+            server = await asyncio.start_unix_server(connect, sock=listener)
+            try:
                 await shutdown.wait()
+            finally:
+                server.close()
+                active = tuple(clients)
+                for task in active:
+                    task.cancel()
+                await asyncio.gather(*active, return_exceptions=True)
+                await server.wait_closed()
         finally:
             with suppress(FileNotFoundError):
                 existing = socket_path.lstat()

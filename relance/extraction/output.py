@@ -13,6 +13,10 @@ class InvalidProviderOutput(ValueError):
     """The provider response failed a protocol or output validation check."""
 
 
+class InvalidProviderProtocol(InvalidProviderOutput):
+    """A session failed an event or capability check and cannot be retried."""
+
+
 class StrictOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -63,27 +67,50 @@ class ExtractionOutput(StrictOutput):
     resolutions: Annotated[list[Resolution], Field(max_length=20)]
 
 
+class OutputSections(StrictOutput):
+    items: object
+    knowledge: object
+    resolutions: object
+
+
+def validate_output(
+    value: object, request: ExtractionInput, *, crm_enabled: bool = True
+) -> ExtractionOutput:
+    try:
+        sections = OutputSections.model_validate(value)
+        result = ExtractionOutput.model_validate(
+            {
+                "items": sections.items if crm_enabled else [],
+                "resolutions": sections.resolutions if crm_enabled else [],
+                "knowledge": sections.knowledge if request["conversation"]["knowledge"] else [],
+            }
+        )
+    except ValidationError:
+        raise InvalidProviderOutput(
+            "Invalid extraction output structure or display length"
+        ) from None
+
+    new = {row["mid"] for row in request["new"]}
+    messages = new | {row["mid"] for row in request["context"]}
+    open_refs = {item["ref"] for item in request["open_items"]}
+    for entry in (*result.items, *result.knowledge, *result.resolutions):
+        if not messages.issuperset(entry.sources) or not new.intersection(entry.sources):
+            raise InvalidProviderOutput("An extraction result must cite new and in-window sources")
+    if any(
+        item.who not in request["participants"]
+        or (item.same_as is not None and item.same_as not in open_refs)
+        for item in result.items
+    ) or any(row.ref not in open_refs for row in result.resolutions):
+        raise InvalidProviderOutput("An extraction reference was not supplied")
+    return result
+
+
 def restore_output(
-    value: object, request: ExtractionInput, redactions: Redactions
+    value: object, request: ExtractionInput, redactions: Redactions, *, crm_enabled: bool = True
 ) -> dict[str, object]:
     """Restore only checked display fields and validate the resulting lengths."""
+    result = validate_output(value, request, crm_enabled=crm_enabled)
     try:
-        result = ExtractionOutput.model_validate(value)
-        messages = {row["mid"] for row in request["context"] + request["new"]}
-        open_refs = {item["ref"] for item in request["open_items"]}
-        if any(
-            not messages.issuperset(entry.sources)
-            for entry in (*result.items, *result.knowledge, *result.resolutions)
-        ):
-            raise InvalidProviderOutput("An extraction source is outside the supplied window")
-        if any(
-            item.who not in request["participants"]
-            or (item.same_as is not None and item.same_as not in open_refs)
-            for item in result.items
-        ) or any(row.ref not in open_refs for row in result.resolutions):
-            raise InvalidProviderOutput("An extraction reference was not supplied")
-        if result.knowledge and not request["conversation"]["knowledge"]:
-            raise InvalidProviderOutput("Knowledge output is disabled for this request")
         for item in result.items:
             item.summary = redactions.restore_text("summary", item.summary)
             if item.due_hint is not None:

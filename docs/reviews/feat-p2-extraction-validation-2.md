@@ -1,0 +1,8 @@
+Static review of the supplied diff for `5567defd638a11a34e2b92b4af78bc5a0eb60a1c` found no high or critical issues. I used no tools and ran no tests.
+
+- **Disabled consumers.** `validate_output()` checks the shared envelope, then replaces disabled sections with empty lists before validating proposals. `restore_output()` uses the same validator, so malformed values in disabled sections cannot suppress valid enabled proposals. All three top-level keys are still required, and the shared wire and response-size limits still apply.
+- **Local policy.** The pipeline clears CRM open items before invoking the provider when CRM is disabled. The subscription fixture asserts that `crm_enabled` stays out of the CLI payload. The diff adds no persistence or sending routes.
+- **Initial checks and evidence.** For windows that reach the provider, the pipeline checks identifier uniqueness and participant membership first. It assumes the caller supplies the declared `ExtractionInput` shape. Each retained proposal must cite at least one new message, all citations must belong to the supplied window, and participant and open-item references must resolve there. These checks establish provenance membership only. Each attempt receives a fresh copy of the window.
+- **Retries.** The pipeline permits one retry for invalid proposal output. The shown Claude and Codex parsers classify malformed event streams, unexpected activity, and failed capability checks as `InvalidProviderProtocol`, which propagates immediately. The unit test checks that propagation with a mocked exception. The fallback implementation is outside the supplied diff.
+
+VERDICT: pass

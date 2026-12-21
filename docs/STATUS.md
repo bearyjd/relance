@@ -1,6 +1,6 @@
 # Status
 
-**Autonomous build: Phase 2 offline redaction has started.** The Phase 1 gateway startup fix passed its authorized follow-up review in [PR #27](https://github.com/bearyjd/relance/pull/27).
+**Overnight build, 21 December 2026, 02:19–10:19 UTC.** The isolated runner is blocked on host relay resource limits. Extraction validation, item storage and resolution, knowledge, eval, and UI can proceed against synthetic data without it. A PR merges only after its exact head passes defensive review and all required GitHub checks.
 
 | Item | State |
 |---|---|
@@ -16,7 +16,9 @@
 | P1 PR 9, browser | merged (#26); owner authentication and settings tested against synthetic input and Postgres |
 | P1 PR 10, deployment and link health | #27; Compose replay and live-mode startup account verification tested with the simulator |
 | P2 redaction | offline helper and fictional test cases; provider integration pending |
-| P2 subscription adapters | Claude and Codex event parsing, redaction, result validation, and fallback tested offline; isolated CLI runner pending |
+| P2 subscription adapters | merged (#29); Claude and Codex event parsing, redaction, result validation, and fallback tested offline |
+| P2 isolated runner | draft [#30](https://github.com/bearyjd/relance/pull/30), `needs-human`; third review requires limits on host relay connections |
+| P2 extraction validation | typed decision proposals, new-message evidence, independent consumer switches, and bounded retry |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 

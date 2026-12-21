@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from relance.extraction.fake import FakeLLM
+from relance.extraction.pipeline import ExtractionPipeline
 from relance.extraction.provider import ExtractionInput, LLMProvider
 from scripts.generate_corpus import SEED, generate
 
@@ -47,10 +48,10 @@ def request_for(segment: dict[str, Any]) -> ExtractionInput:
 
 
 async def check_fake_against_corpus(provider: LLMProvider) -> None:
+    pipeline = ExtractionPipeline(provider)
     for segment in generate(SEED):
         request = request_for(segment)
-        result = await provider.extract(request)
-        assert isinstance(result, dict)
+        result = (await pipeline.extract(request)).model_dump()
         rows = [
             {
                 "kind": row["kind"],

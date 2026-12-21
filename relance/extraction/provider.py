@@ -36,6 +36,7 @@ class ExtractionInput(TypedDict):
     examples: list[dict[str, object]]
     context: list[Message]
     new: list[Message]
+    crm_enabled: NotRequired[bool]
 
 
 class LLMProvider(Protocol):
