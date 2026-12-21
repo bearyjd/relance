@@ -18,6 +18,7 @@ class ContactPage:
     contact: DictRow = field(repr=False)
     conversations: list[DictRow] = field(repr=False)
     notes: list[DictRow] = field(repr=False)
+    items: list[DictRow] = field(default_factory=list, repr=False)
 
 
 class Contacts:
@@ -82,7 +83,27 @@ class Contacts:
                 """,
                 (contact, [row["id"] for row in scope]),
             ).fetchall()
-            return ContactPage(person, scope, notes)
+            items = connection.execute(
+                """
+                SELECT item.ref, item.kind, item.summary, item.status, conversation.title,
+                       conversation.id AS conversation_id
+                  FROM crm.items item
+                  JOIN ingest.identities identity ON identity.id = item.identity_id
+                  JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
+                 WHERE identity.contact_id = %s AND conversation.id = ANY(%s)
+                   AND conversation.enabled AND NOT item.source_redacted
+                   AND NOT EXISTS (
+                       SELECT 1 FROM crm.item_sources link
+                       LEFT JOIN ingest.messages source ON source.id = link.message_id
+                        AND source.conversation_id = conversation.id
+                       WHERE link.item_id = item.id
+                        AND (source.id IS NULL OR source.erased_reason = 'remote')
+                   )
+                 ORDER BY item.updated_at DESC, item.ref LIMIT 50
+                """,
+                (contact, [row["id"] for row in scope]),
+            ).fetchall()
+            return ContactPage(person, scope, notes, items)
 
     @staticmethod
     def _require_visible(connection: Connection, contact: UUID) -> None:

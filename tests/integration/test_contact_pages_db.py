@@ -33,15 +33,24 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
     assert message is not None
     with psycopg.connect(url) as connection:
         selected = connection.execute(
-            "SELECT contact_id FROM ingest.identities WHERE value = %s", (sender,)
+            "SELECT contact_id, id FROM ingest.identities WHERE value = %s", (sender,)
         ).fetchone()
         assert selected is not None
-        contact = selected[0]
+        contact, identity = selected
+        item = connection.execute(
+            "INSERT INTO crm.items "
+            "(kind, channel, conversation_id, identity_id, summary, confidence) "
+            "VALUES ('ask', 'signal', %s, %s, 'Synthetic linked item', 0.9) RETURNING id",
+            (scope, identity),
+        ).fetchone()
+        assert item is not None
+        connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item[0], message))
     views = Contacts(url)
     try:
         page = views.page(contact)
         assert [row["id"] for row in page.conversations] == [scope]
         assert not page.contact["vip"]
+        assert [row["summary"] for row in page.items] == ["Synthetic linked item"]
         assert any(row["id"] == contact for row in views.list_rows())
         with psycopg.connect(url, row_factory=dict_row) as connection:
             views.set_vip(connection, contact, True)
@@ -73,6 +82,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             )
             connection.execute("DELETE FROM knowledge.notes WHERE contact_id = %s", (contact,))
             connection.execute("DELETE FROM crm.contact_prefs WHERE contact_id = %s", (contact,))
+            connection.execute("DELETE FROM crm.items WHERE conversation_id = %s", (scope,))
             connection.execute("DELETE FROM ingest.events WHERE conversation_id = %s", (scope,))
             connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (scope,))
             connection.execute("DELETE FROM ingest.contacts WHERE id = %s", (contact,))

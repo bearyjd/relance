@@ -12,6 +12,17 @@
     <li><a href="/conversations/{{ conversation.id }}">{{ conversation.title }}</a></li>
   {% endfor %}
 </ul>
+{% if page.items %}
+  <h2>Items</h2>
+  <ul class="rows">
+    {% for item in page.items %}
+      <li>
+        <span>{{ item.summary }} <small>{{ item.status | capitalize }}</small></span>
+        <a href="/conversations/{{ item.conversation_id }}">{{ item.title }}</a>
+      </li>
+    {% endfor %}
+  </ul>
+{% endif %}
 <h2>Notes</h2>
 {% if page.notes %}
   <ul class="messages">
