@@ -17,7 +17,7 @@
 | P1 PR 10, deployment and link health | #27; Compose replay and live-mode startup account verification tested with the simulator |
 | P2 redaction | offline helper and fictional test cases; provider integration pending |
 | P2 subscription adapters | merged (#29); Claude and Codex event parsing, redaction, result validation, and fallback tested offline |
-| P2 isolated runner | one-request CLI container with synthetic subprocess and containment checks; live subscription sign-in and extraction wiring pending |
+| P2 isolated runner | `needs-human`; the third review blocks on a host relay connection limit. Synthetic native CLI checks passed. |
 | `main` protection | applied 2026-12-16: 10 required checks including `guard`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
