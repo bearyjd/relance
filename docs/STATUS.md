@@ -23,6 +23,10 @@
 | P2 eval baseline | merged (#33); 400 synthetic segments, baseline comparison, and CI report artifact |
 | P2 source redactions | merged (#34); atomic, idempotent redaction of CRM and knowledge from scoped ingest events; durable consumption pending |
 | P2 ingest reader | bounded read-only event and message requests, plus current policy for enabled conversations |
+| P2 extraction window | draft [#36](https://github.com/bearyjd/relance/pull/36), `needs-human`; final review passed, coverage failed at 84.05% against an 85% floor |
+| P2 extraction boundary tests | merged (#37); checks scoped authorization, generic ingest errors, and synthetic evaluation outputs |
+| P2 durable extraction queue | merged (#38); atomic cursor, pending work and source redactions. No scheduled dispatcher yet. |
+| P2 CRM resolution policy | evidence checks produce an owner review suggestion. Automatic close requires a fresh, explicitly linked source and a write-time revision check. |
 | `main` protection | 11 required checks including `guard` and `eval`, up-to-date branches, linear history, no force push, admins included |
 | Release publishing | waits for the owner's approval in the `release` environment |
 
