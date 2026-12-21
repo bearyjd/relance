@@ -145,3 +145,9 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   new. Existing message and event routes keep their shapes apart from the additive
   message field. Keep the `ingest` HTTP origin on the private Compose network.
   Other hosts use HTTPS unless the connection is on loopback.
+
+## Extraction contract tests
+
+- The log assertion in the private ingest API tests uses pytest's configured capture level. The
+  response assertions independently verify full public error payloads. The synthetic eval regression
+  test covers false closes alongside another failed threshold, and the baseline job stays required.
