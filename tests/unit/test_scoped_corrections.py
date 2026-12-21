@@ -37,6 +37,7 @@ def test_owner_feedback_binds_ciphertexts_to_row_and_field() -> None:
         cursor(row=(1,)),
         cursor(row={"id": item, "identity_id": contact, "kind": "ask"}),
         cursor(rows=[source]),
+        cursor(row={"count": 1}),
         cursor(),
         cursor(),
     ]
