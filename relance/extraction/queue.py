@@ -1,10 +1,12 @@
 """Advance a durable ingest cursor with body-free jobs and source revocations."""
 
+import asyncio
 from dataclasses import dataclass
 from uuid import UUID
 
 import psycopg
 
+from .reader import IngestReader
 from .redactions import RETRACTIONS, DerivedRedactions, SourceEvent
 
 WORK = frozenset({"message.created", "message.edited", "message.quote_erased"})
@@ -37,7 +39,7 @@ class ExtractionQueue:
 
     def consume(self, after: int, page: list[IngestEvent]) -> bool:
         """Commit a page only if it still follows the durable ingest cursor."""
-        if type(after) is not int or after < 0 or len(page) > MAX_PAGE:
+        if type(after) is not int or not 0 <= after < 2**63 or len(page) > MAX_PAGE:
             raise ValueError("Invalid ingest event page")
         seq = after
         for event in page:
@@ -102,3 +104,13 @@ class ExtractionQueue:
         )
         if cursor.rowcount != 1:
             raise ValueError("An ingest message changed conversation scope")
+
+
+async def collect_events(queue: ExtractionQueue, ingest: IngestReader, *, limit: int = 100) -> int:
+    """Collect one trusted page. A concurrent collector can safely commit it first."""
+    after = await asyncio.to_thread(queue.cursor)
+    rows = await ingest.events(after, limit)
+    if not rows:
+        return 0
+    page = [IngestEvent(row.seq, row.type, row.conversation_id, row.message_id) for row in rows]
+    return len(page) if await asyncio.to_thread(queue.consume, after, page) else 0

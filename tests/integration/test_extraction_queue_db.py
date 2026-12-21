@@ -1,11 +1,18 @@
+import asyncio
 import os
-from uuid import uuid4
+import secrets
+from uuid import UUID, uuid4
 
+import httpx2
 import psycopg
 import pytest
 
+from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
-from relance.extraction.queue import ExtractionQueue, IngestEvent
+from relance.extraction.queue import ExtractionQueue, IngestEvent, collect_events
+from relance.extraction.reader import IngestReader
+from relance.ingest.app import create_app
+from relance.ingest.store import IngestStore
 
 
 def test_page_is_atomic_and_remote_erasure_prevents_requeue() -> None:
@@ -70,3 +77,55 @@ def test_page_is_atomic_and_remote_erasure_prevents_requeue() -> None:
                 "DELETE FROM core.extraction_erased WHERE message_id = %s", (message,)
             )
             connection.execute("UPDATE core.extraction_cursor SET seq = %s", (after,))
+
+
+def test_collector_reads_the_real_ingest_route_without_fetching_bodies() -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    queue = ExtractionQueue(url)
+    after = queue.cursor()
+    with psycopg.connect(url) as connection:
+        connection.execute(
+            "UPDATE core.extraction_cursor SET seq = "
+            "GREATEST(seq, (SELECT COALESCE(max(seq), 0) FROM ingest.events))"
+        )
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    store = IngestStore(url, FieldProtector(secrets.token_bytes(32)), owner)
+    sender = str(uuid4())
+    conversation = store.enable(sender, "direct", "Synthetic work")
+    message = store.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": 1760000000000, "message": "Synthetic work"},
+        }
+    )
+    assert message is not None
+    token = secrets.token_hex(24)
+
+    async def run() -> None:
+        transport = httpx2.ASGITransport(app=create_app(store, token))
+        reader = IngestReader("http://ingest", token, transport=transport)
+        try:
+            assert await collect_events(queue, reader) == 1
+            assert await collect_events(queue, reader) == 0
+        finally:
+            await reader.aclose()
+
+    try:
+        asyncio.run(run())
+        with psycopg.connect(url) as connection:
+            assert connection.execute(
+                "SELECT message_id, conversation_id, event_seq "
+                "FROM core.extraction_pending WHERE message_id = %s",
+                (message,),
+            ).fetchone() == (message, conversation, queue.cursor())
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute(
+                "DELETE FROM core.extraction_pending WHERE message_id = %s", (message,)
+            )
+            connection.execute("UPDATE core.extraction_cursor SET seq = %s", (after,))
+            connection.execute(
+                "DELETE FROM ingest.events WHERE conversation_id = %s", (conversation,)
+            )
+            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))
