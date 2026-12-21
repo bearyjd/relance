@@ -45,6 +45,9 @@ async def propose(
     # Knowledge staging uses no item summaries or examples until those sources can supply
     # their own complete privacy lineage.
     window = build_window(snapshot, fresh_ids, [], timezone=timezone)
+    current = await reader.policy(conversation)
+    if current != snapshot.policy:
+        raise StaleKnowledgeSources("Knowledge consent changed")
     output = await provider.extract(deepcopy(window.request))
     proposals = validate_output(output, window.request, crm_enabled=False).knowledge
     if not proposals:

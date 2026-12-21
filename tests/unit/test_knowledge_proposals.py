@@ -207,6 +207,21 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
     provider.extract.assert_not_called()
 
     reader.snapshot.return_value = captured
+    reader.policy.return_value = None
+    with pytest.raises(StaleKnowledgeSources, match="consent changed"):
+        asyncio.run(
+            proposals.propose(
+                "fixture",
+                reader,
+                provider,
+                conversation,
+                {message},
+                timezone="UTC",
+            )
+        )
+    provider.extract.assert_not_called()
+
+    reader.policy.return_value = captured.policy
     assert (
         asyncio.run(
             proposals.propose(
