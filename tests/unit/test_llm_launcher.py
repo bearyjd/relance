@@ -80,13 +80,20 @@ def test_cancelling_an_exchange_removes_its_named_container(
     credential = tmp_path / "fixture"
     credential.write_text("synthetic credential")
     credential.chmod(0o400)
-    process = AsyncMock(side_effect=[asyncio.CancelledError, CLIResponse(0, b"")])
+    process = AsyncMock(
+        side_effect=[
+            asyncio.CancelledError,
+            CLIResponse(0, b""),
+            CLIResponse(0, b""),
+            CLIResponse(1, b""),
+        ]
+    )
     monkeypatch.setattr(runner, "invoke", process)
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(launcher.PodmanTransport(IMAGE, {"claude": credential})(REQUEST))
 
-    launch, removal = process.await_args_list
+    launch, removal, final_removal, absence = process.await_args_list
     launch_args = launch.args[0]
     name = launch_args[launch_args.index("--name") + 1]
     assert name.startswith("relance-llm-")
@@ -99,7 +106,9 @@ def test_cancelling_an_exchange_removes_its_named_container(
         "--time=1",
         name,
     ]
-    assert removal.kwargs["timeout"] == 5
+    assert final_removal == removal
+    assert absence.args[0][-3:] == ["container", "exists", name]
+    assert removal.kwargs["timeout"] == 4
 
 
 def test_host_cancellation_removes_worker_before_stopping_its_controller(
@@ -112,17 +121,29 @@ def test_host_cancellation_removes_worker_before_stopping_its_controller(
     async def exercise() -> None:
         started = asyncio.Event()
         order: list[str] = []
+        during_removal = asyncio.Event()
+        proceed = asyncio.Event()
+        registered = False
 
         async def invoke(*args: object, **_kwargs: object) -> CLIResponse:
             command = args[0]
             assert isinstance(command, list)
+            nonlocal registered
             if command[2] == "rm":
                 order.append("remove")
+                if order == ["remove"]:
+                    during_removal.set()
+                    await proceed.wait()
+                registered = False
                 return CLIResponse(0, b"")
+            if command[2:4] == ["container", "exists"]:
+                order.append("absence check")
+                return CLIResponse(0 if registered else 1, b"")
             started.set()
             try:
                 await asyncio.Event().wait()
             finally:
+                registered = True
                 order.append("controller stopped")
             raise AssertionError("The controller was expected to be cancelled")
 
@@ -131,9 +152,13 @@ def test_host_cancellation_removes_worker_before_stopping_its_controller(
         task = asyncio.create_task(transport(REQUEST))
         await started.wait()
         task.cancel()
+        await during_removal.wait()
+        task.cancel()
+        proceed.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert order == ["remove", "controller stopped"]
+        assert order == ["remove", "controller stopped", "remove", "absence check"]
+        assert not registered
 
     asyncio.run(exercise())
 
@@ -144,7 +169,14 @@ def test_engine_removal_failure_preserves_generic_exchange_error(
     credential = tmp_path / "fixture"
     credential.write_text("synthetic credential")
     credential.chmod(0o400)
-    process = AsyncMock(side_effect=[TimeoutError, CLIResponse(4, b"synthetic engine details")])
+    process = AsyncMock(
+        side_effect=[
+            TimeoutError,
+            CLIResponse(4, b""),
+            CLIResponse(4, b"synthetic engine details"),
+            CLIResponse(0, b""),
+        ]
+    )
     monkeypatch.setattr(runner, "invoke", process)
 
     with pytest.raises(ProviderInterrupted, match="could not be verified") as failure:

@@ -66,6 +66,32 @@ def launch_command(
     ]
 
 
+async def remove_worker(
+    exchange: asyncio.Task[CLIResponse], env: dict[str, str], scratch: Path, name: str
+) -> None:
+    engine = ["/usr/bin/podman", "--remote=false"]
+    remove = [*engine, "rm", "--force", "--ignore", "--time=1", name]
+    try:
+        async with asyncio.timeout(12):
+            try:
+                await runner.invoke(remove, env, scratch, b"", timeout=4)
+            except (OSError, runner.RunnerError, TimeoutError):
+                pass
+            finally:
+                exchange.cancel()
+                await asyncio.gather(exchange, return_exceptions=True)
+            # A first removal can race with registration during Podman startup.
+            # Check again only after the local controller has settled.
+            result = await runner.invoke(remove, env, scratch, b"", timeout=4)
+            absence = await runner.invoke(
+                [*engine, "container", "exists", name], env, scratch, b"", timeout=2
+            )
+            if result.exit_code != 0 or absence.exit_code != 1:
+                raise runner.RunnerError("Worker removal could not be confirmed")
+    except (OSError, runner.RunnerError, TimeoutError):
+        LOG.warning("Could not confirm isolated worker removal")
+
+
 class PodmanTransport:
     """A local, rootless launcher. The worker never receives the engine socket."""
 
@@ -111,30 +137,17 @@ class PodmanTransport:
                         async with asyncio.timeout(82):
                             return await asyncio.shield(exchange)
                     except (OSError, runner.RunnerError, TimeoutError, asyncio.CancelledError):
-                        try:
-                            result = await runner.invoke(
-                                [
-                                    "/usr/bin/podman",
-                                    "--remote=false",
-                                    "rm",
-                                    "--force",
-                                    "--ignore",
-                                    "--time=1",
-                                    name,
-                                ],
-                                env,
-                                scratch,
-                                b"",
-                                timeout=5,
-                            )
-                            if result.exit_code != 0:
-                                LOG.warning("Could not confirm isolated worker removal")
-                        except (OSError, runner.RunnerError, TimeoutError):
-                            LOG.warning("Could not confirm isolated worker removal")
-                        finally:
-                            exchange.cancel()
-                            await asyncio.gather(exchange, return_exceptions=True)
+                        cleanup = asyncio.create_task(remove_worker(exchange, env, scratch, name))
+                        interrupted = False
+                        while not cleanup.done():
+                            try:
+                                await asyncio.shield(cleanup)
+                            except asyncio.CancelledError:
+                                interrupted = True
+                        if interrupted:
+                            raise asyncio.CancelledError
                         raise
+
         except (OSError, runner.RunnerError, TimeoutError):
             raise ProviderInterrupted(
                 "The isolated worker exchange could not be verified"
