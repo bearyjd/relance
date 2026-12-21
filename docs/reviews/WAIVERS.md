@@ -229,3 +229,15 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - Context selection scans at most 40 encrypted records to supply up to 20 usable earlier messages.
   A window with many empty or oversized messages can include fewer earlier messages. The source
   store keeps the original body and the request never substitutes a clipped body as evidence.
+## feat/p2-isolated-runner
+
+- The builder and runtime use digest-pinned images and integrity-locked vendor
+  packages. Debian packages still track security updates at build time, as in
+  the app image. The isolated worker currently targets Linux AMD64.
+- The worker emits vendor events to the validating adapter, including terminal
+  failures needed to classify availability. Keep container logging disabled.
+  Durable backoff, refresh of the external Codex auth file, and real subscription
+  compatibility are later operator or integration work.
+- The egress relay restricts CONNECT hostnames, rejects nonpublic destinations,
+  and connects to a resolved IPv4 address on port 443. The pinned client handles
+  TLS certificate verification. The relay leaves the TLS stream opaque.

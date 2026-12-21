@@ -133,3 +133,38 @@ the alert timing and topic even though the message is fixed. A publishing
 failure is recorded as a generic service warning. The health timer observes
 the active receive stream, so it measures event silence only while ingest is
 connected. An ntfy alert does not interrupt that receive stream.
+
+## Isolated subscription CLI worker
+
+`Containerfile.llm` builds the one-request worker for Linux AMD64. The worker
+expects a redacted extraction JSON object on stdin and returns the CLI event
+stream to the subscription adapter. Deployment and live verification are
+separate steps. The synthetic checks run with networking disabled and without
+provider credentials.
+
+```sh
+podman build -f Containerfile.llm -t localhost/relance-llm:dev .
+podman run --rm --network none --ipc none --log-driver none --read-only \
+  --read-only-tmpfs=false --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --tmpfs /run/relance-llm:rw,nodev,nosuid,noexec,mode=1777,size=64m \
+  --entrypoint /app/.venv/bin/python localhost/relance-llm:dev \
+  -c 'from relance.extraction.runner import require_isolation; require_isolation()'
+```
+
+An individual worker invocation selects one provider, `claude` or `codex`,
+and receives only that provider's secret at `/run/secrets/relance_provider_auth`.
+The host-side `PodmanTransport` takes the locally built image ID and private
+`0400` credential files for the configured providers. It mounts only the selected
+credential and a per-request relay socket, read-only. Each run gets separate
+network and PID namespaces, no non-loopback network interface, a bounded tmpfs,
+and a container lifetime limit. The host relay only accepts CONNECT requests for
+the selected provider's configured HTTPS endpoints. The CLI verifies upstream
+TLS through the tunnel. Keep the checkout,
+database credentials, Signal socket, field key, and container engine socket
+outside the worker. The worker places Codex's temporary auth copy and both
+providers' scratch state in its private tmpfs directory. Codex login refreshes in
+that copy do not update the mounted original. Keep container logging disabled
+and send stdout directly to the validating adapter.
+[Claude subscription authentication](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token).
+[Codex credential storage](https://learn.chatgpt.com/docs/auth#login-caching).
