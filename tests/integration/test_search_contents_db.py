@@ -15,7 +15,7 @@ from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
-from relance.web.search import SearchStore, SearchUnavailable
+from relance.web.search import MAX_SEARCH_BODY_BYTES, Matches, SearchStore, SearchUnavailable
 
 
 def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
@@ -97,6 +97,16 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
             "VALUES (%s, %s, 'candidate', 'Unlinked note', 'Unlinked fixture needle')",
             (orphan, first),
         )
+    large = ingest.ingest(
+        {
+            "sourceUuid": active_sender,
+            "dataMessage": {
+                "timestamp": 1760000000005,
+                "message": "Fixture needle " + "a" * MAX_SEARCH_BODY_BYTES,
+            },
+        }
+    )
+    assert large is not None
     search = SearchStore(url, protector)
     try:
         assert ingest.disable(second)
@@ -104,8 +114,26 @@ def test_search_scopes_body_decryption_and_excludes_disabled_derivatives(
         assert general.messages == []
         assert [row["conversation_id"] for row in general.items] == [first]
         assert [row["conversation_id"] for row in general.notes] == [first, first]
-        scoped = search.render("FIXTURE NEEDLE", first, lambda matches, _: matches)
+
+        def check_locked_response(matches: Matches, choices: list[DictRow]) -> Matches:
+            assert [row["id"] for row in choices] == [first]
+            with psycopg.connect(url) as write, pytest.raises(psycopg.errors.LockNotAvailable):
+                write.execute(
+                    "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE NOWAIT", (first,)
+                )
+            return matches
+
+        with monkeypatch.context() as local:
+            body = search._body
+
+            def bounded_decryption(row: DictRow) -> str:
+                assert row["id"] != large
+                return body(row)
+
+            local.setattr(search, "_body", bounded_decryption)
+            scoped = search.render("FIXTURE NEEDLE", first, check_locked_response)
         assert [row["id"] for row in scoped.messages] == [active_id]
+        assert scoped.scan_limited
         assert "Fixture needle" in scoped.messages[0]["excerpt"]
         with psycopg.connect(url, row_factory=dict_row) as role_connection:
             role_connection.execute("CREATE ROLE relance_search_fixture NOLOGIN")
