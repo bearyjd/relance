@@ -33,6 +33,14 @@
 {% endif %}
 <form class="contact-note" action="/contacts/{{ contact_id }}/notes" method="post">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  <p>Notes and VIP status stay with this contact record when identities move.</p>
+  <label>Conversation
+    <select name="conversation" required>
+      {% for conversation in page.conversations %}
+        <option value="{{ conversation.id }}">{{ conversation.title }}</option>
+      {% endfor %}
+    </select>
+  </label>
   <label>Subject <input name="subject" maxlength="200" required></label>
   <label>Note <textarea name="body" rows="4" maxlength="4000" required></textarea></label>
   <button>Add note</button>

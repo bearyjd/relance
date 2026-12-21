@@ -16,7 +16,7 @@
           {% if row.status == "snoozed" %} · Snoozed{% endif %}
         </small>
         <p>{{ row.summary }}</p>
-        {% if contacts_enabled and row.contact_id %}
+        {% if contacts_enabled and row.contact_id and not row.source_redacted %}
           <small><a href="/contacts/{{ row.contact_id }}">Contact</a></small>
         {% endif %}
         {% if row.due_at and not row.source_redacted %}

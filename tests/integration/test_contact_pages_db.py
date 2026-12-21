@@ -4,12 +4,14 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from argon2 import PasswordHasher
 from psycopg.rows import dict_row
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
+from relance.web.auth import InactiveSession, Sessions
 from relance.web.contacts import Contacts, ContactUnavailable
 
 
@@ -46,16 +48,74 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
         ).fetchone()
         assert item is not None
         connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item[0], message))
+        uncited = connection.execute(
+            "INSERT INTO crm.items "
+            "(kind, channel, conversation_id, identity_id, summary, confidence) "
+            "VALUES ('ask', 'signal', %s, %s, 'Uncited context item', 0.9) RETURNING id",
+            (scope, identity),
+        ).fetchone()
+        assert uncited is not None
+        connection.execute(
+            "INSERT INTO crm.item_dependencies VALUES (%s, %s)", (uncited[0], message)
+        )
     views = Contacts(url)
     try:
         page = views.render(contact, lambda page: page)
         assert [row["id"] for row in page.conversations] == [scope]
         assert not page.contact["vip"]
-        assert [row["summary"] for row in page.items] == ["Synthetic linked item"]
-        assert any(row["id"] == contact for row in views.list_rows())
-        with psycopg.connect(url, row_factory=dict_row) as connection:
-            views.set_vip(connection, contact, True)
-            views.note(connection, contact, "Synthetic title", "A private fixture")
+        assert {row["summary"] for row in page.items} == {
+            "Synthetic linked item",
+            "Uncited context item",
+        }
+        # Exercise both branches of crm.item_source_privacy before any consumer runs.
+        ingest.ingest(
+            {
+                "sourceUuid": sender,
+                "dataMessage": {
+                    "timestamp": 1760000000001,
+                    "remoteDelete": {
+                        "timestamp": 1760000000001,
+                        "targetTimestamp": 1760000000000,
+                    },
+                },
+            }
+        )
+        assert views.render(contact, lambda current: current.items) == []
+
+        def verify_locked_index(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+            with (
+                psycopg.connect(url) as check,
+                pytest.raises(psycopg.errors.LockNotAvailable),
+            ):
+                check.execute(
+                    "SELECT id FROM ingest.contacts WHERE id = %s FOR UPDATE NOWAIT", (contact,)
+                )
+            with (
+                psycopg.connect(url) as check,
+                pytest.raises(psycopg.errors.LockNotAvailable),
+            ):
+                check.execute(
+                    "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE NOWAIT",
+                    (scope,),
+                )
+            return rows
+
+        assert any(row["id"] == contact for row in views.render_index(verify_locked_index))
+        sessions = Sessions(url, PasswordHasher().hash(secrets.token_urlsafe(32)))
+        token = sessions.create()
+        sessions.authorized_write(token, lambda tx: views.set_vip(tx, contact, True))
+        sessions.authorized_write(
+            token, lambda tx: views.note(tx, contact, scope, "Synthetic title", "A private fixture")
+        )
+        with pytest.raises(ContactUnavailable):
+            sessions.authorized_write(
+                token, lambda tx: views.note(tx, contact, uuid4(), "Unknown scope", "No fixture")
+            )
+        sessions.revoke(token)
+        with pytest.raises(InactiveSession):
+            sessions.authorized_write(
+                token, lambda tx: views.note(tx, contact, scope, "Revoked", "No fixture")
+            )
         page = views.render(contact, lambda page: page)
         assert page.contact["vip"]
         assert page.notes == [{"subject": "Synthetic title", "body": "A private fixture"}]
@@ -81,18 +141,38 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             assert role_connection.execute(
                 "SELECT has_column_privilege('ingest.identities', 'value', 'SELECT') AS allowed"
             ).fetchone() == {"allowed": False}
+            privileges = role_connection.execute(
+                "SELECT has_table_privilege('knowledge.notes', 'INSERT') AS note, "
+                "has_table_privilege('knowledge.sink_deliveries', 'INSERT') AS sink, "
+                "has_table_privilege('crm.contact_prefs', 'UPDATE') AS preference"
+            ).fetchone()
+            assert privileges == {"note": False, "sink": False, "preference": False}
             views.set_vip(role_connection, contact, False)
-            views.note(role_connection, contact, "Restricted role", "A second fixture")
+            views.note(role_connection, contact, scope, "Restricted role", "A second fixture")
             role_connection.rollback()
+        with psycopg.connect(url, row_factory=dict_row) as writer:
+            writer.execute(
+                "ALTER TABLE knowledge.sink_deliveries ADD CHECK (sink <> 'vault') NOT VALID"
+            )
+            with pytest.raises(psycopg.errors.CheckViolation), writer.transaction():
+                views.note(writer, contact, scope, "Undeliverable", "Rollback fixture")
+            assert (
+                writer.execute(
+                    "SELECT 1 FROM knowledge.notes WHERE contact_id = %s AND subject = %s",
+                    (contact, "Undeliverable"),
+                ).fetchone()
+                is None
+            )
+            writer.rollback()
         assert ingest.disable(scope)
         with pytest.raises(ContactUnavailable):
             views.render(contact, lambda page: page)
-        with psycopg.connect(url, row_factory=dict_row) as connection:
+        with psycopg.connect(url, row_factory=dict_row) as writer:
             with pytest.raises(ContactUnavailable):
-                views.set_vip(connection, contact, False)
+                views.set_vip(writer, contact, False)
             with pytest.raises(ContactUnavailable):
-                views.note(connection, contact, "Synthetic title", "A different private fixture")
-        assert not any(row["id"] == contact for row in views.list_rows())
+                views.note(writer, contact, scope, "Synthetic title", "A different private fixture")
+        assert not any(row["id"] == contact for row in views.render_index(lambda rows: rows))
     finally:
         with psycopg.connect(url) as connection:
             connection.execute(

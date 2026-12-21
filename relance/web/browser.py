@@ -415,6 +415,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Conversation unavailable") from None
         except SearchTimedOut:
             raise HTTPException(status_code=503, detail="Search timed out") from None
+
     @app.get("/contacts")
     async def contact_index(request: Request) -> Response:
         token = await session(request)
@@ -422,14 +423,16 @@ def create_app(
             return RedirectResponse("/login", 303)
         if contacts is None:
             raise HTTPException(status_code=404, detail="Contacts unavailable")
-        rows = await asyncio.to_thread(contacts.list_rows)
-        return display(
-            request,
-            "contacts.html",
-            title="Contacts",
-            csrf=sessions.csrf(token),
-            contacts=rows[:100],
-            overflow=len(rows) > 100,
+        return await asyncio.to_thread(
+            contacts.render_index,
+            lambda rows: display(
+                request,
+                "contacts.html",
+                title="Contacts",
+                csrf=sessions.csrf(token),
+                contacts=rows[:100],
+                overflow=len(rows) > 100,
+            ),
         )
 
     @app.get("/contacts/{contact}")
@@ -474,14 +477,17 @@ def create_app(
 
     @app.post("/contacts/{contact}/notes")
     async def contact_note(request: Request, contact: UUID) -> Response:
-        token, values = await authorized_form(request, {"subject", "body"}, max_bytes=52_000)
+        token, values = await authorized_form(
+            request, {"subject", "body", "conversation"}, max_bytes=52_000
+        )
         if contacts is None:
             raise HTTPException(status_code=404, detail="Contact unavailable")
         try:
+            scope = UUID(values["conversation"])
             await asyncio.to_thread(
                 sessions.authorized_write,
                 token,
-                lambda txn: contacts.note(txn, contact, values["subject"], values["body"]),
+                lambda txn: contacts.note(txn, contact, scope, values["subject"], values["body"]),
             )
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None

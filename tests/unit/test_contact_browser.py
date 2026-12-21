@@ -15,17 +15,17 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
     sessions = MagicMock(spec=Sessions)
     contacts = MagicMock(spec=Contacts)
     txn = MagicMock()
-    contact = uuid4()
+    contact, conversation = uuid4(), uuid4()
     token = secrets.token_urlsafe(32)
     sessions.active.side_effect = lambda supplied: supplied == token
     sessions.csrf.return_value = "fixture-csrf"
     sessions.authorized_write.side_effect = lambda supplied, write: write(txn)
-    contacts.list_rows.return_value = [
-        {"id": contact, "display_name": "<synthetic fixture>", "vip": False}
-    ]
+    contacts.render_index.side_effect = lambda draw: draw(
+        [{"id": contact, "display_name": "<synthetic fixture>", "vip": False}]
+    )
     fixture_page = ContactPage(
         {"display_name": "<synthetic contact>", "vip": True},
-        [],
+        [{"id": conversation, "title": "Fixture conversation"}],
         [{"subject": "<synthetic note>", "body": "Synthetic"}],
     )
     contacts.render.side_effect = lambda contact, draw: draw(fixture_page)
@@ -33,7 +33,12 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
     with TestClient(app, base_url="https://relance.example.test", follow_redirects=False) as web:
         scope = f"/contacts/{contact}"
         form = {"vip": "on", "csrf": "fixture-csrf"}
-        note = {"subject": "Fixture", "body": "Private synthetic entry", "csrf": "fixture-csrf"}
+        note = {
+            "subject": "Fixture",
+            "body": "Private synthetic entry",
+            "csrf": "fixture-csrf",
+            "conversation": str(conversation),
+        }
         assert web.get("/contacts").headers["location"] == "/login"
         assert web.get(scope).status_code == 303
         assert web.post(f"{scope}/vip", data=form).status_code == 401
@@ -45,8 +50,11 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
         contacts.set_vip.assert_not_called()
         assert web.post(f"{scope}/vip", data=form).headers["location"] == scope
         contacts.set_vip.assert_called_once_with(txn, contact, True)
+        assert web.post(f"{scope}/notes", data={**note, "csrf": "wrong"}).status_code == 403
         assert web.post(f"{scope}/notes", data=note).status_code == 303
-        contacts.note.assert_called_once_with(txn, contact, "Fixture", "Private synthetic entry")
+        contacts.note.assert_called_once_with(
+            txn, contact, conversation, "Fixture", "Private synthetic entry"
+        )
         contacts.render.side_effect = ContactUnavailable
         assert web.get(scope).status_code == 404
         contacts.note.side_effect = ContactUnavailable

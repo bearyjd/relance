@@ -33,13 +33,11 @@ class Contacts:
         connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
         return connection
 
-    def list_rows(self) -> list[DictRow]:
+    def render_index[T](self, draw: Callable[[list[DictRow]], T]) -> T:
         with self._connect() as connection:
-            return connection.execute(
+            candidates = connection.execute(
                 """
-                SELECT contact.id, contact.display_name, COALESCE(pref.vip, false) AS vip
-                  FROM ingest.contacts contact
-                  LEFT JOIN crm.contact_prefs pref ON pref.contact_id = contact.id
+                SELECT contact.id FROM ingest.contacts contact
                  WHERE EXISTS (
                     SELECT 1 FROM ingest.identities identity
                     JOIN ingest.messages source ON source.author_identity_id = identity.id
@@ -50,9 +48,33 @@ class Contacts:
                  ORDER BY contact.display_name, contact.id LIMIT 101
                 """
             ).fetchall()
+            ids = [row["id"] for row in candidates]
+            connection.execute("SELECT ingest.web_lock_contacts(%s)", (ids,))
+            rows = connection.execute(
+                """
+                SELECT contact.id, contact.display_name, COALESCE(pref.vip, false) AS vip
+                  FROM ingest.contacts contact
+                  LEFT JOIN crm.contact_prefs pref ON pref.contact_id = contact.id
+                  JOIN LATERAL (
+                    SELECT conversation.id FROM ingest.conversations conversation
+                     WHERE conversation.enabled AND EXISTS (
+                        SELECT 1 FROM ingest.identities identity
+                        JOIN ingest.messages source ON source.author_identity_id = identity.id
+                         WHERE identity.contact_id = contact.id
+                           AND source.conversation_id = conversation.id
+                     )
+                     ORDER BY conversation.id LIMIT 1 FOR SHARE OF conversation
+                  ) witness ON true
+                 WHERE contact.id = ANY(%s)
+                 ORDER BY contact.display_name, contact.id
+                """,
+                (ids,),
+            ).fetchall()
+            return draw(rows)
 
     def render[T](self, contact: UUID, draw: Callable[[ContactPage], T]) -> T:
         with self._connect() as connection:
+            connection.execute("SELECT ingest.web_lock_contacts(%s)", ([contact],))
             scope = connection.execute(
                 """
                 SELECT conversation.id, conversation.title
@@ -110,45 +132,22 @@ class Contacts:
                 ContactPage(person, sorted(scope, key=lambda row: row["title"]), notes, items)
             )
 
-    @staticmethod
-    def _require_visible(connection: Connection, contact: UUID) -> None:
-        enabled = connection.execute(
-            """
-            SELECT conversation.id FROM ingest.conversations conversation
-             WHERE conversation.enabled AND EXISTS (
-                SELECT 1 FROM ingest.identities identity
-                JOIN ingest.messages source ON source.author_identity_id = identity.id
-                 WHERE identity.contact_id = %s AND source.conversation_id = conversation.id
-             )
-             ORDER BY conversation.id LIMIT 1 FOR SHARE OF conversation
-            """,
-            (contact,),
+    def set_vip(self, connection: Connection, contact: UUID, vip: bool) -> None:
+        updated = connection.execute(
+            "SELECT crm.web_set_vip(%s, %s) AS updated", (contact, vip)
         ).fetchone()
-        if enabled is None:
+        if updated is None or not updated["updated"]:
             raise ContactUnavailable
 
-    def set_vip(self, connection: Connection, contact: UUID, vip: bool) -> None:
-        self._require_visible(connection, contact)
-        connection.execute(
-            "INSERT INTO crm.contact_prefs (contact_id, vip) VALUES (%s, %s) "
-            "ON CONFLICT (contact_id) DO UPDATE SET vip = EXCLUDED.vip",
-            (contact, vip),
-        )
-
-    def note(self, connection: Connection, contact: UUID, subject: str, body: str) -> None:
+    def note(
+        self, connection: Connection, contact: UUID, scope: UUID, subject: str, body: str
+    ) -> None:
         subject, body = subject.strip(), body.strip()
         if not 1 <= len(subject) <= 200 or not 1 <= len(body) <= 4000 or "\x00" in subject + body:
             raise ValueError("Invalid contact note")
-        self._require_visible(connection, contact)
-        note = connection.execute(
-            "INSERT INTO knowledge.notes (contact_id, origin, subject, body) "
-            "VALUES (%s, 'web', %s, %s) RETURNING id",
-            (contact, subject, body),
+        recorded = connection.execute(
+            "SELECT knowledge.web_add_contact_note(%s, %s, %s, %s) AS recorded",
+            (contact, scope, subject, body),
         ).fetchone()
-        if note is None:
-            raise RuntimeError("Could not save the note")
-        connection.execute(
-            "INSERT INTO knowledge.sink_deliveries (note_id, sink, op) "
-            "VALUES (%s, 'vault', 'upsert')",
-            (note["id"],),
-        )
+        if recorded is None or not recorded["recorded"]:
+            raise ContactUnavailable

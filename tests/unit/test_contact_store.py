@@ -22,7 +22,7 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page(
     connection = manager.__enter__.return_value
     monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: manager)
     view = Contacts("unused")
-    connection.execute.side_effect = [result()]
+    connection.execute.side_effect = [result(), result()]
     with pytest.raises(ContactUnavailable):
         view.render(contact, lambda page: page)
 
@@ -32,6 +32,7 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page(
     notes: list[dict[str, object]] = [{"subject": "Synthetic note", "body": "Private fixture"}]
     items: list[dict[str, object]] = [{"summary": "Synthetic item"}]
     connection.execute.side_effect = [
+        result(),
         result(rows=[scope]),
         result(row=owner),
         result(rows=notes),
@@ -48,22 +49,19 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page(
 def test_contact_changes_recheck_visibility_and_queue_only_vault_delivery() -> None:
     connection = MagicMock()
     view = Contacts("unused")
-    contact, conversation, note = uuid4(), uuid4(), uuid4()
-    connection.execute.side_effect = [result()]
+    contact, conversation = uuid4(), uuid4()
+    connection.execute.side_effect = [result(row={"updated": False})]
     with pytest.raises(ContactUnavailable):
         view.set_vip(connection, contact, True)
     connection.execute.assert_called_once()
     connection.reset_mock()
     with pytest.raises(ValueError):
-        view.note(connection, contact, "", "Synthetic")
+        view.note(connection, contact, conversation, "", "Synthetic")
     connection.execute.assert_not_called()
 
-    connection.execute.side_effect = [
-        result(row={"id": conversation}),
-        result(row={"id": note}),
-        result(),
-    ]
-    view.note(connection, contact, " Synthetic ", " Fixture text ")
-    assert connection.execute.call_args_list[1].args[1] == (contact, "Synthetic", "Fixture text")
-    assert "vault" in connection.execute.call_args.args[0]
-    assert connection.execute.call_args.args[1] == (note,)
+    connection.execute.side_effect = [result(row={"recorded": True})]
+    view.note(connection, contact, conversation, " Synthetic ", " Fixture text ")
+    assert connection.execute.call_args.args == (
+        "SELECT knowledge.web_add_contact_note(%s, %s, %s, %s) AS recorded",
+        (contact, conversation, "Synthetic", "Fixture text"),
+    )
