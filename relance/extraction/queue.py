@@ -78,11 +78,19 @@ class ExtractionQueue:
                 "Relevant ingest events require conversation and message IDs and a timestamp"
             )
         current = connection.execute(
-            "SELECT conversation_id FROM core.extraction_pending WHERE message_id = %s",
+            "SELECT conversation_id, lease_id FROM core.extraction_pending WHERE message_id = %s",
             (message,),
         ).fetchone()
-        if current is not None and current[0] != conversation:
-            raise ValueError("An ingest message changed conversation scope")
+        if current is not None:
+            if current[0] != conversation:
+                raise ValueError("An ingest message changed conversation scope")
+            if current[1] is not None:
+                connection.execute(
+                    "UPDATE core.extraction_pending SET lease_id = NULL, lease_until = NULL, "
+                    "lease_scope_xid = NULL "
+                    "WHERE conversation_id = %s AND lease_id = %s",
+                    (conversation, current[1]),
+                )
         if event.type in RETRACTIONS:
             self._redactions.apply(
                 SourceEvent(event.type, conversation, message), connection=connection
@@ -102,7 +110,8 @@ class ExtractionQueue:
               (message_id, conversation_id, event_seq, last_activity_at)
             VALUES (%s, %s, %s, %s)
             ON CONFLICT (message_id) DO UPDATE SET
-              event_seq = EXCLUDED.event_seq,
+              event_seq = EXCLUDED.event_seq, lease_id = NULL, lease_until = NULL,
+              lease_scope_xid = NULL,
               last_activity_at = GREATEST(
                   core.extraction_pending.last_activity_at, EXCLUDED.last_activity_at
               ),

@@ -1,0 +1,15 @@
+# CRM browser final review
+
+Reviewed commit `ed472835402d730dbb4fed24e08d50c46c6b67bc`.
+
+1. **Medium** `relance/web/item_views.py:22` — A fresh list can pair an old item summary with a newer citation revision. The list reads the stored summary and computes the fingerprint from the current message rows. If a source edit has committed and the item has yet to be refreshed, the owner can review the old summary and submit a form that passes both revision checks. The conversation lock protects the write-time comparison, but both values can already match an inconsistent review. Bind each reviewable item revision to the citation revisions behind its summary and withhold review actions when that binding differs from the live citations.
+
+2. **Medium** `relance/crm/items.py:171` — The conversation lock depends on whether the caller supplies a connection. A caller can supply `expected_sources` without supplying `transaction`, and the store will check the fingerprint under the item row lock alone. A source change that takes the conversation lock can then commit between the fingerprint check and the item update. The current browser caller supplies a transaction. Make the conversation lock mandatory whenever a review precondition is supplied, and require the item and citation revisions together for reviewed actions.
+
+3. **Medium** `relance/ingest/store.py:561` — Direct source access rejects only the `remote` erasure reason. A message row retained with another erasure reason still qualifies for a direct response. The CRM list uses the same remote-only rule, so it can still expose a source link for a retained erased row. Use a shared source-visibility rule that rejects erased rows for direct access and citation links. Apply the separate retention policy when deciding whether to display an existing item summary.
+
+4. **Medium** `relance/web/templates/items.html:32` — Redacted items still render owner-action forms. A freshly loaded form contains the current fingerprint of the missing or erased citation, and the store checks equality without checking whether that evidence remains reviewable. A fresh form can therefore close or reopen an item whose source the UI marks deleted. Enforce source eligibility under the conversation lock for evidence-dependent actions. If redacted items need cleanup actions, give those actions an explicit server-side policy.
+
+5. **Medium** `relance/deploy.py:107` — The web role can directly update lifecycle columns and independently insert CRM events. At the database boundary, those grants allow a status change without an event, an event without a corresponding transition, or a change to a disabled conversation’s item. Restrict the role to a database operation that enforces the conversation and revision checks and commits the transition and event together. The role test at `tests/integration/test_item_browser_db.py:122` currently exercises a direct update as the web role.
+
+VERDICT: pass

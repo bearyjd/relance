@@ -21,6 +21,7 @@ from sqlalchemy.engine import make_url
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
+from relance.extraction.leases import Leases
 from relance.extraction.queue import ExtractionQueue, IngestEvent, collect_events
 from relance.extraction.reader import IngestReader
 from relance.ingest.app import create_app
@@ -172,17 +173,21 @@ def test_ingest_event_sequences_do_not_skip_uncommitted_erasures(database_url: s
     assert [row["message_id"] for row in store.events(0, 100)] == [erased, newer]
 
 
-def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: str) -> None:
-    engine = create_engine(make_url(empty_database).set(drivername="postgresql+psycopg"))
+def migrate_to(url: str, revision: str) -> None:
+    engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"))
     config = Config()
     root = Path(__file__).resolve().parents[2]
     config.set_main_option("script_location", str(root / "relance/db/migrations"))
     try:
         with engine.begin() as connection:
             config.attributes["connection"] = connection
-            command.upgrade(config, "0005")
+            command.upgrade(config, revision)
     finally:
         engine.dispose()
+
+
+def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: str) -> None:
+    migrate_to(empty_database, "0005")
     owner = UUID("00000000-0000-4000-8000-000000000001")
     ingest = IngestStore(empty_database, FieldProtector(secrets.token_bytes(32)), owner)
     sender = str(uuid4())
@@ -230,3 +235,107 @@ def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: 
         assert connection.execute(
             "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
         ).fetchone() == (True,)
+
+
+def test_lease_retries_and_release_preserve_pending_work(database_url: str) -> None:
+    queue = ExtractionQueue(database_url)
+    leases = Leases(database_url)
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    store = IngestStore(database_url, FieldProtector(secrets.token_bytes(32)), owner)
+    sender = str(uuid4())
+    conversation = store.enable(sender, "direct", "Synthetic scheduled work")
+    message = store.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": 1760000000000, "message": "Synthetic work"},
+        }
+    )
+    assert message is not None
+    assert queue.consume(0, [IngestEvent(1, "message.created", conversation, message, NOW)])
+    first = leases.claim(conversation)
+    assert first is not None and first.jobs[0].message_id == message
+    assert leases.claim(conversation) is None
+    assert leases.defer(first)
+    assert leases.claim(conversation) is None
+
+    with psycopg.connect(database_url) as connection:
+        assert connection.execute(
+            "SELECT attempts FROM core.extraction_pending WHERE message_id = %s", (message,)
+        ).fetchone() == (1,)
+        connection.execute(
+            "UPDATE core.extraction_pending SET ready_at = now() WHERE message_id = %s", (message,)
+        )
+    claimed = leases.claim(conversation)
+    assert claimed is not None and claimed.id != first.id
+    assert not leases.release(first)
+    assert queue.consume(1, [IngestEvent(2, "message.edited", conversation, message, NOW)])
+    assert not leases.defer(claimed)
+
+    fresh = leases.claim(conversation)
+    assert fresh is not None and fresh.jobs[0].event_seq == 2
+    assert leases.release(fresh)
+    again = leases.claim(conversation)
+    assert again is not None and again.id != fresh.id and again.jobs == fresh.jobs
+
+
+def test_edit_invalidates_the_whole_batch_and_quote_cleanup_has_its_own_clock(
+    database_url: str,
+) -> None:
+    queue = ExtractionQueue(database_url)
+    leases = Leases(database_url)
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    store = IngestStore(database_url, FieldProtector(secrets.token_bytes(32)), owner)
+    first_scope = store.enable(str(uuid4()), "direct", "Synthetic batch")
+    first, second = uuid4(), uuid4()
+    assert queue.consume(
+        0,
+        [
+            IngestEvent(1, "message.created", first_scope, first, NOW),
+            IngestEvent(2, "message.created", first_scope, second, NOW),
+        ],
+    )
+    replaced = leases.claim(first_scope)
+    assert replaced is not None and len(replaced.jobs) == 2
+    assert queue.consume(2, [IngestEvent(3, "message.edited", first_scope, first, NOW)])
+    assert not leases.release(replaced)
+    refreshed = leases.claim(first_scope)
+    assert refreshed is not None and len(refreshed.jobs) == 2
+
+    second_sender = str(uuid4())
+    second_scope = store.enable(second_sender, "direct", "Synthetic quote refresh")
+    fresh, quote = uuid4(), uuid4()
+    assert queue.consume(
+        3,
+        [
+            IngestEvent(4, "message.created", second_scope, fresh, datetime.now(UTC)),
+            IngestEvent(5, "message.quote_erased", second_scope, quote, NOW),
+        ],
+    )
+    earliest = leases.claim(second_scope)
+    assert earliest is not None and [job.message_id for job in earliest.jobs] == [quote]
+    assert store.disable(second_scope)
+    assert leases.claim(second_scope) is None
+    assert store.enable(second_sender, "direct", "Synthetic quote refresh") == second_scope
+    assert not leases.defer(earliest)
+    replacement = leases.claim(second_scope)
+    assert replacement is not None and replacement.id != earliest.id
+
+
+def test_lease_upgrade_preserves_queued_retry_state(empty_database: str) -> None:
+    migrate_to(empty_database, "0006")
+    message_id, conversation = uuid4(), uuid4()
+    future = datetime(2030, 2, 3, tzinfo=UTC)
+    with psycopg.connect(empty_database) as connection:
+        connection.execute(
+            "INSERT INTO core.extraction_pending "
+            "(message_id, conversation_id, event_seq, last_activity_at, ready_at, attempts) "
+            "VALUES (%s, %s, 1, %s, %s, 3)",
+            (message_id, conversation, NOW, future),
+        )
+    migrate(empty_database)
+    with psycopg.connect(empty_database) as connection:
+        assert connection.execute(
+            "SELECT last_activity_at, ready_at, attempts, lease_id, lease_until "
+            "FROM core.extraction_pending WHERE message_id = %s AND conversation_id = %s",
+            (message_id, conversation),
+        ).fetchone() == (NOW, future, 3, None, None)
