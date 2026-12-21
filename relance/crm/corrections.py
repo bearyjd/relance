@@ -37,8 +37,17 @@ class CorrectionStore:
         if enabled is None:
             return False
         item = connection.execute(
-            "SELECT id, identity_id, summary FROM crm.items "
-            "WHERE conversation_id = %s AND ref = %s AND NOT source_redacted FOR SHARE",
+            """
+            SELECT item.id, item.identity_id, item.summary FROM crm.items item
+             WHERE item.conversation_id = %s AND item.ref = %s AND NOT item.source_redacted
+               AND NOT EXISTS (
+                   SELECT 1 FROM crm.item_source_privacy link
+                   LEFT JOIN ingest.messages source ON source.id = link.message_id
+                    AND source.conversation_id = item.conversation_id
+                   WHERE link.item_id = item.id AND source.body_enc IS NULL
+               )
+             FOR SHARE OF item
+            """,
             (conversation, ref),
         ).fetchone()
         if item is None:
@@ -116,6 +125,12 @@ class CorrectionStore:
                   JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
                  WHERE correction.conversation_id = %s AND conversation.enabled
                    AND NOT item.source_redacted AND cardinality(correction.source_message_ids) > 0
+                   AND NOT EXISTS (
+                      SELECT 1 FROM crm.item_source_privacy link
+                      LEFT JOIN ingest.messages source ON source.id = link.message_id
+                       AND source.conversation_id = item.conversation_id
+                      WHERE link.item_id = item.id AND source.body_enc IS NULL
+                   )
                    AND NOT EXISTS (
                       SELECT 1 FROM unnest(correction.source_message_ids) cited(id)
                       LEFT JOIN ingest.messages source

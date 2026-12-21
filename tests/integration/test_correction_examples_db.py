@@ -31,7 +31,13 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
     message = ingest.ingest(
         {"sourceUuid": sender, "dataMessage": {"timestamp": 1760000000000, "message": original}}
     )
-    assert message is not None
+    context = ingest.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {"timestamp": 1760000000001, "message": "Context fixture"},
+        }
+    )
+    assert message is not None and context is not None
     try:
         with psycopg.connect(url, row_factory=dict_row) as connection:
             row = connection.execute(
@@ -42,6 +48,7 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
             assert row is not None
             ref = row["ref"]
             connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item, message))
+            connection.execute("INSERT INTO crm.item_dependencies VALUES (%s, %s)", (item, context))
             assert not corrections.record(connection, elsewhere, ref, "wrong", "Ignore")
             assert corrections.record(connection, conversation, ref, "wrong", "Synthetic answer")
             blobs = connection.execute(
@@ -90,9 +97,7 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
                 ).fetchone() == (1,)
         finally:
             with psycopg.connect(url) as verified:
-                verified.execute(
-                    "DELETE FROM core.web_sessions WHERE token_sha256 = %s", (digest,)
-                )
+                verified.execute("DELETE FROM core.web_sessions WHERE token_sha256 = %s", (digest,))
         assert corrections.load(elsewhere) == []
         assert ingest.disable(conversation)
         assert corrections.load(conversation) == []
@@ -101,12 +106,16 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure() 
             {
                 "sourceUuid": sender,
                 "dataMessage": {
-                    "timestamp": 1760000000001,
-                    "remoteDelete": {"timestamp": 1760000000001, "targetTimestamp": 1760000000000},
+                    "timestamp": 1760000000002,
+                    "remoteDelete": {"timestamp": 1760000000002, "targetTimestamp": 1760000000001},
                 },
             }
         )
         assert corrections.load(conversation) == []
+        with psycopg.connect(url, row_factory=dict_row) as connection:
+            assert not corrections.record(
+                connection, conversation, ref, "done", "Synthetic completion"
+            )
     finally:
         with psycopg.connect(url) as verified:
             verified.execute("DELETE FROM crm.items WHERE id = %s", (item,))
