@@ -162,3 +162,11 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - Retraction events for disabled conversations can leave an ID-only quote refresh in the queue.
   The collector has no model connection or body-read path. The future claim path must recheck the
   allowlist before reading any source.
+
+## CRM decision policy
+
+- The policy returns recommendations for owner review. It does not bind a cited message to an
+  obligation or perform an automatic close. A later writer needs obligation-specific evidence and
+  current source revisions before changing item state.
+- Source overlap can be ambiguous for one message containing multiple obligations. The policy's
+  caller must distinguish their meaning and preserve ambiguous work for review.
