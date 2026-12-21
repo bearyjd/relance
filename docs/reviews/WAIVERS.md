@@ -172,3 +172,6 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - The initial lists cap results at 100. The app has no production extraction writer. Before one
   writes items, it must store every prompt privacy dependency and the display filters must check
   those dependencies as well as the visible citations.
+- Fresh review actions may clean up redacted CRM items, consistent with the owner lifecycle.
+  Citation links hide remote erasures. General retention and an extractor's binding between
+  summary text and the original input versions need a separate review before live extraction.
