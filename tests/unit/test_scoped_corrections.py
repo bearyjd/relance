@@ -84,3 +84,42 @@ def test_correction_loader_returns_generic_errors_for_unreadable_rows(
     connection.execute.side_effect = [cursor(rows=[{**row, "wrong_enc": row["input_enc"]}])]
     with pytest.raises(InvalidProtectedField, match="Correction examples could not be read"):
         store.load(scope)
+
+
+def test_feedback_does_not_write_for_unverified_classifications() -> None:
+    protector = FieldProtector(secrets.token_bytes(32))
+    store = CorrectionStore("synthetic", protector)
+    connection = MagicMock()
+    scope, item, message = uuid4(), uuid4(), uuid4()
+    opening = [
+        cursor(row={"transaction_isolation": "read committed"}),
+        cursor(row=(1,)),
+        cursor(row={"id": item, "identity_id": None, "kind": "ask"}),
+    ]
+    with pytest.raises(ValueError, match="owner action transaction"):
+        store.record(connection, scope, 1, "done", "Synthetic completion")
+    connection.autocommit = False
+    connection.execute.side_effect = [cursor(row={"transaction_isolation": "repeatable read"})]
+    with pytest.raises(ValueError, match="read committed"):
+        store.record(connection, scope, 1, "done", "Synthetic completion")
+    connection.execute.side_effect = [*opening[:2], cursor()]
+    assert not store.record(connection, scope, 1, "done", "Synthetic completion")
+
+    source = {
+        "message_id": message,
+        "available": True,
+        "excerpt": None,
+        "edited_at": None,
+        "quote_author_key": None,
+        "quote_ts_ms": None,
+        "key_version": protector.key_version,
+    }
+    for candidate, count in ((source, 0), ({**source, "available": False}, 1), (source, 1)):
+        connection.reset_mock()
+        connection.execute.side_effect = [
+            *opening,
+            cursor(rows=[candidate]),
+            cursor(row={"count": count}),
+        ]
+        assert not store.record(connection, scope, 1, "done", "Synthetic completion")
+        assert connection.execute.call_count == 5
