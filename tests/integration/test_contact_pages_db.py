@@ -48,7 +48,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
         connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item[0], message))
     views = Contacts(url)
     try:
-        page = views.page(contact)
+        page = views.render(contact, lambda page: page)
         assert [row["id"] for row in page.conversations] == [scope]
         assert not page.contact["vip"]
         assert [row["summary"] for row in page.items] == ["Synthetic linked item"]
@@ -56,7 +56,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
         with psycopg.connect(url, row_factory=dict_row) as connection:
             views.set_vip(connection, contact, True)
             views.note(connection, contact, "Synthetic title", "A private fixture")
-        page = views.page(contact)
+        page = views.render(contact, lambda page: page)
         assert page.contact["vip"]
         assert page.notes == [{"subject": "Synthetic title", "body": "A private fixture"}]
         with psycopg.connect(url) as connection:
@@ -86,7 +86,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             role_connection.rollback()
         assert ingest.disable(scope)
         with pytest.raises(ContactUnavailable):
-            views.page(contact)
+            views.render(contact, lambda page: page)
         with psycopg.connect(url, row_factory=dict_row) as connection:
             with pytest.raises(ContactUnavailable):
                 views.set_vip(connection, contact, False)

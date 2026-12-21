@@ -24,7 +24,7 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page(
     view = Contacts("unused")
     connection.execute.side_effect = [result()]
     with pytest.raises(ContactUnavailable):
-        view.page(contact)
+        view.render(contact, lambda page: page)
 
     connection.reset_mock()
     scope = {"id": conversation, "title": "Fixture conversation"}
@@ -37,7 +37,7 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page(
         result(rows=notes),
         result(rows=items),
     ]
-    page = view.page(contact)
+    page = view.render(contact, lambda page: page)
     assert page.contact == owner
     assert page.conversations == [scope]
     assert page.notes == notes

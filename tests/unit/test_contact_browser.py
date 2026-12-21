@@ -23,11 +23,12 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
     contacts.list_rows.return_value = [
         {"id": contact, "display_name": "<synthetic fixture>", "vip": False}
     ]
-    contacts.page.return_value = ContactPage(
+    fixture_page = ContactPage(
         {"display_name": "<synthetic contact>", "vip": True},
         [],
         [{"subject": "<synthetic note>", "body": "Synthetic"}],
     )
+    contacts.render.side_effect = lambda contact, draw: draw(fixture_page)
     app = create_app(ingest, sessions, MagicMock(), ["relance.example.test"], contacts=contacts)
     with TestClient(app, base_url="https://relance.example.test", follow_redirects=False) as web:
         scope = f"/contacts/{contact}"
@@ -46,7 +47,7 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
         contacts.set_vip.assert_called_once_with(txn, contact, True)
         assert web.post(f"{scope}/notes", data=note).status_code == 303
         contacts.note.assert_called_once_with(txn, contact, "Fixture", "Private synthetic entry")
-        contacts.page.side_effect = ContactUnavailable
+        contacts.render.side_effect = ContactUnavailable
         assert web.get(scope).status_code == 404
         contacts.note.side_effect = ContactUnavailable
         assert web.post(f"{scope}/notes", data=note).status_code == 404

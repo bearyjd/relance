@@ -1,5 +1,6 @@
 """Owner contact pages and preferences for identities seen in enabled chats."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -50,7 +51,7 @@ class Contacts:
                 """
             ).fetchall()
 
-    def page(self, contact: UUID) -> ContactPage:
+    def render[T](self, contact: UUID, draw: Callable[[ContactPage], T]) -> T:
         with self._connect() as connection:
             scope = connection.execute(
                 """
@@ -105,7 +106,9 @@ class Contacts:
                 """,
                 (contact, [row["id"] for row in scope]),
             ).fetchall()
-            return ContactPage(person, sorted(scope, key=lambda row: row["title"]), notes, items)
+            return draw(
+                ContactPage(person, sorted(scope, key=lambda row: row["title"]), notes, items)
+            )
 
     @staticmethod
     def _require_visible(connection: Connection, contact: UUID) -> None:

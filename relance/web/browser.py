@@ -440,17 +440,20 @@ def create_app(
         if contacts is None:
             raise HTTPException(status_code=404, detail="Contact unavailable")
         try:
-            page = await asyncio.to_thread(contacts.page, contact)
+            return await asyncio.to_thread(
+                contacts.render,
+                contact,
+                lambda page: display(
+                    request,
+                    "contact.html",
+                    title=page.contact["display_name"],
+                    csrf=sessions.csrf(token),
+                    contact_id=contact,
+                    page=page,
+                ),
+            )
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None
-        return display(
-            request,
-            "contact.html",
-            title=page.contact["display_name"],
-            csrf=sessions.csrf(token),
-            contact_id=contact,
-            page=page,
-        )
 
     @app.post("/contacts/{contact}/vip")
     async def contact_vip(request: Request, contact: UUID) -> Response:
