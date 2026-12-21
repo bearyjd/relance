@@ -69,3 +69,12 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
   checks the sender's group admin status before publishing an envelope.
   The ingest service accepts no public envelope upload and rejects admin
   deletes in sent sync transcripts. [Pinned receive authorization](https://github.com/AsamK/signal-cli/blob/v0.14.11/lib/src/main/java/org/asamk/signal/manager/helper/IncomingMessageHandler.java#L285).
+
+
+## Phase 2 owner contact notes
+
+A manual note belongs to the contact record and to an explicitly selected enabled conversation.
+The contact ID keeps ownership of manual notes and its VIP flag when identities move between
+contacts. Conversation consent controls display, and contact merge and undo only move identities.
+A browser write creates a manual note and its vault delivery row in the same transaction. The vault
+worker is part of Phase 3.

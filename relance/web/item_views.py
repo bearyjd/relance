@@ -32,6 +32,7 @@ class ItemViews:
                        CASE WHEN NOT safety.hidden THEN item.due_hint END AS due_hint,
                        CASE WHEN NOT safety.hidden THEN item.due_at END AS due_at,
                        item.snoozed_until, item.maybe_done,
+                       (item.identity_id IS NOT NULL) AS has_contact,
                        (item.source_redacted OR safety.hidden) AS source_redacted,
                        conversation.id AS conversation_id,
                        conversation.title, COALESCE(src.ids, ARRAY[]::uuid[]) AS source_ids

@@ -29,6 +29,7 @@ from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
 
 from .auth import LIFETIME, InactiveSession, Sessions
+from .contacts import Connection, Contacts, ContactUnavailable
 from .item_views import VIEWS, ItemViews
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 
@@ -73,14 +74,14 @@ def equivalent(value: str, expected: str) -> bool:
     return bool(expected) and secrets.compare_digest(value.encode(), expected.encode())
 
 
-async def form(request: Request, fields: set[str]) -> dict[str, str]:
+async def form(request: Request, fields: set[str], *, max_bytes: int = MAX_FORM) -> dict[str, str]:
     if request.headers.get("content-type", "").partition(";")[0] != (
         "application/x-www-form-urlencoded"
     ):
         raise HTTPException(status_code=415, detail="Expected a form submission")
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_FORM:
+        if len(body) + len(chunk) > max_bytes:
             raise HTTPException(status_code=413, detail="Form too large")
         body.extend(chunk)
     try:
@@ -107,6 +108,7 @@ def create_app(
     item_views: ItemViews | None = None,
     items: ItemStore | None = None,
     search: SearchStore | None = None,
+    contacts: Contacts | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -145,6 +147,7 @@ def create_app(
             {
                 "items_enabled": item_views is not None,
                 "search_enabled": search is not None,
+                "contacts_enabled": contacts is not None,
                 **context,
             },
             status_code=status,
@@ -154,11 +157,13 @@ def create_app(
         token = request.cookies.get(SESSION, "")
         return token if await asyncio.to_thread(sessions.active, token) else None
 
-    async def authorized_form(request: Request, fields: set[str]) -> tuple[str, dict[str, str]]:
+    async def authorized_form(
+        request: Request, fields: set[str], *, max_bytes: int = MAX_FORM
+    ) -> tuple[str, dict[str, str]]:
         token = await session(request)
         if token is None:
             raise HTTPException(status_code=401, detail="Sign in first")
-        fields_with_csrf = await form(request, fields | {"csrf"})
+        fields_with_csrf = await form(request, fields | {"csrf"}, max_bytes=max_bytes)
         if not equivalent(fields_with_csrf.pop("csrf"), sessions.csrf(token)):
             raise HTTPException(status_code=403, detail="Invalid form token")
         return token, fields_with_csrf
@@ -411,6 +416,102 @@ def create_app(
         except SearchTimedOut:
             raise HTTPException(status_code=503, detail="Search timed out") from None
 
+    @app.get("/contacts")
+    async def contact_index(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        if contacts is None:
+            raise HTTPException(status_code=404, detail="Contacts unavailable")
+        return await asyncio.to_thread(
+            sessions.authorized_read,
+            token,
+            lambda tx: contacts.render_index(
+                tx,
+                lambda rows: display(
+                    request,
+                    "contacts.html",
+                    title="Contacts",
+                    csrf=sessions.csrf(token),
+                    contacts=rows[:100],
+                    overflow=len(rows) > 100,
+                ),
+            ),
+        )
+
+    async def show_contact(
+        request: Request, lookup: Callable[[Contacts, Connection], UUID]
+    ) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        if contacts is None:
+            raise HTTPException(status_code=404, detail="Contact unavailable")
+        try:
+            return await asyncio.to_thread(
+                sessions.authorized_read,
+                token,
+                lambda tx: contacts.render(
+                    tx,
+                    lookup(contacts, tx),
+                    lambda page: display(
+                        request,
+                        "contact.html",
+                        title=page.contact["display_name"],
+                        csrf=sessions.csrf(token),
+                        contact_id=page.contact["id"],
+                        page=page,
+                    ),
+                ),
+            )
+        except ContactUnavailable:
+            raise HTTPException(status_code=404, detail="Contact unavailable") from None
+
+    @app.get("/contacts/by-item/{ref}")
+    async def item_contact(request: Request, ref: int) -> Response:
+        return await show_contact(request, lambda views, tx: views.contact_for_item(tx, ref))
+
+    @app.get("/contacts/{contact}")
+    async def contact_page(request: Request, contact: UUID) -> Response:
+        return await show_contact(request, lambda _views, _tx: contact)
+
+    @app.post("/contacts/{contact}/vip")
+    async def contact_vip(request: Request, contact: UUID) -> Response:
+        token, values = await authorized_form(request, {"vip"})
+        if values["vip"] not in {"on", "off"}:
+            raise HTTPException(status_code=422, detail="Invalid VIP setting")
+        if contacts is None:
+            raise HTTPException(status_code=404, detail="Contact unavailable")
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda txn: contacts.set_vip(txn, contact, values["vip"] == "on"),
+            )
+        except ContactUnavailable:
+            raise HTTPException(status_code=404, detail="Contact unavailable") from None
+        return RedirectResponse(f"/contacts/{contact}", 303)
+
+    @app.post("/contacts/{contact}/notes")
+    async def contact_note(request: Request, contact: UUID) -> Response:
+        token, values = await authorized_form(
+            request, {"subject", "body", "conversation"}, max_bytes=52_000
+        )
+        if contacts is None:
+            raise HTTPException(status_code=404, detail="Contact unavailable")
+        try:
+            scope = UUID(values["conversation"])
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda txn: contacts.note(txn, contact, scope, values["subject"], values["body"]),
+            )
+        except ContactUnavailable:
+            raise HTTPException(status_code=404, detail="Contact unavailable") from None
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid contact note") from None
+        return RedirectResponse(f"/contacts/{contact}", 303)
+
     @app.get("/settings")
     async def settings(request: Request) -> Response:
         token = await session(request)
@@ -516,4 +617,5 @@ def from_env() -> FastAPI:
         item_views=ItemViews(database),
         items=ItemStore(database),
         search=SearchStore(database, protector),
+        contacts=Contacts(),
     )

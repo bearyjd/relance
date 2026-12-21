@@ -31,3 +31,7 @@ input, select { padding: .35rem .5rem; border: 1px solid #7e948b; border-radius:
 }
 .item-actions { margin-top: .7rem; }
 [aria-current="page"] { font-weight: 750; }
+.contact-note { display: grid; gap: .6rem; margin-top: 1rem; }
+.contact-note label { display: grid; gap: .25rem; }
+.contact-note button { justify-self: start; }
+textarea { font: inherit; border: 1px solid #7e948b; border-radius: .3rem; padding: .35rem .5rem; }

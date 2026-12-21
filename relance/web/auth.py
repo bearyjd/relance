@@ -85,8 +85,22 @@ class Sessions:
     def authorized_write[T](
         self, token: str, write: Callable[[psycopg.Connection[DictRow]], T]
     ) -> T:
+        return self._authorized(token, write)
+
+    def authorized_read[T](self, token: str, read: Callable[[psycopg.Connection[DictRow]], T]) -> T:
+        return self._authorized(token, read, options="-c statement_timeout=5000")
+
+    def _authorized[T](
+        self,
+        token: str,
+        operation: Callable[[psycopg.Connection[DictRow]], T],
+        *,
+        options: str | None = None,
+    ) -> T:
         digest = self._digest(b"session", token)
-        with psycopg.connect(self._database_url, row_factory=dict_row, connect_timeout=3) as conn:
+        with psycopg.connect(
+            self._database_url, row_factory=dict_row, connect_timeout=3, options=options
+        ) as conn:
             row = conn.execute(
                 "SELECT 1 FROM core.web_sessions WHERE token_sha256 = %s "
                 "AND revoked_at IS NULL FOR SHARE",
@@ -98,7 +112,7 @@ class Sessions:
             )
             if row is None or conn.execute(valid, (digest,)).fetchone() is None:
                 raise InactiveSession
-            result = write(conn)
+            result = operation(conn)
             if conn.execute(valid, (digest,)).fetchone() is None:
                 raise InactiveSession
             return result
