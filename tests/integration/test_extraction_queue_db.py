@@ -358,8 +358,9 @@ def test_candidate_migration_reconciles_a_previously_redacted_note(empty_databas
         connection.execute(
             "INSERT INTO knowledge.sink_deliveries (note_id, sink, op, status, target_ref) "
             "VALUES (%s, 'vault', 'upsert', 'done', 'synthetic-vault-id'), "
+            "(%s, 'vault', 'upsert', 'done', 'synthetic-other-id'), "
             "(%s, 'vault', 'upsert', 'pending', NULL)",
-            (note, note),
+            (note, note, note),
         )
     migrate(empty_database)
     migrate(empty_database)
@@ -367,11 +368,14 @@ def test_candidate_migration_reconciles_a_previously_redacted_note(empty_databas
         assert connection.execute(
             "SELECT source_redacted FROM knowledge.candidates WHERE id = %s", (candidate,)
         ).fetchone() == (True,)
-        assert connection.execute(
-            "SELECT op, status, target_ref FROM knowledge.sink_deliveries "
-            "WHERE note_id = %s ORDER BY id",
+        entries = connection.execute(
+            "SELECT op, status, target_ref FROM knowledge.sink_deliveries WHERE note_id = %s",
             (note,),
-        ).fetchall() == [
+        ).fetchall()
+        assert set(entries) == {
             ("upsert", "done", "synthetic-vault-id"),
+            ("upsert", "done", "synthetic-other-id"),
             ("retract", "pending", "synthetic-vault-id"),
-        ]
+            ("retract", "pending", "synthetic-other-id"),
+            ("retract", "pending", None),
+        }

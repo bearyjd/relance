@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
@@ -75,12 +75,12 @@ class CandidateStore:
         ref: int,
         action: Action,
         *,
-        expected_updated_at: datetime,
+        expected_revision: int,
         text: CandidateText | None = None,
         transaction: psycopg.Connection[DictRow] | None = None,
     ) -> Decision:
-        if expected_updated_at.utcoffset() is None:
-            raise InvalidDecision("Candidate revision requires an aware timestamp")
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise InvalidDecision("Invalid candidate revision")
         if (action == Action.EDIT) != (text is not None):
             raise InvalidDecision("Only editing requires candidate text")
         context = (
@@ -94,6 +94,9 @@ class CandidateStore:
             )
         )
         with context as connection, connection.transaction():
+            isolation = connection.execute("SHOW transaction_isolation").fetchone()
+            if isolation is None or isolation["transaction_isolation"] != "read committed":
+                raise InvalidDecision("Candidate decisions require read committed isolation")
             # Every ingest mutation takes this conversation row FOR UPDATE before touching
             # messages. Keep the approval and source version check inside the shared lock.
             policy = connection.execute(
@@ -104,7 +107,8 @@ class CandidateStore:
             if policy is None:
                 raise CandidateNotFound("No candidate matches this conversation and reference")
             row = connection.execute(
-                "SELECT id, subject, body, status, source_redacted, updated_at, decided_at "
+                "SELECT id, subject, body, status, source_redacted, "
+                "updated_at, decided_at, revision "
                 "FROM knowledge.candidates "
                 "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
                 (conversation, ref),
@@ -114,7 +118,7 @@ class CandidateStore:
             if row["source_redacted"]:
                 raise InvalidDecision("The candidate source has been deleted")
             previous = row["status"]
-            if row["updated_at"] != expected_updated_at:
+            if row["revision"] != expected_revision:
                 raise InvalidDecision("The candidate changed since its review")
             stamp = connection.execute("SELECT clock_timestamp() AS checked_at").fetchone()
             if stamp is None:
@@ -137,7 +141,7 @@ class CandidateStore:
                 self._verify_sources(connection, conversation, candidate)
             connection.execute(
                 "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
-                "updated_at = clock_timestamp(), "
+                "updated_at = clock_timestamp(), revision = revision + 1, "
                 "decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN now() ELSE NULL END "
                 "WHERE id = %s",
                 (content.subject, content.body, status, status, candidate),
@@ -202,17 +206,29 @@ class CandidateStore:
             return txn.execute(
                 """
                 WITH due AS (
-                    SELECT id FROM knowledge.candidates
-                     WHERE status = 'pending' AND updated_at <= now() - interval '30 days'
+                    SELECT id, status FROM knowledge.candidates
+                     WHERE NOT source_redacted AND (
+                          (status = 'pending' AND updated_at <= now() - interval '30 days')
+                       OR (status = 'rejected' AND decided_at <= now() - interval '30 days'
+                          AND body <> '')
+                     )
                      ORDER BY updated_at, id LIMIT %s FOR UPDATE SKIP LOCKED
                 ), expired AS (
                     UPDATE knowledge.candidates candidate
-                       SET status = 'expired', decided_at = now(), updated_at = now()
-                      FROM due WHERE candidate.id = due.id RETURNING candidate.id
+                       SET status = CASE WHEN due.status = 'pending'
+                                         THEN 'expired' ELSE 'rejected' END,
+                           subject = CASE WHEN due.status = 'rejected'
+                                          THEN '' ELSE candidate.subject END,
+                           body = CASE WHEN due.status = 'rejected' THEN '' ELSE candidate.body END,
+                           updated_at = now(), revision = revision + 1
+                      FROM due WHERE candidate.id = due.id
+                    RETURNING candidate.id, due.status AS previous, candidate.status
                 )
                 INSERT INTO knowledge.candidate_events
                     (candidate_id, actor, event, from_status, to_status)
-                SELECT id, 'system', 'expire', 'pending', 'expired' FROM expired
+                SELECT id, 'system',
+                       CASE WHEN previous = 'pending' THEN 'expire' ELSE 'retention_trimmed' END,
+                       previous, status FROM expired
                 """,
                 (limit,),
             ).rowcount

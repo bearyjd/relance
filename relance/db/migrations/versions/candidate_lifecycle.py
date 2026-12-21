@@ -7,7 +7,11 @@ down_revision = "0009"
 
 
 def upgrade() -> None:
-    op.execute("ALTER TABLE knowledge.candidates ADD COLUMN updated_at timestamptz")
+    op.execute("""
+        ALTER TABLE knowledge.candidates
+            ADD COLUMN updated_at timestamptz,
+            ADD COLUMN revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0)
+    """)
     op.execute("UPDATE knowledge.candidates SET updated_at = COALESCE(decided_at, created_at)")
     op.execute("""
         ALTER TABLE knowledge.candidates
@@ -38,12 +42,10 @@ def upgrade() -> None:
     """)
     op.execute("""
         WITH prior AS (
-            SELECT DISTINCT ON (entry.note_id, entry.sink)
-                   entry.note_id, entry.sink, entry.target_ref
+            SELECT DISTINCT entry.note_id, entry.sink, entry.target_ref
               FROM knowledge.sink_deliveries entry
               JOIN knowledge.notes note ON note.id = entry.note_id
              WHERE entry.op = 'upsert' AND note.source_redacted
-             ORDER BY entry.note_id, entry.sink, (entry.target_ref IS NULL), entry.id DESC
         )
         INSERT INTO knowledge.sink_deliveries (note_id, sink, op, target_ref)
         SELECT prior.note_id, prior.sink, 'retract', prior.target_ref FROM prior
