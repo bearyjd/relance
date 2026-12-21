@@ -29,6 +29,9 @@ def test_matching_uses_an_alternative_to_keep_both_valid_pairs() -> None:
 def test_comparison_covers_metrics_and_safety_counts() -> None:
     baseline = {"items": {"ask": {"precision": 0.8, "recall": 0.8}}, "false_close_rate": 0.02}
     measured = {"items": {"ask": {"precision": 0.8, "recall": 0.7}}, "false_close_rate": 0.03}
+    assert compare(baseline, baseline) == []
+    improved = {"items": {"ask": {"precision": 0.9, "recall": 0.9}}, "false_close_rate": 0.01}
+    assert compare(improved, baseline) == []
     assert set(compare(measured, baseline)) == {"items.ask.recall", "false_close_rate"}
     with pytest.raises(ValueError, match="exactly the current metric set"):
         compare(measured, {})
@@ -61,7 +64,10 @@ def test_workflow_command_writes_report_and_fails_a_regression(tmp_path: Path) -
     assert failing.returncode == 1
     result = json.loads(report.read_text())
     assert "items.commitment.recall" in result["regressions"]
-    assert result["provider"] == "fake" and "messages" not in result
+    assert set(result) == {"provider", "segments", "metrics", "regressions"}
+    assert result["provider"] == "fake"
+    assert result["segments"] == 400
+    assert set(result["metrics"]) == set(json.loads((ROOT / "eval/baseline.json").read_text()))
 
 
 def test_eval_report_contains_only_expected_aggregate_fields(

@@ -23,17 +23,32 @@ def test_ingest_routes_use_generic_failures_and_deny_unsigned_reads() -> None:
         database.ready.return_value = True
         assert browser.get("/healthz").json() == {"status": "ok"}
 
-        for path, method in [
-            ("/v1/events", database.events),
-            (f"/v1/conversations/{scope}/messages", database.messages),
-            (f"/v1/conversations/{scope}/policy", database.conversation_policy),
+        for path, method, args, detail in [
+            ("/v1/events", database.events, (0, 100), "Ingest database unavailable"),
+            (
+                f"/v1/conversations/{scope}/messages",
+                database.messages,
+                (scope, 100),
+                "Messages unavailable",
+            ),
+            (
+                f"/v1/conversations/{scope}/policy",
+                database.conversation_policy,
+                (scope,),
+                "Conversation policy unavailable",
+            ),
         ]:
             assert browser.get(path).status_code == 401
+            assert (
+                browser.get(path, headers={"Authorization": "Bearer wrong-fixture"}).status_code
+                == 401
+            )
             method.assert_not_called()
             method.side_effect = psycopg.OperationalError("synthetic private database failure")
             failed = browser.get(path, headers=auth)
             assert failed.status_code == 503
-            assert "synthetic private database failure" not in failed.text
+            assert failed.json() == {"detail": detail}
+            method.assert_called_once_with(*args)
             method.side_effect = None
 
         assert browser.get(f"/v1/conversations/{scope}/messages", headers=auth).status_code == 404
@@ -48,4 +63,4 @@ def test_ingest_routes_use_generic_failures_and_deny_unsigned_reads() -> None:
         database.messages.side_effect = InvalidProtectedField("synthetic corrupt body marker")
         response = browser.get(f"/v1/conversations/{scope}/messages", headers=auth)
         assert response.status_code == 503
-        assert "synthetic corrupt body marker" not in response.text
+        assert response.json() == {"detail": "Messages unavailable"}
