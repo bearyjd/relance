@@ -94,7 +94,8 @@ class CandidateStore:
             candidate = row["id"]
             connection.execute(
                 "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
-                "updated_at = now(), decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN now() ELSE NULL END "
+                "updated_at = now(), "
+                "decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN now() ELSE NULL END "
                 "WHERE id = %s",
                 (content.subject, content.body, status, status, candidate),
             )
