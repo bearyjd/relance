@@ -19,7 +19,7 @@ def upgrade() -> None:
             message_id uuid PRIMARY KEY,
             conversation_id uuid NOT NULL,
             event_seq bigint NOT NULL UNIQUE CHECK (event_seq > 0),
-            last_event_at timestamptz NOT NULL,
+            last_activity_at timestamptz,
             ready_at timestamptz NOT NULL DEFAULT now(),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0)
         )

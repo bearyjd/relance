@@ -95,20 +95,21 @@ class ExtractionQueue:
             )
             return
         reset_retry = event.type != "message.quote_erased"
+        activity_at = event.created_at if reset_retry else None
         connection.execute(
             """
             INSERT INTO core.extraction_pending
-              (message_id, conversation_id, event_seq, last_event_at)
+              (message_id, conversation_id, event_seq, last_activity_at)
             VALUES (%s, %s, %s, %s)
             ON CONFLICT (message_id) DO UPDATE SET
               event_seq = EXCLUDED.event_seq,
-              last_event_at = GREATEST(
-                  core.extraction_pending.last_event_at, EXCLUDED.last_event_at
+              last_activity_at = GREATEST(
+                  core.extraction_pending.last_activity_at, EXCLUDED.last_activity_at
               ),
               ready_at = CASE WHEN %s THEN now() ELSE core.extraction_pending.ready_at END,
               attempts = CASE WHEN %s THEN 0 ELSE core.extraction_pending.attempts END
             """,
-            (message, conversation, event.seq, event.created_at, reset_retry, reset_retry),
+            (message, conversation, event.seq, activity_at, reset_retry, reset_retry),
         )
 
 

@@ -4,6 +4,7 @@ import secrets
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 from queue import Queue
 from time import monotonic, sleep
 from uuid import UUID, uuid4
@@ -11,8 +12,11 @@ from uuid import UUID, uuid4
 import httpx2
 import psycopg
 import pytest
+from alembic import command
+from alembic.config import Config
 from psycopg import sql
 from psycopg.rows import dict_row
+from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
 from relance.db.fields import FieldProtector
@@ -26,17 +30,22 @@ NOW = datetime(2026, 2, 3, tzinfo=UTC)
 
 
 @pytest.fixture
-def database_url() -> Iterator[str]:
+def empty_database() -> Iterator[str]:
     admin_url = os.environ["DATABASE_URL"]
     name = f"relance_queue_{uuid4().hex}"
     with psycopg.connect(admin_url, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         url = make_url(admin_url).set(database=name).render_as_string(hide_password=False)
         try:
-            migrate(url)
             yield url
         finally:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def database_url(empty_database: str) -> str:
+    migrate(empty_database)
+    return empty_database
 
 
 def test_page_is_atomic_and_erasure_removes_pending_work(database_url: str) -> None:
@@ -161,3 +170,63 @@ def test_ingest_event_sequences_do_not_skip_uncommitted_erasures(database_url: s
         next_event.result(timeout=3)
 
     assert [row["message_id"] for row in store.events(0, 100)] == [erased, newer]
+
+
+def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: str) -> None:
+    engine = create_engine(make_url(empty_database).set(drivername="postgresql+psycopg"))
+    config = Config()
+    root = Path(__file__).resolve().parents[2]
+    config.set_main_option("script_location", str(root / "relance/db/migrations"))
+    try:
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.upgrade(config, "0005")
+    finally:
+        engine.dispose()
+    owner = UUID("00000000-0000-4000-8000-000000000001")
+    ingest = IngestStore(empty_database, FieldProtector(secrets.token_bytes(32)), owner)
+    sender = str(uuid4())
+    conversation = ingest.enable(sender, "direct", "Synthetic existing conversation")
+    sent = 1760000000000
+    removed = ingest.ingest(
+        {"sourceUuid": sender, "dataMessage": {"timestamp": sent, "message": "Old fixture"}}
+    )
+    surviving = ingest.ingest(
+        {"sourceUuid": sender, "dataMessage": {"timestamp": sent + 1, "message": "Current fixture"}}
+    )
+    assert removed is not None and surviving is not None
+    item = uuid4()
+    with psycopg.connect(empty_database) as connection:
+        connection.execute(
+            "INSERT INTO crm.items (id, kind, channel, conversation_id, summary, confidence) "
+            "VALUES (%s, 'ask', 'signal', %s, 'Old synthetic reminder', 0.9)",
+            (item, conversation),
+        )
+        connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item, removed))
+    ingest.ingest(
+        {
+            "sourceUuid": sender,
+            "dataMessage": {
+                "timestamp": sent + 2,
+                "remoteDelete": {"targetTimestamp": sent, "timestamp": sent + 2},
+            },
+        }
+    )
+    migrate(empty_database)
+    queue = ExtractionQueue(empty_database)
+    rows = ingest.events(0, 100)
+    page = [
+        IngestEvent(
+            row["seq"], row["type"], row["conversation_id"], row["message_id"], row["created_at"]
+        )
+        for row in rows
+    ]
+    assert queue.consume(0, page)
+    assert queue.cursor() == page[-1].seq
+    with psycopg.connect(empty_database) as connection:
+        assert connection.execute("SELECT message_id FROM core.extraction_pending").fetchall() == [
+            (surviving,)
+        ]
+        assert connection.execute(
+            "SELECT source_redacted FROM crm.items WHERE id = %s", (item,)
+        ).fetchone() == (True,)

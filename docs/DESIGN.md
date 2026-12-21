@@ -133,7 +133,10 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   cursor replays all visible events since zero. A restored deployment must preserve the matching
   complete ingest event history or rebuild derived state before enabling consumers.
   Work keeps one row per distinct pending message. Repeated edits update its activity time and can
-  reset retry eligibility. Quote retractions preserve provider backoff. A remote erasure removes
+  reset retry eligibility. Quote retractions preserve provider backoff and leave the conversation's
+  idle timestamp unchanged. Quote-only work becomes eligible when its retry timestamp is reached.
+  Disabling a conversation hides its work events from the extraction feed. Re-enabling resumes
+  from the current cursor and does not replay history skipped while disabled. A remote erasure removes
   pending work without leaving a second message or conversation identifier in the queue. Ingest's
   existing event order and tombstones prevent later edits of a remotely erased message.
   Any future contact or conversation purge must clear remaining pending jobs and derived rows.
