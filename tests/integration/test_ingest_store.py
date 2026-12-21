@@ -102,8 +102,19 @@ def test_allowlist_controls_storage_and_worker_api(tmp_path: Path) -> None:
             assert contacts["p3"] not in messages.text
             assert row["expires_in_seconds"] == 30
             assert quoted_body not in messages.text
+            window = f"/v1/conversations/{conversation}/window"
+            oldest = events[0]["message_id"]
+            response = client.get(window, params={"ids": oldest}, headers=auth)
+            assert response.status_code == 200
+            assert response.json()["messages"][-1]["id"] == oldest
+            assert (
+                client.get(window, params={"ids": [oldest, oldest]}, headers=auth).status_code
+                == 422
+            )
+            assert client.get(window, params={"ids": str(uuid4())}, headers=auth).status_code == 404
             assert store.disable(conversation)
             assert client.get(policy, headers=auth).status_code == 404
+            assert client.get(window, params={"ids": oldest}, headers=auth).status_code == 404
             assert client.get(route, headers=auth).status_code == 404
             watermark = events[0]["seq"]
             assert client.get("/v1/events", headers=auth, params={"after": watermark}).json() == []

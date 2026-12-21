@@ -131,3 +131,31 @@ def test_reader_rejects_nonorigin_urls_and_invalid_tokens() -> None:
     ):
         with pytest.raises(ValueError, match="Invalid ingest origin or bearer token"):
             IngestReader(origin, token)
+
+
+def test_snapshot_requires_a_complete_response_for_requested_sources() -> None:
+    conversation = uuid4()
+    ids = {uuid4(), uuid4()}
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == f"/v1/conversations/{conversation}/window"
+        assert set(request.url.params.get_list("ids")) == {str(value) for value in ids}
+        return httpx2.Response(
+            200,
+            json={
+                "policy": {"channel": "signal", "type": "direct", "knowledge_enabled": False},
+                "messages": [],
+            },
+        )
+
+    async def exercise() -> None:
+        reader = IngestReader(
+            "http://ingest:8000", "fixture-token", transport=httpx2.MockTransport(respond)
+        )
+        try:
+            with pytest.raises(IngestReadError, match="omitted a requested extraction source"):
+                await reader.snapshot(conversation, ids)
+        finally:
+            await reader.aclose()
+
+    asyncio.run(exercise())
