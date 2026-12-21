@@ -1,6 +1,12 @@
 import pytest
 
-from relance.ingest.message_types import Content, message_content
+from relance.ingest.message_types import (
+    Content,
+    Reaction,
+    edit_body,
+    message_action,
+    message_content,
+)
 
 
 @pytest.mark.parametrize(
@@ -66,3 +72,35 @@ def test_attachment_selected_metadata_without_fetching_media() -> None:
 )
 def test_control_or_malformed_payload_is_not_normalized_as_text(extra: dict[str, object]) -> None:
     assert message_content({"message": "Synthetic text", **extra}) is None
+
+
+@pytest.mark.parametrize("value", ["text", "✅✅", "", None, {}])
+def test_reaction_add_accepts_only_one_supported_emoji(value: object) -> None:
+    fields = {"targetSentTimestamp": 1, "targetAuthorUuid": "fixture", "emoji": value}
+    assert (
+        message_action({"reaction": {**fields, "isRemove": False}}, author="fixture", group=False)
+        is None
+    )
+    assert message_action(
+        {"reaction": {**fields, "isRemove": True}}, author="fixture", group=False
+    ) == (Reaction(1, "fixture", None, True))
+
+
+def test_reaction_zwj_emoji_and_safe_edit_body() -> None:
+    payload = {
+        "reaction": {
+            "targetSentTimestamp": 1,
+            "targetAuthorUuid": "fixture",
+            "emoji": "👩‍💻",
+            "isRemove": False,
+        }
+    }
+    assert message_action(payload, author="fixture", group=False) == Reaction(
+        1, "fixture", "👩‍💻", False
+    )
+    assert edit_body({"message": ""}) == ""
+    assert (
+        edit_body({"message": "Replacement", "attachments": [{"contentType": "image/png"}]}) is None
+    )
+    result = message_content({"attachments": [{"contentType": "application/x-private-fixture"}]})
+    assert result is not None and result.attachments[0].content_type == "application/octet-stream"

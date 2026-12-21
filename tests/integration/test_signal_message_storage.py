@@ -46,6 +46,11 @@ def test_message_lifecycle() -> None:
 
     try:
         assert receive(1, remoteDelete={"targetTimestamp": START + 2}) is None
+        with psycopg.connect(url) as connection:
+            assert connection.execute(
+                "SELECT count(*) FROM ingest.tombstones WHERE conversation_id = %s",
+                (conversation,),
+            ).fetchone() == (0,)
         assert receive(14, remoteDelete={"targetTimestamp": START + 2}) is None
         assert receive(2, message="Synthetic tombstoned body") is None
         message = receive(
@@ -137,6 +142,41 @@ def test_message_lifecycle() -> None:
                 "SELECT count(*) FROM ingest.reactions WHERE message_id = %s AND NOT removed",
                 (message,),
             ).fetchone() == (0,)
+        with psycopg.connect(url) as connection:
+            assert connection.execute(
+                "SELECT emoji, removed FROM ingest.reactions WHERE message_id = %s",
+                (message,),
+            ).fetchone() == (None, True)
+        assert (
+            receive(
+                20,
+                reaction={
+                    "targetSentTimestamp": START + 3,
+                    "targetAuthorUuid": sender,
+                    "emoji": "Synthetic private reaction",
+                    "isRemove": False,
+                },
+            )
+            is None
+        )
+        assert (
+            store.ingest(
+                {
+                    "sourceUuid": sender,
+                    "serverReceivedTimestamp": START + 12,
+                    "dataMessage": data(
+                        500_000,
+                        reaction={
+                            "targetSentTimestamp": START + 3,
+                            "targetAuthorUuid": sender,
+                            "emoji": "✅",
+                            "isRemove": False,
+                        },
+                    ),
+                }
+            )
+            is None
+        )
         edit = {
             "sourceUuid": sender,
             "editMessage": {

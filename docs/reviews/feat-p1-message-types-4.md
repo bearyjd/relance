@@ -1,0 +1,13 @@
+**High — Mixed-version writers can restore retracted message bodies.** The new writer checks tombstones before admitting messages. The previous writer never reads tombstones, and revision `0004` does not prevent it from writing. If both versions run during rollout, an old writer can admit a delayed message that the new writer has already tombstoned. Stop and drain old ingest writers before enabling the new writer. Make that ordering part of the deployment and rollback procedure.
+
+**Medium — Reaction removals are lost when the target has yet to arrive.** `IngestStore._react()` returns when `_target()` finds no row. That discards the removal timestamp and leaves a delayed older add eligible to become active once the message exists. Keep a bounded, content-free pending removal keyed by conversation, target author and timestamp, and reacting author. Apply it when the target resolves unambiguously, preserving removal precedence at equal timestamps.
+
+**Medium — Invalid receipt timestamps silently weaken the mutation bound.** `mutation_timestamp()` treats a present but invalid `serverReceivedTimestamp` the same as an omitted one. During delayed delivery, the wall clock can give a mutation a later cutoff than the receipt-relative bound would have allowed. Reject malformed receipt timestamps. Use the local-clock fallback only for envelope variants where the pinned daemon legitimately omits receipt time.
+
+**Medium — Caption edits need validation against the pinned daemon’s envelope.** `edit_body()` safely requires an explicit string and preserves an empty caption, but rejects every edit carrying a nonempty attachment list. The supplied test covers only a hand-built body-only edit. Verify the pinned daemon’s received and sent-sync edit shapes. If either repeats attachment metadata, compare stable attachment identifiers with the original and update only the explicit caption.
+
+**Medium — The readiness test bypasses the production probe.** The new column checks address the earlier false positive on the pre-upgrade schema, but the idle-stream test mocks `writer_ready()` and the schema test does not establish readiness under the production writer role. Add a role-backed integration check that verifies the probe stays false before migration and becomes true only when the required schema and grants are available. Exercise a reaction removal through that same role to verify the nullable emoji write.
+
+The earlier plaintext reaction finding is resolved. Adds require a single emoji sequence recognized by the Unicode data library, and removals bind SQL `NULL` regardless of the supplied emoji. The timestamp test also now checks that an invalid early delete leaves no tombstone.
+
+VERDICT: block

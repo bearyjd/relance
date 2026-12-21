@@ -283,5 +283,5 @@ def test_reaction_removal_is_timestamped_and_scoped_to_author() -> None:
     calls = [call.args for call in connection.execute.call_args_list]
     sql, args = next(call for call in calls if "INSERT INTO ingest.reactions" in call[0])
     assert "reacted_at < EXCLUDED.reacted_at" in sql
-    assert args[:3] == (message, str(identity), "✅") and args[-1] is True
+    assert args[:3] == (message, str(identity), None) and args[-1] is True
     assert calls[-1][1] == ("message.reacted", known, message)

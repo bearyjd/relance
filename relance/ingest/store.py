@@ -4,6 +4,7 @@ import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import time_ns
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -34,6 +35,15 @@ class AmbiguousTarget(ValueError):
 
 def timestamp(value: object) -> int | None:
     return value if type(value) is int and 0 < value <= MAX_TS else None
+
+
+def mutation_timestamp(envelope: Json, payload: Json, target: int) -> int | None:
+    sent = timestamp(payload.get("timestamp"))
+    received = timestamp(envelope.get("serverReceivedTimestamp"))
+    now = time_ns() // 1_000_000
+    reference = min(now, received) if received is not None else now
+    # Permit clock skew without letting future mutations pin the latest state.
+    return sent if sent is not None and target <= sent <= reference + 5 * 60 * 1000 else None
 
 
 def append_event(
@@ -87,6 +97,12 @@ class IngestStore:
                 async with connection:
                     cursor = await connection.execute(
                         "SELECT NOT current_setting('transaction_read_only')::boolean AND "
+                        "EXISTS (SELECT 1 FROM pg_attribute "
+                        "WHERE attrelid = to_regclass('ingest.tombstones') "
+                        "AND attname = 'author_aci' AND NOT attisdropped) AND "
+                        "EXISTS (SELECT 1 FROM pg_attribute "
+                        "WHERE attrelid = to_regclass('ingest.reactions') "
+                        "AND attname = 'removed' AND NOT attisdropped) AND "
                         "bool_and(COALESCE(has_table_privilege(to_regclass(relation), privilege), "
                         "false)) FROM (VALUES "
                         "('ingest.conversations', 'SELECT'), ('ingest.conversations', 'UPDATE'), "
@@ -196,8 +212,7 @@ class IngestStore:
             conversation = UUID(str(allowed["id"]))
             try:
                 if isinstance(event, Deletion):
-                    sent = timestamp(payload.get("timestamp"))
-                    if sent is None or sent < event.target_timestamp:
+                    if mutation_timestamp(envelope, payload, event.target_timestamp) is None:
                         return None
                     # v0.14.11 authorizes inbound admin deletes before emitting
                     # its group envelope. A sent sync transcript lacks that check.
@@ -226,21 +241,16 @@ class IngestStore:
         payload: Json,
         edit_target: int | None,
     ) -> UUID | None:
+        if edit_target is not None:
+            body = edit_body(payload)
+            sent = mutation_timestamp(envelope, payload, edit_target)
+            if body is None or sent is None or sent <= edit_target:
+                return None
+            return self._edit(connection, conversation, address.author_aci, edit_target, sent, body)
         content = message_content(payload)
         sent = timestamp(payload.get("timestamp"))
         if content is None or sent is None:
             return None
-        if edit_target is not None:
-            if timestamp(edit_target) is None or sent <= edit_target:
-                return None
-            return self._edit(
-                connection,
-                conversation,
-                address.author_aci,
-                edit_target,
-                sent,
-                content,
-            )
         if (
             connection.execute(
                 "SELECT 1 FROM ingest.tombstones WHERE conversation_id = %s AND author_aci = %s "
@@ -394,14 +404,14 @@ class IngestStore:
         author: str,
         target_sent: int,
         edit_sent: int,
-        content: Content,
+        body: str,
     ) -> UUID | None:
         target = self._target(connection, conversation, author, target_sent)
         if (
             target is None
             or target.erased
             or target.kind not in {"text", "attachment"}
-            or content.kind not in {"text", target.kind}
+            or (target.kind == "text" and not body)
         ):
             return None
         edited_at = EPOCH + timedelta(milliseconds=edit_sent)
@@ -409,7 +419,7 @@ class IngestStore:
             "UPDATE ingest.messages SET body_enc = %s, key_version = %s, edited_at = %s "
             "WHERE id = %s AND (edited_at IS NULL OR edited_at < %s) RETURNING id",
             (
-                self._protector.protect("message", target.id, content.body),
+                self._protector.protect("message", target.id, body),
                 self._protector.key_version,
                 edited_at,
                 target.id,
@@ -431,7 +441,7 @@ class IngestStore:
         event: Reaction,
     ) -> UUID | None:
         author = aci(event.target_author)
-        sent = timestamp(payload.get("timestamp"))
+        sent = mutation_timestamp(envelope, payload, event.target_timestamp)
         if author is None or sent is None:
             return None
         target = self._target(connection, conversation, author, event.target_timestamp)
@@ -441,7 +451,12 @@ class IngestStore:
             "me"
             if address.from_me
             else str(
-                identity_for(connection, address.author_aci, envelope.get("sourceName")),
+                resolve_identity(
+                    connection,
+                    address.author_aci,
+                    envelope.get("sourceName"),
+                    protector=self._protector,
+                ),
             )
         )
         reacted_at = EPOCH + timedelta(milliseconds=sent)

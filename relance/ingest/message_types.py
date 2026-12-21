@@ -4,10 +4,31 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from emoji import is_emoji
+
 Json = dict[str, Any]
 MessageKind = Literal["text", "attachment", "voice_note", "contact_card", "sticker", "poll"]
 MAX_INT = 2_147_483_647
 MAX_BIGINT = 9_223_372_036_854_775_807
+MEDIA_TYPES = {
+    "application/octet-stream",
+    "application/pdf",
+    "application/zip",
+    "audio/aac",
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/wav",
+    "image/gif",
+    "image/heic",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "text/plain",
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+}
 MIME = re.compile(r"[a-z0-9!#$&^_.+-]{1,127}/[a-z0-9!#$&^_.+-]{1,127}")
 
 
@@ -48,7 +69,7 @@ def attachment_record(value: object) -> Attachment | None:
     if not MIME.fullmatch(media_type):
         return None
     return Attachment(
-        content_type=media_type,
+        content_type=media_type if media_type in MEDIA_TYPES else "application/octet-stream",
         size=integer(value.get("size"), 0, MAX_BIGINT),
         filename=caption(value.get("filename")),
         voice_note=value.get("isVoiceNote") is True,
@@ -123,6 +144,17 @@ def message_content(payload: Json) -> Content | None:
     return Content("text", body) if body else None
 
 
+def edit_body(payload: Json) -> str | None:
+    """Accept an explicit body change without attachment metadata changes."""
+    body = payload.get("message")
+    # Empty text is meaningful for an attachment caption.
+    if not isinstance(body, str) or payload.get("attachments"):
+        return None
+    if message_content({**payload, "message": "text"}) != Content("text", "text"):
+        return None
+    return body
+
+
 @dataclass(frozen=True)
 class Deletion:
     target_timestamp: int
@@ -133,7 +165,7 @@ class Deletion:
 class Reaction:
     target_timestamp: int
     target_author: str
-    emoji: str
+    emoji: str | None
     remove: bool
 
 
@@ -153,18 +185,15 @@ def message_action(
     if kind == "reaction":
         target_sent = integer(data.get("targetSentTimestamp"), 1, 253_402_300_799_999)
         target_author = caption(data.get("targetAuthorUuid"))
-        emoji = caption(data.get("emoji"))
+        emoji = data.get("emoji")
         remove = data.get("isRemove")
-        if (
-            target_sent is None
-            or target_author is None
-            or not emoji
-            or len(emoji) > 32
-            or "\x00" in emoji
-            or type(remove) is not bool
-        ):
+        if target_sent is None or target_author is None or type(remove) is not bool:
             return None
-        return Reaction(target_sent, target_author, emoji, remove)
+        if remove:
+            return Reaction(target_sent, target_author, None, True)
+        if not isinstance(emoji, str) or not is_emoji(emoji):
+            return None
+        return Reaction(target_sent, target_author, emoji, False)
     target = integer(data.get("targetTimestamp"), 1, 253_402_300_799_999)
     if target is None:
         return None
