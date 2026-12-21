@@ -1,0 +1,76 @@
+import secrets
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from relance.crm.corrections import CorrectionStore
+from relance.db.fields import FieldProtector, InvalidProtectedField
+
+
+def cursor(*, row: object = None, rows: list[dict[str, object]] | None = None) -> MagicMock:
+    result = MagicMock()
+    result.fetchone.return_value = row
+    result.fetchall.return_value = [] if rows is None else rows
+    return result
+
+
+def test_owner_feedback_binds_ciphertexts_to_row_and_field() -> None:
+    protector = FieldProtector(secrets.token_bytes(32))
+    store = CorrectionStore("synthetic", protector)
+    connection = MagicMock()
+    contact, scope, item, message = uuid4(), uuid4(), uuid4(), uuid4()
+    source = {
+        "message_id": message,
+        "body_enc": protector.protect("message", message, "Synthetic task evidence"),
+        "key_version": protector.key_version,
+    }
+    connection.execute.side_effect = [
+        cursor(row=(1,)),
+        cursor(row={"id": item, "identity_id": contact, "summary": "Synthetic proposal"}),
+        cursor(rows=[source]),
+        cursor(),
+    ]
+    assert store.record(connection, scope, 1, "wrong", "Synthetic correction")
+    written = connection.execute.call_args.args[1]
+    assert written[1:6] == ("wrong", item, scope, contact, [message])
+    assert (
+        protector.reveal("correction_input", written[0], written[6], key_version=written[9])
+        == "Synthetic task evidence"
+    )
+    with pytest.raises(InvalidProtectedField):
+        protector.reveal("correction_wrong", written[0], written[6], key_version=written[9])
+
+    connection.reset_mock()
+    connection.execute.side_effect = [cursor()]
+    assert not store.record(connection, scope, 1, "done", "Completed")
+    connection.execute.assert_called_once()
+
+
+def test_correction_loader_returns_generic_errors_for_unreadable_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    protector = FieldProtector(secrets.token_bytes(32))
+    store = CorrectionStore("synthetic", protector)
+    manager = MagicMock()
+    connection = manager.__enter__.return_value
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: manager)
+    row_id, scope = uuid4(), uuid4()
+    row: dict[str, object] = {
+        "id": row_id,
+        "action": "not_a_task",
+        "key_version": protector.key_version,
+        "input_enc": protector.protect("correction_input", row_id, "Private synthetic evidence"),
+        "wrong_enc": protector.protect("correction_wrong", row_id, "Synthetic task"),
+        "right_enc": protector.protect("correction_right", row_id, "Not synthetic work"),
+    }
+    connection.execute.side_effect = [cursor(rows=[row])]
+    examples = store.load(scope)
+    assert len(examples) == 1 and examples[0].action == "not_a_task"
+    assert examples[0].excerpt == "Private synthetic evidence"
+    assert connection.execute.call_args.args[1][0] == scope
+
+    connection.execute.side_effect = [cursor(rows=[{**row, "wrong_enc": row["input_enc"]}])]
+    with pytest.raises(InvalidProtectedField, match="Correction examples could not be read"):
+        store.load(scope)
