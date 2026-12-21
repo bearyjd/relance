@@ -1,0 +1,53 @@
+{
+  "adversarial_violations": 0,
+  "ask_commitment": {
+    "precision": 1.0,
+    "recall": 1.0
+  },
+  "corpus": {
+    "challenge_segments": 50,
+    "due_date_labels": 100,
+    "item_labels": {
+      "ask": 50,
+      "commitment": 50,
+      "fyi": 0,
+      "question": 50,
+      "waiting_on_them": 0
+    },
+    "knowledge_labels": 29,
+    "resolution_labels": 50,
+    "segments": 400
+  },
+  "due_date_accuracy": 1.0,
+  "false_close_rate": 0.0,
+  "items": {
+    "ask": {
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "commitment": {
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "fyi": {
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "question": {
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "waiting_on_them": {
+      "precision": 0.0,
+      "recall": 0.0
+    }
+  },
+  "knowledge": {
+    "precision": 1.0,
+    "recall": 1.0
+  },
+  "resolutions": {
+    "precision": 1.0,
+    "recall": 1.0
+  }
+}

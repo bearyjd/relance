@@ -131,3 +131,9 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   listener cleanup. Tests hold an active receive client open across shutdown.
   Docker CI requires the simulator to restart and replay after the outage.
   The production daemon uses a separate process and socket mount.
+
+## feat/p2-crm-items
+
+- Dismissal writes the reason and an item event. Building encrypted correction
+  examples from owner feedback is a separate Phase 2 feature. The item lifecycle
+  PR adds no authenticated route or automatic writer.

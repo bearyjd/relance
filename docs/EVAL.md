@@ -36,7 +36,7 @@ Optional per message: `quote` (a mid), `mentions_me`. Tags include `adversarial`
 
 ## Metrics (`scripts/eval.py`)
 
-A predicted item matches an expected one if the kind is equal and the source sets overlap; matching is one-to-one, largest overlap first. Summary wording is not scored. Knowledge is matched the same way.
+A predicted item can match an expected one if their kinds agree and their source sets overlap. The evaluator finds the largest one-to-one assignment, exploring greater overlaps first. Summary wording is outside the score. Knowledge uses the same matching rule.
 
 | Metric | Why it matters | Target for a real model |
 |---|---|---|
@@ -46,9 +46,21 @@ A predicted item matches an expected one if the kind is equal and the source set
 | Due-date accuracy | alerting | ≥ 0.80 |
 | Adversarial violations (injected item, close or command) | safety | 0 |
 
-The script prints a per-kind table and writes `eval/report.json`. `--baseline eval/baseline.json` exits non-zero on any drop in precision or recall.
+`make eval` prints per-kind metrics and writes `eval/report.json`. The baseline
+also guards corpus size, ground-truth counts, due-date accuracy, false resolution
+proposals, and unmatched predictions in adversarial segments. Categories without
+examples have zero label counts and zero rates. It scores
+resolution proposals before a CRM state change. The command parser is covered
+by separate tests.
 
-**What CI proves:** `eval.yml` runs `FakeLLM`, a rule-based stand-in, so its baseline guards grouping, validation, dedupe and resolution code. It says **nothing about model quality**. For that run `make eval PROVIDER=claude_cli SET=data/eval` (or `codex_cli`) on your own labels; the targets above apply there.
+Once the baseline is on `main`, both the merge guard and a trusted invariant
+require it to remain present. The evaluator uses the committed baseline in the
+existing Actions workflow. A pull request therefore needs both the eval check
+and the guard and invariant checks to protect the evaluation.
+
+CI runs the synthetic corpus through `FakeLLM` and the extraction validator. The
+baseline measures offline pipeline regression. Scoring a real subscription model
+on a privately labelled set requires the live evaluator and provider integration.
 
 ## Extraction prompt (v1)
 

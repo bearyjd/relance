@@ -1,0 +1,9 @@
+Static review of the supplied diff and workflow for `fde1506154ead234027350828900bb928fee78db`.
+
+- **High — The workflow can pass without running the evaluator.** A missing `eval/baseline.json` takes the successful `else` branch, and artifact upload ignores the missing report. Require the baseline and run the evaluator unconditionally.
+- **High — The baseline can miss a loss of evaluation coverage.** It counts segments and adversarial tags, but it has no minimum counts for expected items by kind, knowledge labels, resolution labels, or due dates. Empty denominators return perfect scores, so removing labels and their corresponding predictions can preserve every threshold. Baseline the expected-label counts and require nonempty coverage for each scored category.
+- **Medium — Greedy matching can undercount valid matches.** The largest-overlap pair can consume the only label another proposal can match, even when a different assignment matches both proposals. This can distort precision, recall, due-date accuracy, and adversarial violation counts. Maximize the number of one-to-one matches first, then use source overlap to break ties.
+
+The evaluator’s report contains fixed metadata, aggregate counts and rates, and metric paths. It does not serialize message bodies, identifiers, or model output. Scoring uses `FakeLLM` and the extraction pipeline without a live model call or CRM state change. The workflow invokes the checkout wrapper correctly by inspection, but runtime compatibility remains unverified. In particular, Pydantic requires Python 3.12 or newer for these `typing.TypedDict` definitions.
+
+VERDICT: block
