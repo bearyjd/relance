@@ -26,6 +26,44 @@ MAX_CREDENTIAL = 64 * 1024
 MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 
 
+SCRATCH_CAPACITY = 64 * 1024 * 1024
+PODMAN_MOUNTS = {
+    "/dev": {"tmpfs"},
+    "/dev/mqueue": {"mqueue"},
+    "/dev/pts": {"devpts"},
+    "/dev/shm": {"tmpfs"},  # noqa: S108 - inspecting mount metadata only
+    "/proc": {"proc"},
+    "/sys": {"sysfs"},
+    "/sys/fs/cgroup": {"cgroup", "cgroup2"},
+}
+DEVICE_FILES = {
+    "/dev/full",
+    "/dev/null",
+    "/dev/random",
+    "/dev/tty",
+    "/dev/urandom",
+    "/dev/zero",
+}
+MASKED_KERNEL_PATHS = {
+    "/proc/acpi",
+    "/proc/asound",
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/interrupts",
+    "/proc/irq",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/scsi",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+    "/proc/timer_list",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+}
+CPU_MASK = re.compile(r"/sys/devices/system/cpu/cpu[0-9]+/thermal_throttle")
+
+
 class RunnerError(RuntimeError):
     """A generic worker failure safe to report without model or credential text."""
 
@@ -55,16 +93,15 @@ def require_isolation(*, require_provider_mounts: bool = False) -> None:
             if "ro" not in options:
                 raise RunnerError("The LLM runner received an unexpected writable mount")
             provider_mounts.discard(target)
-        elif target.split("/")[1] in {"dev", "proc", "sys"} and filesystem in {
-            "tmpfs",
-            "proc",
-            "sysfs",
-            "cgroup",
-            "cgroup2",
-            "devpts",
-            "mqueue",
-            "devtmpfs",
-        }:
+        elif filesystem in PODMAN_MOUNTS.get(target, ()):
+            continue
+        elif target in DEVICE_FILES and filesystem in {"tmpfs", "devtmpfs"}:
+            continue
+        elif (
+            "ro" in options
+            and (target in MASKED_KERNEL_PATHS or CPU_MASK.fullmatch(target))
+            and filesystem in {"tmpfs", "devtmpfs", "proc"}
+        ):
             continue
         else:
             raise RunnerError("The LLM runner received an unexpected mount")
@@ -83,6 +120,14 @@ def require_isolation(*, require_provider_mounts: bool = False) -> None:
         )
     if require_provider_mounts and provider_mounts:
         raise RunnerError("The LLM runner requires read-only credential and proxy mounts")
+    if require_provider_mounts:
+        capacity = os.statvfs(SCRATCH)
+        if (
+            not stat.S_ISSOCK(EGRESS_SOCKET.lstat().st_mode)
+            or not stat.S_ISREG(SECRET.lstat().st_mode)
+            or not 0 < capacity.f_blocks * capacity.f_frsize <= SCRATCH_CAPACITY
+        ):
+            raise RunnerError("Invalid worker credential, proxy socket, or scratch mount")
     if require_provider_mounts and (
         os.readlink("/proc/self/ns/pid") != os.readlink("/proc/1/ns/pid")
         or not os.environ.get("RELANCE_HOST_NETNS")

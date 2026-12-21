@@ -1,5 +1,7 @@
 import asyncio
 import socket
+from pathlib import Path
+from threading import BoundedSemaphore
 from unittest.mock import AsyncMock
 
 import pytest
@@ -86,5 +88,54 @@ def test_socket_tunnel_denies_other_providers_and_relays_opaque_bytes(
                         assert await reader.readexactly(5) == b"reply"
                 finally:
                     await egress.close(writer)
+
+    asyncio.run(run())
+
+
+def test_concurrent_listeners_share_process_slots_and_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        async def hold(
+            provider: Provider, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                writer.write(b"admitted")
+                await writer.drain()
+                await reader.read()
+            finally:
+                await egress.close(writer)
+
+        monkeypatch.setattr(egress, "tunnel", hold)
+        monkeypatch.setattr(egress, "MAX_CONNECTIONS_PER_RUN", 1)
+        monkeypatch.setattr(egress, "_process_slots", BoundedSemaphore(2))
+        alpha, beta, gamma = (tmp_path / name for name in ("a", "b", "c"))
+        async with (
+            egress.listener("claude", alpha),
+            egress.listener("claude", beta),
+            egress.listener("codex", gamma),
+            asyncio.timeout(4),
+        ):
+            for path, expected in (
+                (alpha, b"admitted"),
+                (alpha, b""),
+                (beta, b"admitted"),
+                (gamma, b""),
+            ):
+                reader, writer = await asyncio.open_unix_connection(path)
+                assert await reader.read(8) == expected
+                if expected and path == alpha:
+                    held_alpha = writer
+                elif expected:
+                    held_beta = writer
+                else:
+                    await egress.close(writer)
+            await egress.close(held_alpha)
+            assert await asyncio.to_thread(egress._process_slots.acquire, True, 1)
+            egress._process_slots.release()
+            reader, writer = await asyncio.open_unix_connection(gamma)
+            assert await reader.readexactly(8) == b"admitted"
+            await egress.close(writer)
+            await egress.close(held_beta)
 
     asyncio.run(run())

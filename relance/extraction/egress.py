@@ -8,6 +8,7 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from threading import BoundedSemaphore
 
 from .subscription import Provider
 
@@ -16,6 +17,9 @@ HOSTS: dict[Provider, frozenset[bytes]] = {
     "codex": frozenset({b"chatgpt.com", b"auth.openai.com"}),
 }
 MAX_HEADER = 8192
+MAX_CONNECTIONS_PER_RUN = 4
+MAX_CONNECTIONS_PER_PROCESS = 16
+_process_slots = BoundedSemaphore(MAX_CONNECTIONS_PER_PROCESS)
 
 
 def destination(provider: Provider, header: bytes) -> str:
@@ -117,16 +121,27 @@ async def listener(provider: Provider, path: Path) -> AsyncIterator[None]:
         raise ValueError("Use a private, owner-only directory for the proxy socket")
     clients: set[asyncio.Task[None]] = set()
 
+    def finished(task: asyncio.Task[None]) -> None:
+        clients.discard(task)
+        _process_slots.release()
+        if not task.cancelled():
+            task.exception()
+
     def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if len(clients) >= MAX_CONNECTIONS_PER_RUN or not _process_slots.acquire(blocking=False):
+            writer.transport.abort()
+            return
         task = asyncio.create_task(tunnel(provider, reader, writer))
         clients.add(task)
-        task.add_done_callback(clients.discard)
+        task.add_done_callback(finished)
 
     with socket.socket(socket.AF_UNIX) as bound:
         bound.bind(str(path))
         try:
             path.chmod(0o600)
-            server = await asyncio.start_unix_server(handle, sock=bound, limit=MAX_HEADER)
+            server = await asyncio.start_unix_server(
+                handle, sock=bound, limit=MAX_HEADER, backlog=MAX_CONNECTIONS_PER_RUN
+            )
             async with server:
                 yield
         finally:
