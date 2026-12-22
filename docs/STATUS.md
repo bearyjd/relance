@@ -6,13 +6,23 @@ The owner authorized fixes to the five drafts left by the overnight run. The upd
 use the same rule as the original run. Each merge requires a passing defensive review and
 green required CI on the exact current PR commit.
 
-Four original drafts merged. The runner cancellation follow-up [#50](https://github.com/bearyjd/relance/pull/50)
-also merged after an offline Podman test confirmed the named container was absent before the
-launcher returned after repeated cancellation. The knowledge lifecycle stays in draft with green CI and a blocking
-review on `848aa4fd0a83a208d317efdb445d385a9e49a3d8`. The staged provider handoff must order
-dispatch against consent changes, source edits, and erasure. Rechecking current policy before
-calling the provider and checking source revisions at commit leave a gap before that call.
-Live extraction is disabled.
+All five original drafts have merged. The runner cancellation follow-up
+[#50](https://github.com/bearyjd/relance/pull/50) also merged after an offline Podman test
+confirmed the named container was absent before the launcher returned.
+
+The knowledge lifecycle [#40](https://github.com/bearyjd/relance/pull/40) merged at `cff8e4a`
+after the eighth review passed and every required check succeeded on
+`f17f7afe6261d4737af2a25d08d1efa3f31a6072`. Live extraction stays disabled. Four medium
+findings from that review are open:
+
+- Repeated cancellation, or a response that already failed, can skip disposal of the handle.
+- A candidate can expire between the suppression check and the refresh, then be recreated.
+- Expiry suppression compares edit times only, not quote metadata.
+- The database lock cannot guarantee consent at the external handoff. Do not wire production
+  knowledge dispatch until the handoff has an enforceable consent boundary, or the owner
+  accepts this risk. No subscription transport implements the submission interface yet.
+
+The sections below record the overnight run as it stood at the time.
 
 ## Overnight handoff
 
