@@ -100,8 +100,9 @@ outside that mount. Configure these values locally before the first start.
   a literal value so Compose preserves its dollar signs.
 - `RELANCE_WEB_HOSTS` includes the Tailscale HTTPS hostname. Keep `localhost`
   in the list if you also use the loopback health probe.
-- `RELANCE_WEB_ORIGIN` is the origin used in links sent to Note to Self, such as
-  `https://` followed by the Tailscale hostname. The default is `http://localhost:8000`.
+- `RELANCE_WEB_ORIGIN` is the same address as an origin, such as
+  `https://` followed by that hostname, without a trailing slash. Highlights link
+  to it. The default, `http://localhost:8000`, does not open from your phone.
 
 Start with `podman compose -p relance-live -f compose.yaml -f compose.signal.yaml up -d --build`.
 The live gateway checks that the socket returns exactly the configured account
@@ -127,6 +128,23 @@ podman compose exec worker python -c \
 It reports extraction dispatch as `disabled` and counts the messages waiting for it.
 The status is `degraded` while a job is failing or overdue. If a job stays overdue
 with no failures, it is hanging: restart the `worker` service.
+
+## Knowledge vault
+
+Approved notes and manual notes are written as Markdown files to the `vault` volume, and need no
+setup. Copy them out with:
+
+```sh
+mkdir -p vault-copy && podman compose exec -T vault tar -c -C /run/relance/vault . | tar -x -C vault-copy
+```
+
+A copy is not updated: delete it when you no longer need it, because later deletions only reach the
+volume. You may rename, move and edit files in the volume itself. Keep the `relance_id` line at the
+top, since a renamed file is found by it when its source is deleted. Do not put other tools' private
+files there: a file the service cannot read keeps removals retrying.
+
+Check it like the worker, with `vault` as the service name. `pending` counts notes waiting for consent
+or for a retry. While `retrying` is above zero, look for `Vault delivery` in the service's log.
 
 ## Label your evaluation set
 
@@ -186,8 +204,8 @@ subscription and the follower reconnects after PostgreSQL recovers.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
 The Compose migration service keeps the database bootstrap credential. Web,
-ingest, the worker and the relay use separate generated database users. The
-worker and the relay have no field key. The first provisioning
+ingest, the worker, the vault and the relay use separate generated database users.
+The worker, the vault and the relay have no field key. The first provisioning
 transaction binds the database to its deployment mode, owner ACI, and field
 key. Preserve the `field` volume together with the database backup. A database
 with a missing or different field key must recover its matching key before
@@ -210,6 +228,9 @@ This is optional. The parser has not been checked against a real export, so try 
 Later exports of the same chat go into the same conversation and add only new messages. If you
 answered wrongly the first time, disable that conversation and create a new one. Delete the
 export from your computer yourself: Relance only drops its own copy.
+
+To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
+the conversations on both sides before you merge. You can undo a merge on the same page.
 
 ## Isolated subscription CLI worker
 

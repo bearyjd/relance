@@ -46,7 +46,7 @@ flowchart LR
   WEB[web] --> DB
   WEB --> ING
   RL --> NTFY[ntfy ping]
-  WK --> SINKS[vault, webhook]
+  DB --> VT[vault: approved notes as Markdown]
 ```
 
 | Process | Holds | Cannot |
@@ -54,8 +54,9 @@ flowchart LR
 | `signal-cli` | account keys | be reached over TCP |
 | `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
 | `ingest` | allowlist, messages, identity | send |
-| `worker` | event collection, source redactions, scheduled transitions; later extraction, sinks and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
+| `worker` | event collection, source redactions, scheduled transitions; later extraction and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
 | `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
+| `vault` | the Markdown vault volume | reach the network beyond Postgres; read a note except to deliver it |
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
 | `web` | UI | reach signal-cli |
 
@@ -211,6 +212,7 @@ erasure invalidates the saved example, even when it affected an uncited input. E
 - Signal ACI (UUID) is the primary key; phone numbers are optional and many senders will have none.
 - Same ACI with a new number: update. Same number on a new ACI: **never** auto-merge (numbers get recycled).
 - WhatsApp exports give only display names or numbers. Merges are suggested, never automatic.
+- A merge is suggested when a WhatsApp-only contact and a Signal contact visible in enabled chats have the same name, ignoring case, spacing, compatibility forms and invisible characters. Names are chosen by senders, so the page shows where and how often each wrote, gives each a reference and first-seen time the sender cannot choose, spells out hidden characters, and flags a name two Signal contacts use with their order of first appearance. Merged rows carry the same marks and the merge time. The owner confirms each pair; the WhatsApp contact moves into the Signal one, and undo moves it back. Dismissals are stored as identity pairs. Phone numbers and look-alike letters are not matched.
 - Items and candidates point at an **identity**, not a contact. Merge and undo move one pointer; `merge_log` records it.
 
 **Trade-off:** you will merge some people by hand. A wrong automatic merge would put one person's notes on another's page.
@@ -323,9 +325,45 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
 - The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
 - `why N` returns who, when, confidence and a link, not message text. `draft N` is to be written by the worker at the relay's request, so the relay never holds the body key. Until extraction is dispatched it answers that drafts are unavailable.
-- Highlights carry names and summaries only. URLs are stripped from summaries. Daily cap 12, batching window 5 minutes, quiet hours hold everything.
+- Highlights carry names and summaries only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source.
+
+| Highlight | When (owner's time zone) | Content |
+|---|---|---|
+| Digest | 07:30 daily | everything due today, then the 5 oldest open loops |
+| Instant alert | 5 minutes after the first waiting ask | open asks under 48 h old from a VIP or with a due date, each once |
+| Stale nudge | 12:00 daily | open loops unchanged for 7 days, once per change |
+| Candidate batch | 17:00 daily | subjects of candidates not announced before, each once |
+| Weekly review | Sunday 18:00 | counts and the 10 oldest open loops |
+
+- Item lines carry the item number and link to `/i/<n>`; candidate lines carry the candidate number, with one link to the review page. `fyi` items appear in no highlight. A snoozed item counts as open again from its wake time, here and in Today.
+- `relay.highlights` holds one row per scheduled occurrence, named by its local date, and one per announced item or candidate. The row is committed with the outbound row before sending, so neither a restart nor a clock change repeats or skips an occurrence. A daily highlight missed while the relay was down goes out late the same day, and a weekly review until the next one. An occurrence with nothing to say is settled silently.
+- The cap counts highlights, not command acknowledgements, per local day. A highlight that certainly never reached Signal (the gateway was unreachable, or it answered that it had not asked Signal to send) is released and tried again; any other failure may have been a delivery, so it is not repeated. A crash between the commit and the send can therefore lose one highlight.
 - **Residual:** text you forward to Note to Self that is exactly a command will run.
 
 ## Knowledge sinks
 
-Vault: one Markdown file per note under `people/` and `topics/`, filenames from a sanitised slug plus ID. Other people's text is escaped and quoted so it cannot become Obsidian embeds, remote images, HTML or plugin code blocks. Webhook: HTTPS, HMAC-signed, URL from the environment only. Retraction is sent on delete, expiry and purge.
+The vault is the only sink; the owner decided against a webhook. The `vault` service runs one job,
+`deliver_vault`, every 5 seconds on the worker's job runner. It is a separate process because it is
+the only one that mounts the vault volume, and its database role can read a note only through
+`knowledge.claim_vault_delivery`.
+
+- **Files.** One Markdown file per note: `people/` for notes on a contact and `person_fact`
+  candidates, `topics/` for the rest. The name is an ASCII slug of the title plus the note's ID, and
+  the front matter holds only that ID.
+- **Text.** Titles and bodies are treated as other people's text, whoever wrote the note. Every
+  character that Markdown, HTML or a common Obsidian plugin acts on becomes a numeric entity, and
+  the body is a blockquote. Entities are used because some plugins match the raw file, where a
+  backslash hides nothing. Links are therefore plain text.
+- **Consent and erasure.** Each claim locks the conversation, then rechecks it. A note is written
+  only while its conversation is enabled (with knowledge on, for a candidate's note) and no source is
+  erased. Otherwise its delivery stays pending. Turning consent off later leaves written files alone.
+- **Writes.** A file is written beside its target, synced and renamed into place before its delivery
+  is marked done, so a crash repeats the delivery. All paths are opened relative to the vault
+  directory without following symlinks, and a lock on that directory admits one writer.
+- **Removal.** A `retract` searches the whole vault and removes every file that has the note's ID in
+  its name or its `relance_id` line in the first 1 MiB. That covers files you renamed, moved or
+  edited. A copy stripped of both cannot be found. The search runs again if a file could not be read
+  or was moved meanwhile. A removal always wins over a write of the same note, and runs even when
+  `RELANCE_KNOWLEDGE_ENABLED` is `false`.
+- **Retries.** A failed delivery waits 5 seconds, doubling up to an hour, and is never abandoned.
+  Only the error class is recorded. `/healthz` is `degraded` while any delivery is being retried.
