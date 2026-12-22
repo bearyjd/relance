@@ -15,14 +15,16 @@ from fastapi import FastAPI, HTTPException
 
 from relance.ingest.pull import stop_follower
 
+from .actions import CommandRunner
 from .highlights import Rules, web_origin
 from .scheduler import Scheduler
-from .service import ZONE, Relay, follow
+from .service import ZONE, Dispatcher, Relay, follow
 from .store import RelayStore
 
 
 def create_app(
     store: RelayStore,
+    dispatch: Dispatcher,
     *,
     gateway_origin: str,
     self_token: str,
@@ -40,8 +42,7 @@ def create_app(
         async with httpx2.AsyncClient(
             base_url=gateway_origin, timeout=httpx2.Timeout(20.0, connect=5.0), trust_env=False
         ) as client:
-            # Commands are recorded but not run until a dispatcher is passed here.
-            relay = Relay(store, client, send_token, owner)
+            relay = Relay(store, client, send_token, owner, dispatch=dispatch)
             scheduler = Scheduler(relay, store, Rules(ZONE), origin)
             follower = asyncio.create_task(follow(relay, store, client, self_token))
             scheduled = asyncio.create_task(scheduler.run())
@@ -65,11 +66,13 @@ def create_app(
 
 
 def from_env() -> FastAPI:
+    origin = web_origin(os.environ.get("RELANCE_WEB_ORIGIN", "http://localhost:8000"))
     return create_app(
         RelayStore(os.environ["DATABASE_URL"]),
+        CommandRunner(os.environ["DATABASE_URL"], origin),
         gateway_origin=os.environ["RELANCE_GATEWAY_ORIGIN"],
         self_token=Path(os.environ["RELANCE_GATEWAY_SELF_TOKEN_FILE"]).read_text().strip(),
         send_token=Path(os.environ["RELANCE_GATEWAY_SEND_TOKEN_FILE"]).read_text().strip(),
         owner=UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
-        origin=web_origin(os.environ["RELANCE_WEB_ORIGIN"]),
+        origin=origin,
     )

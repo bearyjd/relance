@@ -172,9 +172,16 @@ GRANTS = (
     "GRANT SELECT (id, candidate_id, conversation_id, origin, source_redacted), "
     "UPDATE (subject, body, source_redacted, updated_at) ON knowledge.notes TO relance_worker",
     "GRANT SELECT, INSERT, DELETE ON knowledge.sink_deliveries TO relance_worker",
-    # The relay sees its own records only: no message, item, candidate or note. The two functions
-    # return the names and summaries a highlight may carry.
-    "GRANT USAGE ON SCHEMA core, relay TO relance_relay",
+    # The relay reads and writes only its own tables. Commands go through functions that check
+    # consent, return names and summaries, and can finish, snooze, decide, note and ignore.
+    # Highlights are written from two more, which return names and summaries only.
+    "GRANT USAGE ON SCHEMA core, relay, ingest, crm, knowledge TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION ingest.relay_contacts(text), crm.relay_items(bigint, text), "
+    "crm.relay_lock_item(bigint, timestamptz, text), "
+    "crm.relay_save_item(bigint, timestamptz), "
+    "crm.relay_toggle_ignored(uuid), knowledge.relay_add_note(text, text), "
+    "knowledge.relay_count_notes(text), "
+    "knowledge.relay_decide_candidate(bigint, text, timestamptz, text) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",

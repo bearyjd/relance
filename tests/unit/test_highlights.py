@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from dataclasses import fields
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -415,6 +416,42 @@ def test_a_claim_is_written_once_and_within_the_cap(
     assert claimed == ((7, draft) if written and draft else None)
     store.release_highlight(7)
     assert connection.execute.call_args.args[1] == (7,)
+
+
+def test_a_claim_records_the_version_read_with_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    connect = MagicMock()
+    monkeypatch.setattr("relance.relay.store.psycopg.connect", connect)
+    connection = connect.return_value.__enter__.return_value
+    recorded: list[tuple[Any, ...]] = []
+
+    def execute(query: str, values: tuple[Any, ...] = ()) -> Any:
+        result = MagicMock()
+        if query.startswith("SELECT key"):
+            return []
+        result.fetchone.return_value = (0,) if query.startswith("SELECT count") else (7,)
+        if "INTO relay.outbound_refs" in query:
+            recorded.append(values)
+        return result
+
+    connection.execute.side_effect = execute
+    cursor = connection.cursor.return_value.__enter__.return_value
+    found = {field.name: getattr(item(3), field.name) for field in fields(Item)}
+    cursor.execute.side_effect = lambda query, _: (
+        [{**found, "version": "item-version"}]
+        if "open_items" in query
+        else [{"ref": 3, "name": "Dana", "subject": "Example", "version": "2"}]
+    )
+    seen: list[Snapshot] = []
+
+    def compose(snapshot: Snapshot) -> Draft:
+        seen.append(snapshot)
+        return Draft("Example", (Ref("item", 3), Ref("candidate", 3)))
+
+    RelayStore("postgresql://unused").claim_highlight(
+        "digest", None, now=NOW, since=NOW, day_start=NOW, cap=12, compose=compose
+    )
+    assert seen == [Snapshot((item(3),), (Candidate(3, "Dana", "Example"),))]
+    assert recorded == [(7, "item", 3, "item-version"), (7, "candidate", 3, "2")]
 
 
 def test_text_from_messages_is_absent_from_representations() -> None:

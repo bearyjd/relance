@@ -299,9 +299,22 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
             "JOIN pg_namespace n ON n.oid = p.pronamespace "
             "WHERE n.nspname IN ('ingest', 'crm', 'knowledge', 'relay', 'core') "
             "AND has_schema_privilege(n.oid, 'USAGE') "
+            # The ones that run as their owner. Trigger functions cannot be called directly.
+            "AND p.prosecdef AND p.prorettype <> 'trigger'::regtype "
             "AND has_function_privilege(p.oid, 'EXECUTE') ORDER BY 1"
         ).fetchall()
-        assert callable_ == [("relay.open_items",), ("relay.pending_candidates",)]
+        assert [name for (name,) in callable_] == [
+            "crm.relay_items",
+            "crm.relay_lock_item",
+            "crm.relay_save_item",
+            "crm.relay_toggle_ignored",
+            "ingest.relay_contacts",
+            "knowledge.relay_add_note",
+            "knowledge.relay_count_notes",
+            "knowledge.relay_decide_candidate",
+            "relay.open_items",
+            "relay.pending_candidates",
+        ]
     for statement in (
         "SELECT body_enc FROM ingest.messages",
         "SELECT summary FROM crm.items",

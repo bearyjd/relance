@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0017"
-down_revision = "0016"
+revision = "0018"
+down_revision = "0017"
 
 
 def upgrade() -> None:
@@ -28,12 +28,13 @@ def upgrade() -> None:
         CREATE FUNCTION relay.open_items(since timestamptz, as_of timestamptz)
         RETURNS TABLE (ref bigint, kind text, channel text, name text, summary text,
                        due_at timestamptz, vip boolean, created_at timestamptz,
-                       updated_at timestamptz)
+                       updated_at timestamptz, version text)
         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
             SELECT item.ref, item.kind, item.channel,
                    COALESCE(contact.display_name, conversation.title), item.summary, item.due_at,
                    COALESCE(pref.vip, false), item.created_at,
-                   GREATEST(item.updated_at, item.snoozed_until)
+                   GREATEST(item.updated_at, item.snoozed_until),
+                   crm.relay_item_version(item.id)
               FROM crm.items item
               JOIN ingest.conversations conversation
                 ON conversation.id = item.conversation_id AND conversation.enabled
@@ -57,10 +58,10 @@ def upgrade() -> None:
     op.execute("REVOKE ALL ON FUNCTION relay.open_items(timestamptz, timestamptz) FROM PUBLIC")
     op.execute("""
         CREATE FUNCTION relay.pending_candidates(as_of timestamptz)
-        RETURNS TABLE (ref bigint, name text, subject text)
+        RETURNS TABLE (ref bigint, name text, subject text, version text)
         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
             SELECT candidate.ref, COALESCE(contact.display_name, conversation.title),
-                   candidate.subject
+                   candidate.subject, candidate.revision::text
               FROM knowledge.candidates candidate
               JOIN ingest.conversations conversation
                 ON conversation.id = candidate.conversation_id
@@ -89,4 +90,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0017 needs a forward fix to preserve which highlights were sent")
+    raise RuntimeError("Revision 0018 needs a forward fix to preserve which highlights were sent")

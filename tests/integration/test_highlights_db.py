@@ -24,10 +24,12 @@ from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
 from relance.ingest.store import IngestStore
+from relance.relay.actions import CommandRunner
+from relance.relay.commands import Command, Quoted, Verb
 from relance.relay.highlights import Rules
 from relance.relay.scheduler import Scheduler
 from relance.relay.service import MAX_MESSAGE, TAG, Relay
-from relance.relay.store import Draft, RelayStore
+from relance.relay.store import Draft, Ref, RelayStore
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
 ORIGIN = "https://relance.example"
@@ -244,6 +246,25 @@ def test_a_week_sends_every_kind_once_per_occurrence_and_nothing_in_quiet_hours(
     assert world.execute("SELECT count(*), count(sent_ts_ms) FROM relay.outbound") == [
         (len(world.sent), len(world.sent))
     ]
+
+
+def test_a_quote_reply_to_a_highlight_acts_on_what_it_showed(world: World) -> None:
+    ref = world.item(at(-24))
+    # A decision checks the review window against PostgreSQL's clock, not the simulated one.
+    note = world.candidate(datetime.now(UTC), "Prefers tea")
+    world.run(at(18))
+    store = RelayStore(world.relay)
+    runner = CommandRunner(world.relay, ORIGIN, clock=lambda: at(18))
+    refs = {
+        found: store.sent_refs(stamp)
+        for (stamp,) in world.execute("SELECT sent_ts_ms FROM relay.outbound ORDER BY id")
+        for found in store.sent_refs(stamp) or ()
+    }
+    quoted = Command(Verb.DONE, written=at(18), quoted=Quoted.RELAY)
+    assert runner.run(quoted, refs[Ref("item", ref)] or ()).text.startswith(f"Done: {ref} ")
+    reject = Command(Verb.REJECT, written=at(18), quoted=Quoted.RELAY)
+    reply = runner.run(reject, refs[Ref("candidate", note)] or ())
+    assert reply.text == f"Rejected candidate {note}."
 
 
 def test_quiet_hours_hold_an_alert_to_the_minute(world: World) -> None:

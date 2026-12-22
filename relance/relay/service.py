@@ -8,7 +8,7 @@ recorded timestamp is also refused as a command.
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -21,7 +21,7 @@ from relance.ingest.pull import IngestUnavailable, stream_frames
 from relance.ingest.store import timestamp
 from relance.json_wire import decode_wire
 
-from .commands import Command, parse
+from .commands import Command, Quoted, parse
 from .gateway.signal import NOT_SENT
 from .store import Ref, RelayStore
 
@@ -31,6 +31,7 @@ TAG = "Relance: "
 MAX_MESSAGE = 1800
 MAX_AGE_MS = 24 * 60 * 60 * 1000
 RETRY_INTERVAL = 2.0
+FAILED = "That command failed. Check the web before sending it again."
 ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
 
 
@@ -52,7 +53,7 @@ class Message:
 
 
 # Runs one command and returns its acknowledgement. The references are those of the relay
-# message the owner quoted, and empty without one.
+# message the owner quoted; `Command.quoted` says whether there was one.
 Dispatcher = Callable[[Command, tuple[Ref, ...]], Awaitable[Message | None]]
 
 
@@ -60,7 +61,8 @@ Dispatcher = Callable[[Command, tuple[Ref, ...]], Awaitable[Message | None]]
 class SelfText:
     sent_ts_ms: int
     text: str = field(repr=False)
-    quoted_ts_ms: int | None
+    quotes: bool
+    quoted_ts_ms: int | None  # None if what it quotes is not the owner's.
 
 
 def self_text(frame: Json, owner: str) -> SelfText | None:
@@ -74,7 +76,7 @@ def self_text(frame: Json, owner: str) -> SelfText | None:
     quoted = None
     if isinstance(quote, dict) and quote.get("authorUuid") == owner:
         quoted = timestamp(quote.get("id"))
-    return SelfText(sent, text, quoted)
+    return SelfText(sent, text, isinstance(quote, dict), quoted)
 
 
 def utc_now() -> datetime:
@@ -145,10 +147,10 @@ class Relay:
             return
         if await asyncio.to_thread(self._store.sent_refs, message.sent_ts_ms) is not None:
             return
-        quoted = None
+        refs = None
         if message.quoted_ts_ms is not None:
-            quoted = await asyncio.to_thread(self._store.sent_refs, message.quoted_ts_ms)
-        command = parse(message.text, now=written, zone=ZONE, quoted=quoted is not None)
+            refs = await asyncio.to_thread(self._store.sent_refs, message.quoted_ts_ms)
+        command = parse(message.text, now=written, zone=ZONE, quoted=refs is not None)
         if command is None:
             return
 
@@ -162,13 +164,17 @@ class Relay:
         )
         if not claimed or stale or self._dispatch is None:
             return
-        reply = None
+        # A phone clock ahead of ours must not vouch for changes made since.
+        command = replace(command, written=min(written, now))
+        if message.quotes:
+            command = replace(command, quoted=Quoted.UNKNOWN if refs is None else Quoted.RELAY)
         try:
-            reply = await self._dispatch(command, quoted or ())
+            reply = await self._dispatch(command, refs or ())
             outcome = "done"
         except Exception as error:  # One failing command must not stop the next one.
             logger.error("A command failed: %s", type(error).__name__)
             outcome = "failed"
+            reply = Message("ack", FAILED)
         await asyncio.to_thread(self._store.finish, message.sent_ts_ms, outcome)
         if reply is not None:
             try:

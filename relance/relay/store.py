@@ -1,24 +1,31 @@
 """Record what the relay sent and which commands it has seen, without any message text."""
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 import psycopg
-from psycopg.rows import class_row
+from psycopg.rows import dict_row
 
 from relance.db.limits import LIMITS
 
 Highlight = Literal["digest", "alert", "stale", "candidates", "weekly"]
+Kind = Literal["item", "candidate"]
 
 
 @dataclass(frozen=True)
 class Ref:
     """The number behind `done 12` or `approve 5`. The two sequences are separate."""
 
-    kind: Literal["item", "candidate"]
+    kind: Kind
     number: int
+    # The opaque version a message shows. Read it in the same query as the shown text.
+    version: str | None = field(default=None, compare=False)
+
+
+def connect(database_url: str, **options: Any) -> psycopg.Connection[Any]:
+    return psycopg.connect(database_url, **LIMITS, **options)
 
 
 @dataclass(frozen=True)
@@ -66,9 +73,9 @@ def insert_outbound(connection: psycopg.Connection, kind: str, refs: Sequence[Re
     number = int(row[0])
     for ref in refs:
         connection.execute(
-            "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref) "
-            "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-            (number, ref.kind, ref.number),
+            "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref, version) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (number, ref.kind, ref.number, ref.version),
         )
     return number
 
@@ -78,7 +85,7 @@ class RelayStore:
         self._database_url = database_url
 
     def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(self._database_url, **LIMITS)
+        return connect(self._database_url)
 
     def ready(self) -> bool:
         try:
@@ -107,14 +114,14 @@ class RelayStore:
         """Return what a relay message referred to, or None if the relay did not send it."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT r.ref_type, r.ref FROM relay.outbound o "
+                "SELECT r.ref_type, r.ref, r.version FROM relay.outbound o "
                 "LEFT JOIN relay.outbound_refs r ON r.outbound_id = o.id "
                 "WHERE o.sent_ts_ms = %s ORDER BY r.ref_type, r.ref",
                 (sent_ts_ms,),
             ).fetchall()
         if not rows:
             return None
-        return tuple(Ref(kind, number) for kind, number in rows if kind is not None)
+        return tuple(Ref(*row) for row in rows if row[0] is not None)
 
     def claim(self, received_ts_ms: int, verb: str, outcome: str) -> bool:
         """Record a command once. False means this timestamp was seen before."""
@@ -165,23 +172,23 @@ class RelayStore:
             ).fetchone()
             if sent is None or sent[0] >= cap:
                 return None
-            with (
-                connection.cursor(row_factory=class_row(Item)) as items,
-                connection.cursor(row_factory=class_row(Candidate)) as candidates,
-            ):
-                draft = compose(
-                    Snapshot(
-                        tuple(
-                            items.execute("SELECT * FROM relay.open_items(%s, %s)", (since, now))
-                        ),
-                        tuple(
-                            candidates.execute("SELECT * FROM relay.pending_candidates(%s)", (now,))
-                        ),
-                        told,
-                    )
-                )
+            # Each version comes from the query that read the text, for a later quote-reply.
+            versions: dict[Ref, str] = {}
+            with connection.cursor(row_factory=dict_row) as cursor:
+                items = []
+                for row in cursor.execute("SELECT * FROM relay.open_items(%s, %s)", (since, now)):
+                    versions[Ref("item", row["ref"])] = row.pop("version")
+                    items.append(Item(**row))
+                candidates = []
+                for row in cursor.execute("SELECT * FROM relay.pending_candidates(%s)", (now,)):
+                    versions[Ref("candidate", row["ref"])] = row.pop("version")
+                    candidates.append(Candidate(**row))
+            draft = compose(Snapshot(tuple(items), tuple(candidates), told))
             keys = (() if slot is None else (slot,)) + (() if draft is None else draft.keys)
-            outbound = None if draft is None else insert_outbound(connection, kind, draft.refs)
+            outbound = None
+            if draft is not None:
+                refs = [replace(ref, version=versions.get(ref)) for ref in draft.refs]
+                outbound = insert_outbound(connection, kind, refs)
             for key in keys:
                 connection.execute(
                     "INSERT INTO relay.highlights (kind, key, outbound_id, claimed_at) "
