@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0022"
-down_revision = "0021"
+revision = "0023"
+down_revision = "0022"
 
 SIGNATURES = (
     "core.web_purge_scope(text, uuid)",
@@ -384,4 +384,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0022 needs a forward fix to preserve unfinished purges")
+    raise RuntimeError("Revision 0023 needs a forward fix to preserve unfinished purges")

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<p>This permanently removes <strong><bdi class="name">{{ page.name }}</bdi></strong> from Relance. It cannot be undone.</p>
+<p>This permanently removes <strong>{% if page.kind == "conversation" %}{{ page.whole[0].channel | channel_tag }}{% endif %}<bdi class="name">{{ page.name }}</bdi></strong> from Relance. It cannot be undone.</p>
 <h2>What goes</h2>
 <ul>
   {% if page.counts %}<li>{{ page.counts.messages }} messages, with their attachments' details and reactions</li>
@@ -11,12 +11,12 @@
 </ul>
 {% if page.whole %}
   <p>Whole conversations, including your own messages:</p>
-  <ul>{% for chat in page.whole %}<li><bdi class="name">{{ chat.title }}</bdi></li>{% endfor %}</ul>
+  <ul>{% for chat in page.whole %}<li>{{ chat.channel | channel_tag }}<bdi class="name">{{ chat.title }}</bdi></li>{% endfor %}</ul>
 {% endif %}
 {% if page.shared is none %}<p>This person's messages in other conversations go too. Listing those conversations took too long.</p>{% endif %}
 {% if page.shared or page.shared is none %}
   {% if page.shared %}<p>Only this person's messages, from conversations that stay:</p>
-  <ul>{% for chat in page.shared %}<li><bdi class="name">{{ chat.title }}</bdi>: {{ chat.messages }} {{ "message" if chat.messages == 1 else "messages" }}</li>{% endfor %}</ul>{% endif %}
+  <ul>{% for chat in page.shared %}<li>{{ chat.channel | channel_tag }}<bdi class="name">{{ chat.title }}</bdi>: {{ chat.messages }} {{ "message" if chat.messages == 1 else "messages" }}</li>{% endfor %}</ul>{% endif %}
   <p>An item or suggestion goes if any of this person's messages was used to make it, even if it is about somebody else.</p>
 {% endif %}
 {% if page.people is none %}<p>Contacts who wrote only here go too, unless one of your notes is about them. Listing them took too long.</p>{% endif %}
@@ -34,7 +34,7 @@
   <ul class="rows">
   {% for chat in page.matches %}
     <li>
-      <span><bdi class="name">{{ chat.title }}</bdi> <small>{{ chat.messages }} matching {{ "message" if chat.messages == 1 else "messages" }}</small></span>
+      <span>{{ chat.channel | channel_tag }}<bdi class="name">{{ chat.title }}</bdi> <small>{{ chat.messages }} matching {{ "message" if chat.messages == 1 else "messages" }}</small></span>
       <a href="/purge/conversation/{{ chat.id }}">Purge this conversation instead</a>
     </li>
   {% endfor %}

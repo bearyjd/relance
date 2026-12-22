@@ -964,6 +964,8 @@ def test_the_owner_sees_the_scope_and_must_confirm_exactly_that(world: World) ->
     for shown in (f"Dana {CANARY}", f"WhatsApp {CANARY}", "Example team"):
         assert shown in page
     assert "4 messages" in page and "4 items" in page
+    assert f'[WA] <bdi class="name">WhatsApp {CANARY}</bdi>' in page
+    assert '[WA] <bdi class="name">Example team' not in page
     # Robin wrote her name in his own chat. It has no link to her, so the page lists it (R4).
     assert "Robin Example" in page and "1 matching message" in page
     assert "Not every message could be checked" not in page

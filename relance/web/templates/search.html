@@ -7,7 +7,7 @@
     <select name="conversation">
       <option value="">All items and notes</option>
       {% for row in conversations %}
-        <option value="{{ row.id }}"{% if selected == row.id %} selected{% endif %}>{{ row.title }}</option>
+        <option value="{{ row.id }}"{% if selected == row.id %} selected{% endif %}>{{ row.channel | channel_tag }}{{ row.title }}</option>
       {% endfor %}
     </select>
   </label>
@@ -19,7 +19,7 @@
     <h2>Items</h2>
     <ul class="rows">
     {% for row in results.items %}
-      <li>{{ row.summary }} <a href="/conversations/{{ row.conversation_id }}">{{ row.title }}</a></li>
+      <li>{{ row.channel | channel_tag }}{{ row.summary }} <a href="/conversations/{{ row.conversation_id }}">{{ row.channel | channel_tag }}{{ row.title }}</a></li>
     {% endfor %}
     </ul>
   {% endif %}
@@ -27,7 +27,7 @@
     <h2>Notes</h2>
     <ul class="messages">
     {% for row in results.notes %}
-      <li><strong>{{ row.subject }}</strong><p>{{ row.body }}</p></li>
+      <li><strong>{{ row.channel | channel_tag }}{{ row.subject }}</strong><p>{{ row.body }}</p></li>
     {% endfor %}
     </ul>
   {% endif %}
@@ -38,7 +38,7 @@
       {% for row in results.messages %}
         <li>
           <a href="/conversations/{{ selected }}/messages/{{ row.id }}">{{ row.sent_at.strftime('%d %b %Y') }}</a>
-          <p>{{ row.excerpt }}</p>
+          <p>{{ conversations[0].channel | channel_tag }}{{ row.excerpt }}</p>
         </li>
       {% endfor %}
       </ul>

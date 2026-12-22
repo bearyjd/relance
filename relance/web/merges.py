@@ -12,6 +12,7 @@ from uuid import UUID
 
 from psycopg.rows import DictRow
 
+from relance.channels import channel_tag
 from relance.ingest.identity import ContactBook, ContactConflict, lock_contacts
 
 from .contacts import Connection
@@ -139,7 +140,8 @@ def _mark(rows: list[DictRow]) -> Mark:
     for row in rows:
         scope = row["conversation_id"]
         if scope is not None:
-            titles[scope] = readable(row["title"])
+            # An identity writes only in conversations of its own channel.
+            titles[scope] = channel_tag(row["channel"]) + readable(row["title"])
             counts[scope] = counts.get(scope, 0) + row["messages"]
     return Mark(
         first["id"].hex[-8:],

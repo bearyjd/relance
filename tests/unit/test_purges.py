@@ -122,7 +122,7 @@ class Tables:
             result.fetchall.return_value = [{"title": "Example team", "messages": 2}]
         elif "SELECT display_name" in query or "contact.display_name" in query:
             result.fetchall.return_value = [{"display_name": name} for name in self.names]
-        elif "SELECT id, title FROM" in query:
+        elif "SELECT id, title, channel FROM" in query:
             result.fetchall.return_value = self.chats
         elif "message.body_enc" in query:
             assert "chat.enabled" in query

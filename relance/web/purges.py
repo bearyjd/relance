@@ -61,7 +61,7 @@ COUNTS = """
                 OR note.contact_id = ANY(%(contacts)s))) AS notes
 """
 SHARED = """
-    SELECT chat.title, count(*) AS messages FROM ingest.messages message
+    SELECT chat.title, chat.channel, count(*) AS messages FROM ingest.messages message
       JOIN ingest.conversations chat ON chat.id = message.conversation_id
      WHERE message.author_identity_id = ANY(%(identities)s) AND chat.id <> ALL(%(chats)s)
      GROUP BY chat.id ORDER BY chat.title, chat.id
@@ -187,7 +187,7 @@ class Purges:
             "chats": scope["conversation_ids"],
         }
         whole = connection.execute(
-            "SELECT id, title, type FROM ingest.conversations WHERE id = ANY(%(chats)s) "
+            "SELECT id, title, type, channel FROM ingest.conversations WHERE id = ANY(%(chats)s) "
             "ORDER BY title, id",
             parameters,
         ).fetchall()
@@ -236,8 +236,8 @@ class Purges:
         pattern = matcher(terms)
         deadline = monotonic() + SCAN_SECONDS
         chats = connection.execute(
-            "SELECT id, title FROM ingest.conversations WHERE enabled AND id <> ALL(%(chats)s) "
-            "ORDER BY title, id",
+            "SELECT id, title, channel FROM ingest.conversations "
+            "WHERE enabled AND id <> ALL(%(chats)s) ORDER BY title, id",
             scope,
         ).fetchall()
         found: list[DictRow] = []
@@ -293,7 +293,7 @@ class Purges:
                     break
                 before = (rows[-1]["sent_ts_ms"], rows[-1]["id"])
             if count:
-                found.append({"id": chat["id"], "title": chat["title"], "messages": count})
+                found.append({**chat, "messages": count})
         return found, incomplete
 
     def request(self, connection: Connection, kind: str, target: UUID, seen: str) -> None:

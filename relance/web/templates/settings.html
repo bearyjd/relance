@@ -14,7 +14,7 @@
 <ul class="rows">
 {% for row in configured %}
   <li>
-    <div>{{ row.title }}<small>{{ 'WhatsApp · ' if row.channel == 'whatsapp' }}{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small></div>
+    <div>{{ row.channel | channel_tag }}{{ row.title }}<small>{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small></div>
     <div class="enable">
       {% if row.channel == 'whatsapp' %}<a href="/conversations/{{ row.id }}/import">Import</a>{% endif %}
       <form action="/settings/{{ row.id }}/knowledge" method="post" class="enable">
@@ -85,7 +85,7 @@
 <ul class="rows">
 {% for row in whatsapp_off %}
   <li>
-    <div>{{ row.title }}<small>Disabled</small></div>
+    <div>{{ row.channel | channel_tag }}{{ row.title }}<small>Disabled</small></div>
     <form action="/settings/{{ row.id }}/enable" method="post" class="enable">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>Knowledge

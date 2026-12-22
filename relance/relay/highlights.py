@@ -12,6 +12,8 @@ from datetime import UTC, datetime, time, timedelta
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from relance.channels import channel_tag
+
 from .store import Draft, Highlight, Item, Ref, Snapshot
 
 MAX_NAME = 40
@@ -125,9 +127,8 @@ def _item(item: Item, now: datetime, zone: ZoneInfo, origin: str) -> str:
         day = item.due_at.astimezone(zone).date()
         today = now.astimezone(zone).date()
         due = " (due today)" if day == today else f" (due {day.day} {day:%b})"
-    tag = "[WA] " if item.channel == "whatsapp" else ""
     name, summary = plain(item.name, MAX_NAME), plain(item.summary, MAX_SUMMARY)
-    return f"{item.ref}. {tag}{name}: {summary}{due}\n{origin}/i/{item.ref}"
+    return f"{item.ref}. {channel_tag(item.channel)}{name}: {summary}{due}\n{origin}/i/{item.ref}"
 
 
 def _fit(title: str, blocks: Sequence[str], total: int, more: str, room: int) -> tuple[str, int]:

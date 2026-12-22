@@ -13,6 +13,7 @@ from datetime import datetime
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
+from relance.channels import channel_tag
 from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
 
 from .commands import Command, Quoted, Verb
@@ -107,8 +108,7 @@ def label(row: DictRow) -> str:
 
 
 def person(row: DictRow) -> str:
-    tag = "[WA] " if row["channel"] == "whatsapp" else ""
-    return tag + clean(row["who"], MAX_NAME)
+    return channel_tag(row["channel"]) + clean(row["who"], MAX_NAME)
 
 
 def day(moment: datetime) -> str:
@@ -201,7 +201,7 @@ class CommandRunner:
         if row is None:
             raise Refused(f"There is no item {ref}.")
         if row.pop("changed"):
-            raise Refused(changed("Item", ref, command))
+            raise Refused(self._item_tag(connection, ref) + changed("Item", ref, command))
         state = ItemState(**row)
         now = self._clock()
         if action == Action.SNOOZE and (command.until is None or command.until <= now):
@@ -209,7 +209,8 @@ class CommandRunner:
         try:
             planned = plan_transition(state, action, now, until=command.until)
         except InvalidTransition:
-            raise Refused(f"Item {ref} is already {state.status}.") from None
+            tag = self._item_tag(connection, ref)
+            raise Refused(f"{tag}Item {ref} is already {state.status}.") from None
         connection.execute(
             "SELECT crm.relay_save_item(%s, %s)", (ref, planned.snoozed_until)
         ).fetchone()
@@ -217,6 +218,10 @@ class CommandRunner:
         until = planned.snoozed_until
         head = "Done:" if until is None else f"Snoozed until {day(until)}, {until:%H:%M} UTC:"
         return one_line(head, [shown], label)
+
+    def _item_tag(self, connection: Connection, ref: int) -> str:
+        rows = self._items(connection, ref=ref)
+        return channel_tag(rows[0]["channel"]) if rows else ""
 
     def _why(self, connection: Connection, ref: int) -> Message:
         rows = self._items(connection, ref=ref)
@@ -248,12 +253,18 @@ class CommandRunner:
         ).fetchone()
         if row is None:
             raise RuntimeError("The candidate decision returned no result")
+        found = connection.execute(
+            "SELECT knowledge.relay_candidate_channel(%s) AS channel", (ref,)
+        ).fetchone()
+        tag = channel_tag(None if found is None else found["channel"])
         if row["code"] == "changed":
-            raise Refused(changed("Candidate", ref, command))
+            raise Refused(tag + changed("Candidate", ref, command))
         if row["code"] is not None:
-            raise Refused(REFUSALS[row["code"]].format(ref=ref))
+            raise Refused(tag + REFUSALS[row["code"]].format(ref=ref))
         done = "Approved" if command.verb == Verb.APPROVE else "Rejected"
-        return Message("ack", f"{done} candidate {ref}.", (Ref("candidate", ref, row["version"]),))
+        return Message(
+            "ack", f"{done} {tag}candidate {ref}.", (Ref("candidate", ref, row["version"]),)
+        )
 
     def _open(self, connection: Connection) -> Message:
         rows = self._items(connection)
@@ -324,7 +335,7 @@ class CommandRunner:
         head = f"{clean(contact['display_name'], MAX_NAME)}{ignored}, "
         head += self._link(f"/contacts/{contact['id']}")
         head += f" {count(len(items), 'active item')}" + (":" if items else ".")
-        return one_line(head, items, lambda row: str(row["ref"]))
+        return one_line(head, items, lambda row: channel_tag(row["channel"]) + str(row["ref"]))
 
     def _ignore(self, connection: Connection, name: str) -> Message:
         """Leave one contact out of digests, or put them back. Nothing else changes."""
