@@ -407,6 +407,25 @@ def create_app(
             feedback_unavailable=corrections is not None and feedback == "unavailable",
         )
 
+    @app.get("/i/{ref}")
+    async def item_page(
+        request: Request, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+    ) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        rows = [] if item_views is None else await asyncio.to_thread(item_views.find, ref)
+        if not rows:
+            raise HTTPException(status_code=404, detail="Item unavailable")
+        return display(
+            request,
+            "items.html",
+            title=f"Item {ref}",
+            csrf=sessions.csrf(token),
+            views=VIEWS,
+            items=rows,
+        )
+
     @app.post("/items/{conversation}/{ref}")
     async def change_item(
         request: Request, conversation: UUID, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]

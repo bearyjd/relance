@@ -18,6 +18,7 @@ MAX_FRAME = 1024 * 1024
 TIMEOUT = 5
 BUFFERED_FRAMES = 16
 MAX_TEXT = 4096
+NOT_SENT = "relance-not-sent"  # Response header: Signal was never asked to send.
 NO_PARAMS = {
     "listAccounts",
     "listContacts",
@@ -30,6 +31,10 @@ NO_PARAMS = {
 
 class SignalUnavailable(RuntimeError):
     """The socket cannot be used safely or is temporarily unavailable."""
+
+
+class SignalNotReached(SignalUnavailable):
+    """The failure came before any operation was requested."""
 
 
 def request_frame(request_id: int, method: str, params: Json) -> bytes:
@@ -374,10 +379,14 @@ class SignalAdapter:
                     self._socket_path, limit=MAX_FRAME
                 )
         except (OSError, TimeoutError):
-            raise SignalUnavailable("Signal socket is unavailable") from None
+            raise SignalNotReached("Signal socket is unavailable") from None
         try:
             connection = SignalConnection(reader, writer)
-            yield connection, await connection.owner(self._owner_aci)
+            try:
+                identifiers = await connection.owner(self._owner_aci)
+            except SignalUnavailable as error:
+                raise SignalNotReached(str(error)) from None
+            yield connection, identifiers
         finally:
             writer.close()
             with suppress(OSError):

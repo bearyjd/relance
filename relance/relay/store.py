@@ -1,20 +1,83 @@
 """Record what the relay sent and which commands it has seen, without any message text."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Literal
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from typing import Any, Literal
 
 import psycopg
+from psycopg.rows import dict_row
 
 from relance.db.limits import LIMITS
+
+Highlight = Literal["digest", "alert", "stale", "candidates", "weekly"]
+Kind = Literal["item", "candidate"]
 
 
 @dataclass(frozen=True)
 class Ref:
     """The number behind `done 12` or `approve 5`. The two sequences are separate."""
 
-    kind: Literal["item", "candidate"]
+    kind: Kind
     number: int
+    # The opaque version a message shows. Read it in the same query as the shown text.
+    version: str | None = field(default=None, compare=False)
+
+
+def connect(database_url: str, **options: Any) -> psycopg.Connection[Any]:
+    return psycopg.connect(database_url, **LIMITS, **options)
+
+
+@dataclass(frozen=True)
+class Item:
+    ref: int
+    kind: str
+    channel: str
+    name: str = field(repr=False)
+    summary: str = field(repr=False)
+    due_at: datetime | None
+    vip: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class Candidate:
+    ref: int
+    name: str = field(repr=False)
+    subject: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """What a highlight may be written from. It never holds a message body."""
+
+    items: tuple[Item, ...] = ()  # Oldest first.
+    candidates: tuple[Candidate, ...] = ()
+    told: frozenset[str] = frozenset()  # Keys this kind of highlight has already covered.
+
+
+@dataclass(frozen=True)
+class Draft:
+    text: str = field(repr=False)
+    refs: tuple[Ref, ...] = ()
+    keys: tuple[str, ...] = ()  # What later highlights of this kind must not repeat.
+
+
+def insert_outbound(connection: psycopg.Connection, kind: str, refs: Sequence[Ref]) -> int:
+    row = connection.execute(
+        "INSERT INTO relay.outbound (type) VALUES (%s) RETURNING id", (kind,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("PostgreSQL returned no outbound row")
+    number = int(row[0])
+    for ref in refs:
+        connection.execute(
+            "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref, version) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (number, ref.kind, ref.number, ref.version),
+        )
+    return number
 
 
 class RelayStore:
@@ -22,7 +85,7 @@ class RelayStore:
         self._database_url = database_url
 
     def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(self._database_url, **LIMITS)
+        return connect(self._database_url)
 
     def ready(self) -> bool:
         try:
@@ -38,19 +101,7 @@ class RelayStore:
     def begin(self, kind: str, refs: Sequence[Ref]) -> int:
         """Commit the intent to send. Its timestamp stays null until Signal confirms."""
         with self._connect() as connection:
-            row = connection.execute(
-                "INSERT INTO relay.outbound (type) VALUES (%s) RETURNING id", (kind,)
-            ).fetchone()
-            if row is None:
-                raise RuntimeError("PostgreSQL returned no outbound row")
-            number = int(row[0])
-            for ref in refs:
-                connection.execute(
-                    "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref) "
-                    "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                    (number, ref.kind, ref.number),
-                )
-        return number
+            return insert_outbound(connection, kind, refs)
 
     def confirm(self, outbound: int, sent_ts_ms: int) -> None:
         with self._connect() as connection:
@@ -63,14 +114,14 @@ class RelayStore:
         """Return what a relay message referred to, or None if the relay did not send it."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT r.ref_type, r.ref FROM relay.outbound o "
+                "SELECT r.ref_type, r.ref, r.version FROM relay.outbound o "
                 "LEFT JOIN relay.outbound_refs r ON r.outbound_id = o.id "
                 "WHERE o.sent_ts_ms = %s ORDER BY r.ref_type, r.ref",
                 (sent_ts_ms,),
             ).fetchall()
         if not rows:
             return None
-        return tuple(Ref(kind, number) for kind, number in rows if kind is not None)
+        return tuple(Ref(*row) for row in rows if row[0] is not None)
 
     def claim(self, received_ts_ms: int, verb: str, outcome: str) -> bool:
         """Record a command once. False means this timestamp was seen before."""
@@ -88,3 +139,65 @@ class RelayStore:
                 "UPDATE relay.commands SET outcome = %s WHERE received_ts_ms = %s",
                 (outcome, received_ts_ms),
             )
+
+    def claim_highlight(
+        self,
+        kind: Highlight,
+        slot: str | None,
+        *,
+        now: datetime,
+        since: datetime,
+        day_start: datetime,
+        cap: int,
+        compose: Callable[[Snapshot], Draft | None],
+    ) -> tuple[int, Draft] | None:
+        """Commit the intent to send one highlight, or return None if there is none to send.
+
+        One transaction reads, decides and records under a lock, so two relays cannot send the
+        same highlight or pass the cap together.
+        """
+        with self._connect() as connection:
+            connection.execute("SELECT pg_advisory_xact_lock(72, 3)")
+            told = frozenset(
+                key
+                for (key,) in connection.execute(
+                    "SELECT key FROM relay.highlights WHERE kind = %s", (kind,)
+                )
+            )
+            if slot in told:
+                return None
+            sent = connection.execute(
+                "SELECT count(DISTINCT outbound_id) FROM relay.highlights WHERE claimed_at >= %s",
+                (day_start,),
+            ).fetchone()
+            if sent is None or sent[0] >= cap:
+                return None
+            # Each version comes from the query that read the text, for a later quote-reply.
+            versions: dict[Ref, str] = {}
+            with connection.cursor(row_factory=dict_row) as cursor:
+                items = []
+                for row in cursor.execute("SELECT * FROM relay.open_items(%s, %s)", (since, now)):
+                    versions[Ref("item", row["ref"])] = row.pop("version")
+                    items.append(Item(**row))
+                candidates = []
+                for row in cursor.execute("SELECT * FROM relay.pending_candidates(%s)", (now,)):
+                    versions[Ref("candidate", row["ref"])] = row.pop("version")
+                    candidates.append(Candidate(**row))
+            draft = compose(Snapshot(tuple(items), tuple(candidates), told))
+            keys = (() if slot is None else (slot,)) + (() if draft is None else draft.keys)
+            outbound = None
+            if draft is not None:
+                refs = [replace(ref, version=versions.get(ref)) for ref in draft.refs]
+                outbound = insert_outbound(connection, kind, refs)
+            for key in keys:
+                connection.execute(
+                    "INSERT INTO relay.highlights (kind, key, outbound_id, claimed_at) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (kind, key, outbound, now),
+                )
+        return None if draft is None or outbound is None else (outbound, draft)
+
+    def release_highlight(self, outbound: int) -> None:
+        """Forget a highlight that certainly was not sent, so that it is tried again."""
+        with self._connect() as connection:
+            connection.execute("DELETE FROM relay.highlights WHERE outbound_id = %s", (outbound,))

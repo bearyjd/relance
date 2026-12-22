@@ -313,13 +313,29 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 
 - The whole message must match (case-insensitive, 200 characters except `note`). Anything else is ignored silently.
 - Commands are read only from the self stream. Item numbers and candidate numbers are separate and never reused.
-- A quote-reply resolves through the outbound timestamp; `N` may be omitted only if that highlight had one reference.
+- A quote-reply resolves through the outbound timestamp; `N` may be omitted only if that highlight had one reference. An `N` the quoted message does not mention is refused, and so is any `N` when the relay does not recognise the quoted message, for example because Signal never confirmed it.
+- `done`, `snooze`, `approve` and `reject` apply to what the owner saw: the item or candidate as it was when the quoted message was sent, or when a typed command was written. If it, or a message behind an item, changed later, nothing happens and the reply says so. Each relay message records the version of every item and candidate it shows, read together with the text; a quote-reply needs that exact version. A typed command is compared with the time the last change was committed, not when it began. Editing a candidate's source blocks approval only, as on the web.
+- The relay has no access to tables outside its own. It calls database functions that check consent, sources and revisions; candidate decisions go through `knowledge.decide_candidate`. It cannot write the encrypted feedback that Done records on the web.
+- Every accepted command gets one line, sent like every other relay message. `open` lists numbers and names. `digest` lists the five oldest open items and those due by today. `find` searches summaries and counts matching notes, and links to message search on the web. `who` accepts part of a name.
+- `note TEXT` stores the note and its vault delivery together. `ignore CONTACT` needs the whole name of exactly one contact and only leaves that contact's items out of digests and other highlights; ingest, items, `open` and `find` are unaffected. Sending it again undoes it.
 - Replays are dropped by timestamp; commands older than 24 h are not executed.
 - Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
 - The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
-- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key.
-- Highlights carry names and summaries only. URLs are stripped from summaries. Daily cap 12, batching window 5 minutes, quiet hours hold everything.
+- `why N` returns who, when, confidence and a link, not message text. `draft N` is to be written by the worker at the relay's request, so the relay never holds the body key. Until extraction is dispatched it answers that drafts are unavailable.
+- Highlights carry names and summaries only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source.
+
+| Highlight | When (owner's time zone) | Content |
+|---|---|---|
+| Digest | 07:30 daily | everything due today, then the 5 oldest open loops |
+| Instant alert | 5 minutes after the first waiting ask | open asks under 48 h old from a VIP or with a due date, each once |
+| Stale nudge | 12:00 daily | open loops unchanged for 7 days, once per change |
+| Candidate batch | 17:00 daily | subjects of candidates not announced before, each once |
+| Weekly review | Sunday 18:00 | counts and the 10 oldest open loops |
+
+- Item lines carry the item number and link to `/i/<n>`; candidate lines carry the candidate number, with one link to the review page. `fyi` items appear in no highlight. A snoozed item counts as open again from its wake time, here and in Today.
+- `relay.highlights` holds one row per scheduled occurrence, named by its local date, and one per announced item or candidate. The row is committed with the outbound row before sending, so neither a restart nor a clock change repeats or skips an occurrence. A daily highlight missed while the relay was down goes out late the same day, and a weekly review until the next one. An occurrence with nothing to say is settled silently.
+- The cap counts highlights, not command acknowledgements, per local day. A highlight that certainly never reached Signal (the gateway was unreachable, or it answered that it had not asked Signal to send) is released and tried again; any other failure may have been a delivery, so it is not repeated. A crash between the commit and the send can therefore lose one highlight.
 - **Residual:** text you forward to Note to Self that is exactly a command will run.
 
 ## Knowledge sinks
