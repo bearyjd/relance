@@ -212,55 +212,13 @@ def _stage(
     if not sources or not subject or not body:
         raise ValueError("A knowledge proposal requires text and sources")
     ids = [source.id for source in sources]
-    cutoff = _cutoff(connection)
-    existing = connection.execute(
-        """
-        SELECT existing.id, existing.status, existing.updated_at
-          FROM knowledge.candidates existing
-         WHERE existing.conversation_id = %s AND existing.kind = %s AND NOT existing.source_redacted
-           AND (
-             (existing.status = 'rejected'
-               AND existing.decided_at > %s
-               AND ((existing.original_subject = %s AND existing.original_body = %s)
-                    OR (existing.subject = %s AND existing.body = %s)))
-             OR (existing.status IN ('pending', 'approved')
-               AND (existing.status <> 'pending'
-                    OR existing.updated_at > %s)
-               AND existing.original_subject IS NOT NULL
-               AND existing.subject = %s
-               AND existing.body = %s AND EXISTS (
-                 SELECT 1 FROM knowledge.candidate_sources link
-                  WHERE link.candidate_id = existing.id AND link.message_id = ANY(%s)
-               ))
-           )
-         ORDER BY (existing.status = 'rejected') DESC, existing.created_at, existing.id
-         LIMIT 1 FOR UPDATE OF existing
-        """,
-        (
-            conversation,
-            proposal.kind,
-            cutoff,
-            subject,
-            body,
-            subject,
-            body,
-            cutoff,
-            subject,
-            body,
-            ids,
-        ),
-    ).fetchone()
-    # The match may have waited for its row lock. Decide expiry, suppression and refresh on
-    # one cutoff taken after the lock, so a candidate that expired during the wait is treated
-    # as expired everywhere.
-    cutoff = _cutoff(connection)
+    existing, cutoff = _match(connection, conversation, proposal.kind, subject, body, ids)
     if _lapsed(connection, conversation, proposal.kind, sources, cutoff):
         return False
     if existing is not None:
         if existing["status"] != "pending":
             return False
-        if existing["updated_at"] > cutoff:
-            return _refresh(connection, existing["id"], sources, dependencies)
+        return _refresh(connection, existing["id"], sources, dependencies)
     created = connection.execute(
         """
         INSERT INTO knowledge.candidates
@@ -281,6 +239,74 @@ def _stage(
         (candidate,),
     )
     return True
+
+
+MATCH_ATTEMPTS = 3
+
+
+def _eligible(row: DictRow, cutoff: datetime) -> bool:
+    if row["status"] == "rejected":
+        return bool(row["decided_at"] is not None and row["decided_at"] > cutoff)
+    return bool(row["status"] != "pending" or row["updated_at"] > cutoff)
+
+
+def _match(
+    connection: Connection,
+    conversation: UUID,
+    kind: str,
+    subject: str,
+    body: str,
+    ids: list[UUID],
+) -> tuple[DictRow | None, datetime]:
+    """Lock the matching candidate and return it with a cutoff taken after the lock.
+
+    Matching may wait for a row lock. If the locked row aged out during the wait, match again
+    with the later cutoff, so rejection precedence and live duplicates are both rechecked.
+    """
+    cutoff = _cutoff(connection)
+    for _ in range(MATCH_ATTEMPTS):
+        existing = connection.execute(
+            """
+            SELECT existing.id, existing.status, existing.updated_at, existing.decided_at
+              FROM knowledge.candidates existing
+             WHERE existing.conversation_id = %s AND existing.kind = %s
+               AND NOT existing.source_redacted
+               AND (
+                 (existing.status = 'rejected'
+                   AND existing.decided_at > %s
+                   AND ((existing.original_subject = %s AND existing.original_body = %s)
+                        OR (existing.subject = %s AND existing.body = %s)))
+                 OR (existing.status IN ('pending', 'approved')
+                   AND (existing.status <> 'pending'
+                        OR existing.updated_at > %s)
+                   AND existing.original_subject IS NOT NULL
+                   AND existing.subject = %s
+                   AND existing.body = %s AND EXISTS (
+                     SELECT 1 FROM knowledge.candidate_sources link
+                      WHERE link.candidate_id = existing.id AND link.message_id = ANY(%s)
+                   ))
+               )
+             ORDER BY (existing.status = 'rejected') DESC, existing.created_at, existing.id
+             LIMIT 1 FOR UPDATE OF existing
+            """,
+            (
+                conversation,
+                kind,
+                cutoff,
+                subject,
+                body,
+                subject,
+                body,
+                cutoff,
+                subject,
+                body,
+                ids,
+            ),
+        ).fetchone()
+        cutoff = _cutoff(connection)
+        if existing is None or _eligible(existing, cutoff):
+            return existing, cutoff
+    raise RuntimeError("Knowledge candidates kept expiring during matching")
 
 
 def _cutoff(connection: Connection) -> datetime:

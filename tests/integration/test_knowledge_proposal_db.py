@@ -185,14 +185,16 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
             with psycopg.connect(url) as connection:
                 # Ordinary staging records the digest of the cited quote revision.
                 recorded = connection.execute(
-                    "SELECT bool_and(offer.quote_digest = knowledge.quote_digest("
+                    "SELECT count(*), count(*) FILTER (WHERE offer.quote_digest IS NOT NULL "
+                    "AND offer.quote_digest = knowledge.quote_digest("
                     "message.quote_author_key, message.quote_ts_ms)) "
                     "FROM knowledge.candidate_offers offer "
+                    "JOIN knowledge.candidates candidate ON candidate.id = offer.candidate_id "
                     "JOIN ingest.messages message ON message.id = offer.message_id "
-                    "WHERE offer.message_id = %s",
-                    (stale,),
+                    "WHERE offer.message_id = %s AND candidate.conversation_id = %s",
+                    (stale, scope),
                 ).fetchone()
-                assert recorded == (True,)
+                assert recorded is not None and recorded[0] > 0 and recorded[0] == recorded[1]
                 connection.execute(
                     "UPDATE ingest.messages SET quote_ts_ms = 1 WHERE id = %s", (stale,)
                 )
