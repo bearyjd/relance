@@ -2,7 +2,7 @@ import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 from uuid import UUID, uuid4
 
 import httpx2
@@ -16,6 +16,7 @@ from relance.ingest import matrix, matrix_store
 from relance.ingest.matrix_events import Edit, Message, Redaction, parse
 from relance.ingest.matrix_store import MatrixStore, Room, author_value
 from relance.ingest.store import IngestStore
+from relance.web import browser
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
 from scripts.matrix_simulator import DANA, ORIGIN, OWNER_USER, Homeserver
@@ -216,7 +217,7 @@ def test_gaps_are_read_as_far_as_is_useful(
     monkeypatch.setattr(matrix, "MAX_PAGES", 2)
     cut = FakeStore(True, "s1")
     read(filled(12), cut)
-    assert len(cut.applied) == 6 and "cut short" in caplog.text
+    assert len(cut.applied) == 6 and "bridge_history_cut_short" in caplog.text
 
 
 def test_an_unusable_history_token_ends_the_gap() -> None:
@@ -423,6 +424,98 @@ def test_writes_follow_consent_and_authorship(monkeypatch: pytest.MonkeyPatch) -
     database.answers["message"] = [stored | {"erased_at": datetime.now(UTC)}]
     store.apply(ROOM, [Redaction("$one")], {})
     assert database.wrote("UPDATE ingest.messages SET body_enc = NULL") == 1
+
+
+def test_a_long_catch_up_is_written_in_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    database = Database(room=configured())
+    store = store_on(database, monkeypatch)
+    events = [
+        Message(f"$event{n}", DANA, 1000 + n, "text", "hello")
+        for n in range(matrix_store.BATCH + 1)
+    ]
+    store.apply(ROOM, events, {})
+    assert database.wrote("SELECT id, enabled, enabled_at") == 2
+    assert database.wrote("INSERT INTO ingest.messages") == matrix_store.BATCH + 1
+
+    # Disabled between two batches: what is left is not stored.
+    database = Database(room=configured())
+    store = store_on(database, monkeypatch)
+    apply_batch = store._apply_batch
+
+    def disable_after(*args: Any) -> None:
+        apply_batch(*args)
+        database.answers["room"] = configured(enabled=False)
+
+    monkeypatch.setattr(store, "_apply_batch", disable_after)
+    store.apply(ROOM, events, {})
+    assert database.wrote("INSERT INTO ingest.messages") == matrix_store.BATCH
+
+
+@pytest.mark.parametrize("flag", [None, "true"])
+def test_ingest_from_env_starts_the_adapter_only_with_the_flag(
+    flag: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = MagicMock()
+
+    async def follow_rooms(reader: matrix.MatrixReader, store: MatrixStore) -> None:
+        started(store.own)
+
+    deployed(tmp_path, monkeypatch, flag)
+    monkeypatch.setattr(ingest_app, "follow", AsyncMock())
+    monkeypatch.setattr(ingest_app, "follow_rooms", follow_rooms)
+    with TestClient(ingest_app.from_env()):
+        pass
+    assert started.call_args_list == ([call(frozenset(OWN))] if flag else [])
+
+
+@pytest.mark.parametrize("flag", [None, "true"])
+def test_web_from_env_serves_the_bridge_form_only_with_the_flag(
+    flag: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deployed(tmp_path, monkeypatch, flag)
+    sessions = MagicMock()
+    sessions.return_value.active.return_value = True
+    sessions.return_value.csrf.return_value = "fixture-csrf"
+    sessions.return_value.authorized_write.side_effect = lambda token, operation: operation(
+        MagicMock()
+    )
+    enable = MagicMock()
+    monkeypatch.setattr(browser, "Sessions", sessions)
+    monkeypatch.setattr(IngestStore, "enable_bridged", enable)
+    client = TestClient(browser.from_env(), base_url="https://testserver", follow_redirects=False)
+    client.cookies.set(SESSION, "token")
+    fields = {"csrf": "fixture-csrf", "room": ROOM, "title": "t", "kind": "direct"}
+    response = client.post("/settings/bridge", data=fields | {"knowledge": "no"})
+    assert response.status_code == (303 if flag else 404)
+    assert enable.call_count == (1 if flag else 0)
+
+
+def deployed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None) -> None:
+    """The environment compose.bridge.yaml gives the services, with or without the flag."""
+    key, secret = tmp_path / "field.key", tmp_path / "secret"
+    key.write_bytes(bytes(range(32)))
+    key.chmod(0o600)
+    secret.write_text("fixture-token\n")
+    for name, value in {
+        "DATABASE_URL": "unused",
+        "RELANCE_FIELD_KEY_FILE": str(key),
+        "RELANCE_SIGNAL_OWNER_ACI": str(UUID(int=1)),
+        "RELANCE_INGEST_READ_TOKEN_FILE": str(secret),
+        "RELANCE_GATEWAY_ORIGIN": "http://gateway.invalid",
+        "RELANCE_GATEWAY_INGEST_TOKEN_FILE": str(secret),
+        "RELANCE_WEB_PASSWORD_FILE": str(secret),
+        "RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE": str(secret),
+        "RELANCE_WEB_HOSTS": "testserver",
+        "RELANCE_MATRIX_ORIGIN": ORIGIN,
+        "RELANCE_MATRIX_TOKEN_FILE": str(secret),
+        "RELANCE_MATRIX_SELF": OWNER_USER,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("RELANCE_LABELLING", raising=False)
+    if flag is None:
+        monkeypatch.delenv("RELANCE_MATRIX_BRIDGE", raising=False)
+    else:
+        monkeypatch.setenv("RELANCE_MATRIX_BRIDGE", flag)
 
 
 def test_the_web_form_exists_only_with_the_flag() -> None:

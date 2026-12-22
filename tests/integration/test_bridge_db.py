@@ -4,8 +4,11 @@ import asyncio
 import logging
 import os
 import secrets
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -20,7 +23,7 @@ from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
 from relance.ingest.matrix import MatrixReader, sync_once
-from relance.ingest.matrix_store import MatrixStore
+from relance.ingest.matrix_store import BATCH, MatrixStore
 from relance.ingest.store import IngestStore
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
@@ -265,6 +268,61 @@ def test_a_gap_in_a_busy_room_is_filled_including_deletions(deployment: Deployme
         server.message(ROOM, DANA, f"line {index}", now + 1 + index)
     deployment.read()
     assert deployment.texts(conversation) == [None] + [f"line {index}" for index in range(1, 8)]
+
+
+def blocked_behind(url: str, work: Callable[[], object]) -> Future[object]:
+    """Start `work` and wait until PostgreSQL has it waiting on a lock."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    running = pool.submit(work)
+    pool.shutdown(wait=False)
+    with psycopg.connect(url, autocommit=True) as admin:
+        for _ in range(400):
+            if admin.execute("SELECT 1 FROM pg_locks WHERE NOT granted").fetchone():
+                return running
+            time.sleep(0.01)
+    raise AssertionError("nothing waited for a lock")
+
+
+@pytest.mark.parametrize("writer", ["signal", "disable"])
+def test_a_long_catch_up_lets_other_writers_in(
+    writer: str, deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, now = deployment.server, now_ms()
+    conversation = deployment.enable()
+    total = 4 * BATCH
+    for index in range(total):
+        server.message(ROOM, DANA, f"line {index}", now + index)
+    sender = "00000000-0000-4000-8000-000000000002"
+    signal = deployment.web.enable(sender, "direct", "Signal chat")
+    envelope = {
+        "sourceUuid": sender,
+        "timestamp": now,
+        "dataMessage": {"timestamp": now, "message": "meanwhile"},
+    }
+    works: dict[str, Callable[[], object]] = {
+        "signal": lambda: deployment.store.ingest(envelope),
+        "disable": lambda: deployment.web.disable(conversation),
+    }
+    started: list[Future[object]] = []
+    add = deployment.store._add
+
+    def add_then_compete(*args: Any) -> None:
+        add(*args)
+        if not started:  # the catch-up now holds both locks
+            started.append(blocked_behind(deployment.url, works[writer]))
+
+    monkeypatch.setattr(deployment.store, "_add", add_then_compete)
+    deployment.read()
+    assert started[0].result(timeout=10)
+
+    order = [
+        row[0] for row in deployment.rows("SELECT conversation_id FROM ingest.events ORDER BY seq")
+    ]
+    if writer == "signal":
+        # It got in after the first batch, not after the whole catch-up.
+        assert order.index(signal) == BATCH and len(order) == total + 1
+    else:
+        assert order == [conversation] * BATCH  # nothing was stored once it was disabled
 
 
 def test_web_route_and_export_import(deployment: Deployment) -> None:

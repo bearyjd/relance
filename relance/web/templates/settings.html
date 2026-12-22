@@ -28,6 +28,19 @@
 {% endfor %}
 </ul>
 {% else %}<p>No conversations enabled.</p>{% endif %}
+{% if waiting is not none %}
+<h2>Waiting for extraction</h2>
+<p>Extraction is turned off, so queued messages are kept and nothing is sent to a provider.</p>
+{% if waiting %}
+<ul class="rows">
+{% for row in waiting %}
+  <li>
+    <div>{{ row.title }}<small>{{ 'Failed, waiting to retry' if row.backlog.failed else 'Queued' }} · {{ row.backlog.messages }} {{ 'message' if row.backlog.messages == 1 else 'messages' }}{% if row.backlog.failed %}, {{ row.backlog.failed }} failed{% endif %}</small></div>
+  </li>
+{% endfor %}
+</ul>
+{% else %}<p>Nothing is queued.</p>{% endif %}
+{% endif %}
 <h2>Available in Signal</h2>
 <p>Enabling a conversation stores its messages and associated contact information.</p>
 {% if discovery_unavailable %}<p role="status">Signal is unavailable. You can still disable existing conversations.</p>

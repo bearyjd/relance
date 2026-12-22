@@ -25,6 +25,15 @@ services:
       POSTGRES_DB: relance
     volumes: [pgdata:/var/lib/postgresql/data]
     networks: [database]
+    # PostgreSQL quotes rows and statements in its errors. Keep those out of its log.
+    command:
+      - postgres
+      - -c
+      - log_min_messages=log
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_error_verbosity=terse
     security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "relance"]

@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -230,6 +230,10 @@ def classify(
     }
 
 
+# Whether the receive subscription is open. "unknown" while nothing is asking to receive.
+LINK_STATES = ("up", "down", "unknown")
+
+
 class SignalConnection:
     """One sequential JSON-RPC client. A receive stream owns its socket."""
 
@@ -333,11 +337,14 @@ class SignalConnection:
                     )
         return rows
 
-    async def subscribe(self, identifiers: set[str]) -> AsyncGenerator[Json, None]:
+    async def subscribe(
+        self, identifiers: set[str], opened: Callable[[], None] = lambda: None
+    ) -> AsyncGenerator[Json, None]:
         subscription = await self._call("subscribeReceive")
         if type(subscription) is not int or subscription < 0:
             raise SignalUnavailable("Invalid Signal subscription")
         try:
+            opened()
             while True:
                 frame = self._buffered.popleft() if self._buffered else await self._read()
                 params = object_or_empty(frame.get("params"))
@@ -370,6 +377,7 @@ class SignalAdapter:
         self._socket_path = socket_path
         self._owner_aci = str(owner_aci)
         self._notify_self = notify_self
+        self.link = "unknown"
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[tuple[SignalConnection, set[str]]]:
@@ -406,9 +414,20 @@ class SignalAdapter:
             return await connection.list_conversations()
 
     async def events(self) -> AsyncGenerator[tuple[Stream, Json], None]:
-        async with self._connect() as (connection, identifiers):
-            async with aclosing(connection.subscribe(identifiers)) as events:
-                async for event in events:
-                    classified = classify(event, self._owner_aci, identifiers)
-                    if classified is not None:
-                        yield classified
+        try:
+            async with self._connect() as (connection, identifiers):
+                subscription = connection.subscribe(identifiers, self._opened)
+                async with aclosing(subscription) as events:
+                    async for event in events:
+                        classified = classify(event, self._owner_aci, identifiers)
+                        if classified is not None:
+                            yield classified
+        except (SignalUnavailable, TimeoutError):
+            self.link = "down"
+            raise
+        finally:
+            if self.link == "up":
+                self.link = "unknown"
+
+    def _opened(self) -> None:
+        self.link = "up"

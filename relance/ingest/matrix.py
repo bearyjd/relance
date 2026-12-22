@@ -15,6 +15,7 @@ import httpx2
 import psycopg
 
 from relance.json_wire import decode_wire
+from relance.logs import log_event
 
 from .matrix_events import USER_ID, Event, identifier, mapping, parse
 from .matrix_store import MatrixStore, Room
@@ -173,7 +174,7 @@ async def _timeline(
         if since is None and type(stamp) is int and stamp < room.since_ms:
             break
     else:
-        LOGGER.warning("Matrix history was cut short. Some messages or deletions were not read")
+        log_event(LOGGER, logging.WARNING, "bridge_history_cut_short")
     return older[::-1] + events
 
 
@@ -210,10 +211,10 @@ async def follow_rooms(reader: MatrixReader, store: MatrixStore) -> None:
                 await sync_once(reader, store)
             except (BridgeUnavailable, httpx2.HTTPError, psycopg.Error) as error:
                 # The class only: these errors can carry addresses, room IDs or message text.
-                LOGGER.warning("Matrix bridge read failed: %s", type(error).__name__)
+                log_event(LOGGER, logging.WARNING, "bridge_read_failed", error=type(error))
                 pause = RETRY_SECONDS
             except Exception as error:
-                LOGGER.error("Matrix bridge failed: %s", type(error).__name__)
+                log_event(LOGGER, logging.ERROR, "bridge_failed", error=type(error))
                 pause = RETRY_SECONDS
             await asyncio.sleep(pause)
     finally:

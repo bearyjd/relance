@@ -101,6 +101,21 @@ success. Its status is `degraded` while a job is failing, or when a job has had 
 interval plus 5 minutes, which also covers one that hangs. The worker's database role cannot insert
 items, candidates or notes, and the process holds only its database password and the ingest read token.
 
+### Observability
+
+`relance.serve` installs one log formatter before any application code runs. A line holds a known
+event name, checked values (job name, row ID, delay), and for an exception its class and the deepest
+Relance source line. It never formats a record's message or arguments, so a library or an exception
+cannot put a body, name or number in the log. PostgreSQL is set to leave rows and statements out of
+its own log.
+
+`/metrics` gives counts and states in the Prometheus text format, with labels only from closed sets
+(job, state, task). Ingest, the gateway, the worker, the relay and the vault serve it on their
+internal networks; the web service, the only published port, does not. A failed segment is a
+conversation with queued messages for which a provider attempt has failed. Settings lists queued and
+failed segments of enabled conversations; the web role reads only the conversation and attempt count
+of that queue.
+
 ## Q1. Signal access
 
 **Recommendation:** signal-cli linked device, JSON-RPC over a unix socket, pinned version, run with `--ignore-attachments --ignore-stories --ignore-avatars --ignore-stickers --receive-mode=manual`.
@@ -249,6 +264,8 @@ in-process simulator.
   redacting an edit erases the whole message. Quoted text in replies is dropped.
 - **Gaps.** A room that was too busy for one `/sync` is paged back to the last position, at most
   10,000 events. Beyond that, messages and deletions are lost and a warning is logged.
+- **Short transactions.** Events are written 50 to a transaction, so a long catch-up does not hold up
+  Signal ingest, and disabling the room stops it between two batches.
 - **Not read:** encrypted rooms, reactions, polls, membership changes. A bridge user is one identity
   across rooms; only a digest of its ID, which holds a phone number, is stored.
 - **A bridged room takes no export import,** which would store everything twice.

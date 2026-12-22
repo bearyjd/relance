@@ -14,6 +14,10 @@ from relance.db.fields import FieldProtector
 from .matrix_events import Edit, Event, Message, Redaction
 from .store import EPOCH, IngestStore, append_event
 
+# The first event written takes the lock every ingest writer needs, until commit. Signal ingest
+# gives up after 5 s and does not get its message again, so a catch-up must not hold it for long.
+BATCH = 50
+
 
 @dataclass(frozen=True)
 class Room:
@@ -88,9 +92,14 @@ class MatrixStore(IngestStore):
             )
 
     def apply(self, room_id: str, events: Sequence[Event], names: Mapping[str, str]) -> None:
-        """Apply one room's events in order, in one transaction. Replaying them changes nothing."""
+        """Apply one room's events in order, a batch per transaction. Replaying changes nothing."""
+        for start in range(0, len(events), BATCH):
+            self._apply_batch(room_id, events[start : start + BATCH], names)
+
+    def _apply_batch(self, room_id: str, events: Sequence[Event], names: Mapping[str, str]) -> None:
         with self._connect() as connection:
-            # Held to commit: consent cannot be withdrawn while these are written.
+            # Held to commit: consent cannot be withdrawn while these are written. It is read
+            # again for every batch, so disabling a room stops a long catch-up.
             row = connection.execute(
                 "SELECT id, enabled, enabled_at FROM ingest.conversations "
                 "WHERE channel = 'whatsapp' AND external_id = %s FOR UPDATE",

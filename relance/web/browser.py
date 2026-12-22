@@ -31,6 +31,7 @@ from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
+from relance.extraction.queue import ExtractionQueue
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.identity import ContactBook, ContactConflict
 from relance.ingest.store import IngestStore
@@ -57,6 +58,7 @@ from relance.knowledge.candidates import (
     CandidateText,
     InvalidDecision,
 )
+from relance.logs import log_event
 
 from .auth import DEVICE_LIFETIME, LIFETIME, InactiveSession, Sessions
 from .contacts import Connection, Contacts, ContactUnavailable
@@ -81,6 +83,7 @@ from .merges import Merges
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 from .uploads import Upload, Uploads, multipart
 
+logger = logging.getLogger(__name__)
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
 LOGIN_CSRF = "__Host-relance-login"
@@ -182,6 +185,7 @@ def create_app(
     labelling: Labelling | None = None,
     merges: Merges | None = None,
     bridge: bool = False,
+    queue: ExtractionQueue | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -190,12 +194,8 @@ def create_app(
         while True:
             try:
                 await asyncio.to_thread(store.reconcile)
-            except LabelFileError as error:  # fixed messages: no paths or message text
-                logging.getLogger(__name__).warning(
-                    "Could not re-check the labelled set: %s", error
-                )
-            except Exception:  # the loop must survive; details may carry private text
-                logging.getLogger(__name__).warning("Could not re-check the labelled set")
+            except Exception as error:  # the loop must survive; details may carry private text
+                log_event(logger, logging.WARNING, "label_recheck_failed", error=type(error))
             await asyncio.sleep(RECONCILE_SECONDS)
 
     @asynccontextmanager
@@ -227,7 +227,8 @@ def create_app(
     ) -> Response:
         try:
             response = await call_next(request)
-        except (psycopg.Error, InvalidProtectedField, LabelFileError):
+        except (psycopg.Error, InvalidProtectedField, LabelFileError) as error:
+            log_event(logger, logging.WARNING, "storage_unavailable", error=type(error))
             response = Response("Relance storage unavailable", status_code=503)
         except InactiveSession:
             response = Response("Sign in first", status_code=401)
@@ -929,6 +930,14 @@ def create_app(
         except (httpx2.HTTPError, ValueError):
             unavailable = True
         enabled = {row["external_id"] for row in configured if row["enabled"]}
+        waiting: list[Json] | None = None
+        if queue is not None:
+            backlog = {row.conversation_id: row for row in await asyncio.to_thread(queue.backlog)}
+            waiting = [
+                {"title": row["title"], "backlog": backlog[row["id"]]}
+                for row in configured
+                if row["enabled"] and row["id"] in backlog
+            ]
         return display(
             request,
             "settings.html",
@@ -941,6 +950,7 @@ def create_app(
             available=[row for row in available if row["id"] not in enabled],
             discovery_unavailable=unavailable,
             bridge_enabled=bridge,
+            waiting=waiting,
         )
 
     @app.post("/settings/enable")
@@ -1239,6 +1249,7 @@ def from_env() -> FastAPI:
         candidates=CandidateStore(database),
         protector=protector,
         bridge=os.environ.get("RELANCE_MATRIX_BRIDGE") == "true",
+        queue=ExtractionQueue(database),
         # Off unless the owner asks for it. The file goes under this checkout's data/eval/.
         labelling=Labelling(database, protector, LabelFile(ROOT.resolve().parents[1]))
         if os.environ.get("RELANCE_LABELLING") == "true"
