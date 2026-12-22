@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -13,12 +13,13 @@ import pytest
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Scope
 
-from relance.relay.gateway.app import MAX_BODY, GatewayTokens, create_app, from_env
+from relance.relay.gateway.app import MAX_BODY, MAX_HELD, GatewayTokens, create_app, from_env
 from relance.relay.gateway.signal import (
     Json,
     SignalAdapter,
     SignalConnection,
     SignalUnavailable,
+    Stream,
     classify,
 )
 
@@ -345,6 +346,43 @@ def test_idle_disconnect_releases_stream(tmp_path: Path, kind: str) -> None:
             assert started.is_set()
 
     asyncio.run(run())
+
+
+def test_self_messages_wait_for_the_relay(caplog: pytest.LogCaptureFixture) -> None:
+    backlog = [f"Private synthetic {number}" for number in range(MAX_HELD + 2)]
+    batches = iter([backlog, ["Example last"], []])
+
+    class Backlog(SignalAdapter):
+        async def events(self) -> AsyncGenerator[tuple[Stream, Json], None]:
+            for text in next(batches):
+                yield "self", {"text": text}
+
+    async def run() -> None:
+        app = create_app(Backlog(Path("unused"), OWNER), TOKENS)
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://gateway"
+        ) as client:
+
+            async def read_self() -> list[str]:
+                stream = asyncio.create_task(
+                    client.get("/events/self", headers=authorization(TOKENS.self_stream))
+                )
+                await asyncio.sleep(0.05)
+                assert not stream.done()  # It stays open until an ingest stream ends.
+                await client.get("/events/ingest", headers=authorization(TOKENS.ingest))
+                response = await asyncio.wait_for(stream, 1)
+                return [json.loads(row)["text"] for row in response.text.splitlines()]
+
+            # Signal hands over its backlog while no relay is attached.
+            await client.get("/events/ingest", headers=authorization(TOKENS.ingest))
+            assert await read_self() == [*backlog[2:], "Example last"]
+            assert await read_self() == []
+
+    asyncio.run(run())
+    assert [record.name for record in caplog.records if record.levelname == "WARNING"] == [
+        "relance.relay.gateway.app"
+    ] * 2
+    assert "Private synthetic" not in caplog.text
 
 
 def test_classifier_uses_protocol_identity() -> None:

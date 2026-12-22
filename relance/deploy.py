@@ -25,6 +25,7 @@ APPS = {
     "web": "relance.web.browser:from_env",
     "ingest": "relance.ingest.app:from_env",
     "gateway": "relance.relay.gateway.app:from_env",
+    "relay": "relance.relay.app:from_env",
 }
 
 
@@ -79,6 +80,7 @@ def initialize() -> None:
         "ingest-read",
         "web-db",
         "ingest-db",
+        "relay-db",
     ):
         install_secret(name, secrets.token_hex(32).encode())
     if not secret("web-password").exists() or web_hash:
@@ -135,6 +137,13 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
     "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
     "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
+    # The relay sees its own records only: no message, item, candidate or note.
+    "GRANT USAGE ON SCHEMA core, relay TO relance_relay",
+    "GRANT SELECT ON core.compose_deployment TO relance_relay",
+    "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
+    "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",
+    "GRANT SELECT, INSERT (received_ts_ms, verb, outcome), UPDATE (outcome) "
+    "ON relay.commands TO relance_relay",
 )
 
 
@@ -149,8 +158,13 @@ def deployment_binding() -> dict[str, str]:
     return {"mode": mode, "owner": owner, "field_key_sha256": hashlib.sha256(key).hexdigest()}
 
 
-def check_binding(url: str) -> None:
-    expected = deployment_binding()
+def check_binding(url: str, *, keyed: bool = True) -> None:
+    """Refuse another deployment's database. A service without the field key skips only the key."""
+    if keyed:
+        expected = deployment_binding()
+    else:
+        mode, owner = deployment()
+        expected = {"mode": mode, "owner": owner}
     engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"), hide_parameters=True)
     try:
         with engine.connect() as connection:
@@ -159,6 +173,8 @@ def check_binding(url: str) -> None:
         raise RuntimeError("PostgreSQL deployment binding is unavailable") from None
     finally:
         engine.dispose()
+    if not keyed and isinstance(saved, dict):
+        saved = {name: value for name, value in saved.items() if name != "field_key_sha256"}
     if saved != expected:
         raise ValueError("Database mode, owner or field key does not match its deployment")
 
@@ -193,7 +209,7 @@ def provision(url: str) -> None:
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
         )
-        for service in ("web", "ingest"):
+        for service in ("web", "ingest", "relay"):
             role = f"relance_{service}"
             elevated = connection.execute(
                 text(
@@ -237,13 +253,13 @@ def main(service: str) -> None:
     if service == "initialize":
         initialize()
         return
-    if service in {"web", "ingest", "migrate"}:
+    if service in {"web", "ingest", "relay", "migrate"}:
         os.environ["DATABASE_URL"] = database_url(service)
     if service == "migrate":
         provision(os.environ["DATABASE_URL"])
         return
-    if service in {"web", "ingest"}:
-        check_binding(os.environ["DATABASE_URL"])
+    if service in {"web", "ingest", "relay"}:
+        check_binding(os.environ["DATABASE_URL"], keyed=service != "relay")
     os.execv(  # noqa: S606 - fixed application entrypoint; no shell
         sys.executable,
         [

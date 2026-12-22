@@ -168,8 +168,8 @@ account can trigger a silence alert. Database downtime closes the ingest
 subscription and the follower reconnects after PostgreSQL recovers.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
-The Compose migration service keeps the database bootstrap credential. Web and
-ingest use separate generated database users. The first provisioning
+The Compose migration service keeps the database bootstrap credential. Web,
+ingest and the relay use separate generated database users. The relay has no field key. The first provisioning
 transaction binds the database to its deployment mode, owner ACI, and field
 key. Preserve the `field` volume together with the database backup. A database
 with a missing or different field key must recover its matching key before

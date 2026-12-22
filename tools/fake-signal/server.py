@@ -7,7 +7,9 @@ import os
 import signal
 import socket
 import stat
+from collections.abc import Iterator
 from contextlib import suppress
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +25,19 @@ class RpcError(Exception):
 
 
 class Connection:
-    def __init__(self, writer: asyncio.StreamWriter, mode: str) -> None:
+    def __init__(
+        self,
+        writer: asyncio.StreamWriter,
+        mode: str,
+        peers: set["Connection"],
+        timestamps: Iterator[int],
+    ) -> None:
         self.writer = writer
         self.mode = mode
         self.subscriptions: dict[int, asyncio.Task[None]] = {}
         self.next_subscription = 0
-        self.next_timestamp = START + 1000
+        self.peers = peers
+        self.timestamps = timestamps
 
     async def write(self, **fields: Any) -> None:
         self.writer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
@@ -125,29 +134,28 @@ class Connection:
             or not isinstance(params.get("message"), str)
         ):
             raise RpcError(-32602, "Expected synthetic self-addressed send")
-        timestamp = self.next_timestamp
-        self.next_timestamp += 1
+        timestamp = next(self.timestamps)
         message = data(timestamp, message=params["message"])
         payload = (
             {"dataMessage": message}
             if params.get("notifySelf")
             else {"syncMessage": {"sentMessage": sent(SELF, **message)}}
         )
-        for subscription in self.subscriptions:
-            await self.receive(
-                subscription,
-                {
-                    "account": SELF,
-                    "envelope": {
-                        "source": SELF,
-                        "sourceUuid": SELF,
-                        "sourceNumber": None,
-                        "sourceDevice": 1,
-                        "timestamp": timestamp,
-                        **payload,
-                    },
-                },
-            )
+        echo = {
+            "account": SELF,
+            "envelope": {
+                "source": SELF,
+                "sourceUuid": SELF,
+                "sourceNumber": None,
+                "sourceDevice": 1,
+                "timestamp": timestamp,
+                **payload,
+            },
+        }
+        for peer in tuple(self.peers):
+            for subscription in tuple(peer.subscriptions):
+                with suppress(ConnectionError):
+                    await peer.receive(subscription, echo)
         return {
             "timestamp": timestamp,
             "results": [
@@ -195,15 +203,19 @@ class Connection:
 
 async def serve(socket_path: Path, mode: str) -> None:
     clients: set[asyncio.Task[None]] = set()
+    peers: set[Connection] = set()
+    timestamps = count(START + 1000)
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        connection = Connection(writer, mode)
+        connection = Connection(writer, mode, peers, timestamps)
+        peers.add(connection)
         try:
             while line := await reader.readline():
                 await connection.handle(line)
         except (ConnectionError, ValueError):
             return
         finally:
+            peers.discard(connection)
             await connection.close()
 
     def connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
