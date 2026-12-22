@@ -51,8 +51,12 @@ class Known:
     # that were their new input. A visible message may still be waiting for its own pass.
     seen: frozenset[UUID] = field(repr=False)
     extracted: frozenset[UUID] = field(repr=False)
-    # Cited messages whose text changed since the summary was written.
+    # Cited messages whose text changed since this item last took it into account.
     edited: frozenset[UUID] = field(repr=False)
+    # The citations the summary was written from, and who wrote them (None for the owner).
+    # A merge adds a citation without changing the summary.
+    origin: frozenset[UUID] = field(repr=False)
+    authors: frozenset[str | None] = field(repr=False)
 
     @property
     def active(self) -> bool:
@@ -155,8 +159,21 @@ def _load(connection: Connection, window: Window) -> list[Known]:
                        JOIN crm.item_sources cited ON cited.item_id = original.item_id
                         AND cited.message_id = original.message_id
                        JOIN ingest.messages source ON source.id = original.message_id
+                       LEFT JOIN crm.item_extracted_sources handled
+                         ON handled.item_id = original.item_id
+                        AND handled.message_id = original.message_id
                       WHERE original.item_id = item.id
-                        AND source.edited_at IS DISTINCT FROM original.edited_at) AS edited
+                        AND source.edited_at IS DISTINCT FROM original.edited_at
+                        AND (cited.origin OR handled.message_id IS NULL
+                             OR source.edited_at IS DISTINCT FROM handled.edited_at)) AS edited,
+               ARRAY(SELECT message_id FROM crm.item_sources
+                      WHERE item_id = item.id AND origin) AS origin,
+               -- An empty string marks a missing message, which matches nobody.
+               ARRAY(SELECT CASE WHEN source.id IS NULL THEN ''
+                                 WHEN NOT source.from_me THEN source.author_key END
+                       FROM crm.item_sources cited
+                       LEFT JOIN ingest.messages source ON source.id = cited.message_id
+                      WHERE cited.item_id = item.id AND cited.origin) AS authors
           FROM crm.items item
          WHERE item.conversation_id = %s
            AND (item.status IN ('open', 'snoozed') OR item.ref = ANY(%s) OR EXISTS (
@@ -192,6 +209,8 @@ def _load(connection: Connection, window: Window) -> list[Known]:
             frozenset(row["seen"]),
             frozenset(row["extracted"]),
             frozenset(row["edited"]),
+            frozenset(row["origin"]),
+            frozenset(row["authors"]),
         )
         for row in rows
     ]
@@ -209,7 +228,7 @@ def _lineage(
         item = by_ref.get(window.references[entry["ref"]])
         if (
             item is None
-            or item.redacted
+            or not item.active
             or (item.kind, item.summary, item.identity)
             != (entry["kind"], entry["summary"], window.participants[entry["who"]])
         ):
@@ -284,13 +303,37 @@ class _Batch:
         if self._replayed(item, identity, cited):
             return False
         ref = self._window.references[item.same_as] if item.same_as is not None else None
-        if any(
-            prior.ref == ref and not _same_text(prior.summary, item.summary)
+        named = next((prior for prior in self._known if prior.ref == ref), None)
+        if named is not None and not _same_text(named.summary, item.summary):
+            if named.ref in self._refreshed:
+                # This output already rewrote that item. A second text is another request.
+                ref = None
+            elif named.edited & cited and not self._rewrites(named, item):
+                # The edited message is not what the summary says, or not its author's to change.
+                # Merging would hide the new text, so it becomes a separate item.
+                self._cover(named.id)
+                ref = None
+        # Overlap alone does not identify an obligation, so it also needs the same text or an
+        # explicit reference.
+        matching = [
+            prior
             for prior in self._known
-            if prior.ref in self._refreshed
+            if not prior.redacted and (prior.ref == ref or _same_text(prior.summary, item.summary))
+        ]
+        if not any(
+            prior.active
+            and prior.sources & cited
+            and (prior.kind, prior.identity) == (item.kind, identity)
+            for prior in matching
         ):
-            # This output already rewrote that item. A second text is another request.
-            ref = None
+            # A dismissal covers its messages whatever a later pass or an edit calls them.
+            matching += [
+                prior
+                for prior in self._known
+                if prior.state.status == "dismissed"
+                and not prior.redacted
+                and prior not in matching
+            ]
         choice = choose(
             Proposal(self._window.conversation_id, item.kind, identity, frozenset(cited), ref),
             [
@@ -302,11 +345,7 @@ class _Batch:
                     prior.state.status,
                     frozenset(prior.sources),
                 )
-                for prior in self._known
-                # Overlap alone does not identify an obligation, so it also needs the same text
-                # or an explicit reference.
-                if not prior.redacted
-                and (prior.ref == ref or _same_text(prior.summary, item.summary))
+                for prior in matching
             ],
         )
         if choice.disposition == "ignore":
@@ -344,6 +383,23 @@ class _Batch:
         # If an open one lost its text, let the proposals through to rebuild it.
         return bool(covering) and all(
             prior.state.status in {"done", "dismissed"} for prior in covering
+        )
+
+    def _authors(self, item: Item) -> frozenset[str | None]:
+        authors = (self._window.sources[alias].author for alias in item.sources)
+        return frozenset(None if author is None else str(author) for author in authors)
+
+    def _third_party(self, identity: UUID | None, authors: frozenset[str | None]) -> bool:
+        """Whether text rests on someone in a group other than the owner and the counterparty."""
+        return self._window.request["conversation"]["type"] != "direct" and bool(
+            authors - {None, str(identity)}
+        )
+
+    def _rewrites(self, prior: Known, item: Item) -> bool:
+        """Whether a proposal reports an edit of the very text behind an item's summary."""
+        cited = {self._versions[alias].id for alias in item.sources}
+        return bool(prior.edited & prior.origin & cited) and not self._third_party(
+            prior.identity, prior.authors | self._authors(item)
         )
 
     def _surfaces(self, item: Item) -> bool:
@@ -395,7 +451,7 @@ class _Batch:
         ).fetchone()
         if row is None:
             raise RuntimeError("Could not insert the CRM item")
-        self._link(row["id"], cited)
+        self._link(row["id"], cited, origin=True)
         self._event(row["id"], "extract", None, "open")
         self._known.append(
             Known(
@@ -411,12 +467,14 @@ class _Batch:
                 frozenset(),
                 frozenset(),
                 frozenset(),
+                frozenset(cited),
+                self._authors(item),
             )
         )
 
     def _merge(self, prior: Known, item: Item) -> bool:
         cited = {self._versions[alias].id for alias in item.sources}
-        revised = bool(prior.edited & cited)
+        revised = self._rewrites(prior, item)
         if not revised and cited <= prior.sources:
             self._cover(prior.id)
             return False
@@ -424,6 +482,7 @@ class _Batch:
             # The summary came from text its author has since replaced.
             prior.summary = item.summary.strip()
             prior.edited -= cited
+            prior.origin, prior.authors = frozenset(cited), self._authors(item)
             self._refreshed.add(prior.ref)
             self._connection.execute(
                 "UPDATE crm.items SET summary = %s, due_at = %s, due_hint = %s, confidence = %s "
@@ -432,6 +491,11 @@ class _Batch:
             )
         self._touch(prior.id)
         self._link(prior.id, cited, stale=prior.edited)
+        if revised:
+            self._connection.execute(
+                "UPDATE crm.item_sources SET origin = message_id = ANY(%s) WHERE item_id = %s",
+                (sorted(cited), prior.id),
+            )
         prior.sources |= cited
         status = prior.state.status
         self._event(prior.id, "refresh" if revised else "merge_sources", status, status)
@@ -453,7 +517,14 @@ class _Batch:
             ),
         )
 
-    def _link(self, item: UUID, cited: set[UUID], *, stale: frozenset[UUID] = frozenset()) -> None:
+    def _link(
+        self,
+        item: UUID,
+        cited: set[UUID],
+        *,
+        origin: bool = False,
+        stale: frozenset[UUID] = frozenset(),
+    ) -> None:
         """Record citations, every privacy dependency and the revisions behind this result.
 
         Stale messages keep the revision behind the current summary, so their own pass can still
@@ -461,9 +532,9 @@ class _Batch:
         """
         self._cover(item)
         self._connection.execute(
-            "INSERT INTO crm.item_sources (item_id, message_id) "
-            "SELECT %s, unnest(%s::uuid[]) ON CONFLICT DO NOTHING",
-            (item, sorted(cited)),
+            "INSERT INTO crm.item_sources (item_id, message_id, origin) "
+            "SELECT %s, unnest(%s::uuid[]), %s ON CONFLICT DO NOTHING",
+            (item, sorted(cited), origin),
         )
         self._connection.execute(
             "INSERT INTO crm.item_dependencies (item_id, message_id) "
@@ -536,7 +607,7 @@ class _Batch:
         }
         quoted = set(order["quoted"])
         linked = item.id in quoted and not rivals & quoted if quoted else not rivals
-        if entry.confidence >= MIN_CLOSE_CONFIDENCE and linked:
+        if entry.confidence >= MIN_CLOSE_CONFIDENCE and linked and self._authorized(item, entry):
             action = Action.WITHDRAWN if advice == "maybe_withdrawn" else Action.AUTO_DONE
             item.state = record_transition(self._connection, item.id, item.state, action)
             return True
@@ -547,6 +618,15 @@ class _Batch:
         self._event(item.id, advice, item.state.status, item.state.status)
         item.maybe_done = True
         return True
+
+    def _authorized(self, item: Known, entry: Resolution) -> bool:
+        """Check the counterparty against stored authorship. The model alone chose that person."""
+        if all(self._window.sources[alias].author is None for alias in entry.sources):
+            return True
+        if self._third_party(item.identity, item.authors):
+            return False
+        # Only someone who made the request can withdraw it.
+        return entry.outcome != "withdrawn" or str(item.identity) in item.authors
 
     def _obligation(self, item: Known, status: Status) -> Obligation:
         return Obligation(self._window.conversation_id, item.ref, status, item.kind, item.identity)

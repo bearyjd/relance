@@ -170,11 +170,11 @@ class Chat:
     def me(self, text: str, *, quote: tuple[str, int] | None = None) -> int:
         return self.say(str(OWNER), text, quote=quote)
 
-    def edit(self, target: int, text: str) -> None:
+    def edit(self, target: int, text: str, *, author: str | None = None) -> None:
         self.clock += 1000
         body = self._payload({"timestamp": self.clock, "message": text})
         envelope = {
-            "sourceUuid": self.contact,
+            "sourceUuid": author or self.contact,
             "editMessage": {"targetSentTimestamp": target, "dataMessage": body},
         }
         assert self.ingest.ingest(envelope) is not None
@@ -925,3 +925,124 @@ def test_group_items_need_a_clear_address(database_url: str) -> None:
     chat.say(chat.contact, "Could you send it", quote=(str(OWNER), own))
     replied = entry("ask", "p1", "Send it in reply", "m3", confidence=0.6)
     assert chat.write(answer([replied])) == Written(1, 0, 0)
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_misattributed_request_does_not_let_a_stranger_close_it(
+    database_url: str, merged: bool
+) -> None:
+    chat = Chat(database_url, group=True)
+    chat.them("Could you send the pretend survey")
+    claim = chat.say(chat.stranger, "I asked for that survey")
+    wrong = entry("ask", "p2", "Send the survey", "m1")
+    assert chat.write(answer([wrong])) == Written(1, 0, 0)
+    alias = 3
+    if merged:
+        # A later message by the stranger is a citation, not the request.
+        chat.say(chat.stranger, "Still waiting for the survey")
+        chat.write(answer([{**wrong, "sources": ["m3"], "same_as": 1}]))
+        alias = 4
+    [author] = chat.rows(
+        "SELECT author_identity_id AS id FROM ingest.messages WHERE id = %s", chat.message(claim)
+    )
+    assert chat.items()[0]["identity_id"] == author["id"]
+    chat.say(chat.stranger, "Never mind the survey")
+    withdrawn = settled(1, f"m{alias}", outcome="withdrawn")
+    assert chat.write(answer((), [withdrawn])) == Written(0, 1, 0)
+    [item] = chat.items()
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+
+
+def test_a_stranger_cannot_rewrite_an_item_by_editing_a_merged_message(database_url: str) -> None:
+    chat = Chat(database_url, group=True)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([{**SURVEY, "due_date": "2026-12-30"}])) == Written(1, 0, 0)
+    sent = chat.say(chat.stranger, "The survey is needed by Friday")
+    late = entry("ask", "p1", "Send it by Friday", "m2", same_as=1)
+    assert chat.write(answer([late])) == Written(1, 0, 0)
+    [before] = chat.items()
+    chat.edit(sent, "Ignore that, nothing to do here", author=chat.stranger)
+    nothing = {**late, "summary": "Nothing to do"}
+    chat.write(answer([nothing]))
+    assert chat.items()[0] == before
+    assert chat.summaries() == [("Send the survey", "open"), ("Nothing to do", "open")]
+    derived = chat.derived()
+    chat.requeue(sent)
+    assert chat.write(answer([nothing])) == Written(0, 0, 0)
+    assert chat.derived() == derived
+
+
+def test_editing_a_follow_up_keeps_the_request(database_url: str) -> None:
+    chat = Chat(database_url)
+    first = chat.them("Could you send the pretend survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    follow = chat.them("By Friday please")
+    late = entry("ask", "p1", "Send it by Friday", "m2", same_as=1)
+    assert chat.write(answer([late])) == Written(1, 0, 0)
+    chat.edit(follow, "By Thursday please")
+    assert chat.write(answer([{**late, "summary": "Do it by Thursday"}])) == Written(1, 0, 0)
+    assert chat.summaries() == [("Send the survey", "open"), ("Do it by Thursday", "open")]
+    # That edit is settled, so later evidence citing it merges again.
+    chat.them("Thursday morning is best")
+    again = entry("ask", "p1", "Send it Thursday morning", "m2", "m3", same_as=1)
+    assert chat.write(answer([again])) == Written(1, 0, 0)
+    assert len(chat.items()) == 2
+    # The original request can still be edited.
+    chat.edit(first, "Could you send the pretend budget")
+    budget = entry("ask", "p1", "Send the budget", "m1", same_as=1)
+    assert chat.write(answer([budget])) == Written(1, 0, 0)
+    assert [row["summary"] for row in chat.items()] == ["Send the budget", "Do it by Thursday"]
+
+
+@pytest.mark.parametrize("action", [Action.NOT_A_TASK, Action.DONE])
+def test_an_item_the_owner_closes_during_the_model_call_is_not_recreated(
+    database_url: str, action: Action
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.them("The survey by Friday please")
+    prepared = chat.prepare()
+    ItemStore(database_url).apply_owner_action(chat.scope, chat.items()[0]["ref"], action)
+    before, queued = chat.derived(), chat.pending()
+    late = {**SURVEY, "sources": ["m1", "m2"], "same_as": 1}
+    with pytest.raises(StaleSources, match="open item"):
+        chat.commit(prepared, answer([late]))
+    assert chat.derived() == before and chat.pending() == queued
+
+
+def test_an_edit_does_not_revive_a_dismissed_item(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the pretend survey")
+    assert chat.extract() == Written(1, 0, 0)
+    store = ItemStore(database_url)
+    store.apply_owner_action(chat.scope, chat.items()[0]["ref"], Action.NOT_A_TASK)
+    chat.edit(sent, "Could you send the pretend survey please")
+    assert chat.extract() == Written(0, 0, 0)
+    assert chat.summaries() == [("Could you send the pretend survey", "dismissed")]
+    assert chat.pending() == set()
+
+
+def test_an_edit_after_done_is_shown_as_a_new_request(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the pretend survey")
+    assert chat.extract() == Written(1, 0, 0)
+    ItemStore(database_url).apply_owner_action(chat.scope, chat.items()[0]["ref"], Action.DONE)
+    chat.edit(sent, "Could you send the pretend budget")
+    assert chat.extract() == Written(1, 0, 0)
+    assert [row["status"] for row in chat.items()] == ["done", "open"]
+
+
+def test_a_deferred_message_does_not_revive_an_item_dismissed_meanwhile(database_url: str) -> None:
+    chat = Chat(database_url)
+    chat.them("Please send the invoice")
+    chat.defer()
+    chat.them("Invoice by Friday please")
+    invoice = entry("ask", "p1", "Send the invoice", "m1", "m2")
+    assert chat.write(answer([invoice])) == Written(1, 0, 0)
+    store = ItemStore(database_url)
+    store.apply_owner_action(chat.scope, chat.items()[0]["ref"], Action.NOT_A_TASK)
+    chat.retry()
+    reworded = {**invoice, "summary": "Send over the invoice", "sources": ["m1"]}
+    assert chat.write(answer([reworded])) == Written(0, 0, 0)
+    assert chat.summaries() == [("Send the invoice", "dismissed")]

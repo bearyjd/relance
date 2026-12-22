@@ -75,6 +75,8 @@ def stored(**changes: object) -> dict[str, object]:
         "seen": [],
         "extracted": [],
         "edited": [],
+        "origin": [ASK],
+        "authors": [str(CONTACT)],
         **changes,
     }
 
@@ -270,7 +272,7 @@ def test_display_text_is_cleaned_for_storage(settle: Any, extra: str) -> None:
 
 def test_changed_input_is_refused_before_any_write(settle: Any) -> None:
     good = output(item())
-    for change in ("generation", "knowledge", "source", "missing", "summary", "redacted"):
+    for change in ("generation", "knowledge", "source", "missing", "summary", "redacted", "closed"):
         database = Database([stored()])
         if change == "generation":
             database.scope["knowledge_generation"] = 4
@@ -282,6 +284,8 @@ def test_changed_input_is_refused_before_any_write(settle: Any) -> None:
             database.items = []
         elif change == "summary":
             database.items = [stored(summary="Replaced")]
+        elif change == "closed":
+            database.items = [stored(status="dismissed")]
         else:
             database.items = [stored(redacted=True)]
         with pytest.raises(StaleSources):
@@ -390,3 +394,45 @@ def test_settling_requires_the_current_lease_and_acknowledges_every_job(
     run()
     assert connection.execute.call_args.args[0].startswith("DELETE FROM core.extraction_pending")
     assert entered == [current, current]
+
+
+def test_only_the_requester_can_withdraw_or_rewrite_a_group_item(settle: Any) -> None:
+    stranger = str(uuid4())
+    group = window(prompted=True, kind="group")
+    withdrawn = {**resolution("m1"), "outcome": "withdrawn"}
+    changed = item(summary="Nothing to do", same_as=1)
+    cases: list[tuple[list[str | None], str, str]] = [
+        ([str(CONTACT)], "withdrawn", "refresh"),
+        ([str(CONTACT), None], "withdrawn", "refresh"),
+        ([None], "maybe_withdrawn", "refresh"),
+        ([stranger], "maybe_withdrawn", "extract"),
+        ([str(CONTACT), stranger], "maybe_withdrawn", "extract"),
+    ]
+    for authors, closing, editing in cases:
+        database = Database([stored(authors=authors)])
+        settle(database).commit(LEASE, group, output(resolutions=(withdrawn,)))
+        assert database.events() == [closing]
+        database = Database([stored(authors=authors, edited=[ASK])])
+        settle(database).commit(LEASE, group, output(changed))
+        assert database.events() == [editing]
+
+
+def test_an_edited_follow_up_does_not_replace_the_summary(settle: Any) -> None:
+    follow = item(summary="Do it by Thursday", sources=["m2"], same_as=1)
+    database = Database([stored(sources=[ASK, REPLY], edited=[REPLY])])
+    assert settle(database).commit(LEASE, window(prompted=True), output(follow)).items == 1
+    assert database.events() == ["extract"]
+    assert not any(text.startswith("UPDATE") for text, _ in database.writes)
+
+
+def test_a_dismissal_covers_its_messages_whatever_the_wording(settle: Any) -> None:
+    dismissed = stored(status="dismissed", sources=[ASK, REPLY])
+    reworded = output(item(summary="Send over the survey"))
+    assert settle(Database([dismissed])).commit(LEASE, window(), reworded).items == 0
+    # An open item with this text still takes the edit.
+    sibling = stored(id=uuid4(), ref=41, summary="Send over the survey", edited=[ASK])
+    database = Database([dismissed, sibling])
+    assert settle(database).commit(LEASE, window(), reworded).items == 1
+    assert database.events() == ["refresh"]
+    done = Database([stored(status="done")])
+    assert settle(done).commit(LEASE, window(), reworded).items == 1
