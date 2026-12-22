@@ -49,6 +49,7 @@ services:
       - web-password:/run/relance/web-password
       - web-db:/run/relance/web-db
       - ingest-db:/run/relance/ingest-db
+      - relay-db:/run/relance/relay-db
       - signal-socket:/run/relance/socket
 
   migrate:
@@ -62,6 +63,7 @@ services:
       - field:/run/relance/field
       - web-db:/run/relance/web-db:ro
       - ingest-db:/run/relance/ingest-db:ro
+      - relay-db:/run/relance/relay-db:ro
     networks: [database]
     depends_on:
       postgres: {condition: service_healthy}
@@ -123,6 +125,25 @@ services:
       migrate: {condition: service_completed_successfully}
       gateway: {condition: service_started}
 
+  # No field key: the relay cannot read a message body.
+  relay:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "relay"]
+    environment:
+      <<: *owner
+      RELANCE_GATEWAY_SELF_TOKEN_FILE: /run/relance/gateway-self/value
+      RELANCE_GATEWAY_SEND_TOKEN_FILE: /run/relance/gateway-send/value
+      RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+    volumes:
+      - relay-db:/run/relance/relay-db:ro
+      - gateway-self:/run/relance/gateway-self:ro
+      - gateway-send:/run/relance/gateway-send:ro
+    networks: [database, signal-link]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_started}
+
   web:
     <<: *app
     command: ["python", "-m", "relance.deploy", "web"]
@@ -155,6 +176,7 @@ volumes:
   pgdata: {}
   web-db: {}
   ingest-db: {}
+  relay-db: {}
   field: {}
   gateway-ingest: {}
   gateway-self: {}

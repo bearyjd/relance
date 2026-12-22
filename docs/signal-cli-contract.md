@@ -46,7 +46,8 @@ recreate the dedicated simulation volume after stopping its containers, or remov
 the stale socket in the private simulation directory once the simulator is stopped.
 
 Each subscription in `replay` mode delivers the same fictional fixtures. A self
-send also emits an in-memory echo for testing loop prevention. Use `--mode silent`
+send also emits an in-memory echo on every open subscription for testing loop
+prevention, with a timestamp that is unique until the simulator restarts. Use `--mode silent`
 for a valid subscription with no events, `--mode unauthorized` for an RPC
 authorization error, or `--mode link-loss` for an error notification followed by
 EOF. Those scenarios model health signals rather than a specific Signal service
@@ -87,4 +88,5 @@ self token enables `GET /events/self`. Only the ingest stream starts a daemon
 subscription. It forwards self messages to the separate in-memory stream.
 Sources are classified by account and envelope identity. A disconnected or slow
 self consumer may miss queued self messages. The send token enables
-`POST /self-message` with a JSON object containing only `text`.
+`POST /self-message` with a JSON object containing only `text`. The relay service
+holds the self and send tokens.
