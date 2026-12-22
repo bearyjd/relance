@@ -88,18 +88,33 @@ class Owner:
             re.DOTALL,
         )
 
-    def signal(self, name: str) -> UUID:
+    def signal(self, name: str, group: str | None = None) -> UUID:
         sender = str(uuid4())
-        self.scopes.append(self.ingest.enable(sender, "direct", f"Signal chat {len(self.scopes)}"))
+        message: dict[str, object] = {"message": "Synthetic fixture"}
+        if group is None:
+            self.scopes.append(
+                self.ingest.enable(sender, "direct", f"Signal chat {len(self.scopes)}")
+            )
+        else:
+            message["groupInfo"] = {"groupId": group, "type": "DELIVER"}
         self.stamp += 1
         assert self.ingest.ingest(
             {
                 "sourceUuid": sender,
                 "sourceName": name,
-                "dataMessage": {"timestamp": self.stamp, "message": "Synthetic fixture"},
+                "dataMessage": {"timestamp": self.stamp, **message},
             }
         )
         return self.contact("aci", sender)
+
+    def cards(self, heading: str = "") -> list[str]:
+        """What the owner can read in each row, without links and form values."""
+        page = self.page()
+        part = page.split("Merged contacts")[1] if heading else page.split("Merged contacts")[0]
+        return [
+            " ".join(re.sub(r"<[^>]*>", " ", row).split())
+            for row in re.findall(r"<li>(.*?)</li>", part, re.DOTALL)
+        ]
 
     def whatsapp(self, name: str, scope: UUID | None = None) -> tuple[UUID, UUID]:
         if scope is None:
@@ -256,6 +271,38 @@ def test_hostile_names_neither_merge_nor_hide_a_merge(owner: Owner) -> None:
     assert owner.offered() == []
     assert owner.post(f"{PAGE}/confirm", whatsapp=str(whatsapp), signal=str(real)) == 409
     assert owner.state() == before
+
+
+def test_namesakes_in_one_group_stay_apart_on_screen(owner: Owner) -> None:
+    person = name()
+    group = secrets.token_urlsafe(16)
+    owner.scopes.append(owner.ingest.enable(group, "group", "Fixture group"))
+    first = owner.signal(person, group)
+    second = owner.signal(person, group)
+    whatsapp, _ = owner.whatsapp(person)
+
+    assert owner.offered() == [(str(whatsapp), str(first)), (str(whatsapp), str(second))]
+    cards = owner.cards()
+    assert len(cards) == 2 and cards[0] != cards[1]
+    assert "number 1 of 2" in cards[0] and "number 2 of 2" in cards[1]
+    refs = [re.search(r"Signal: .*? Ref (\w{8}), first seen", card) for card in cards]
+    assert refs[0] and refs[1] and refs[0][1] != refs[1][1]
+    assert all("1 message in Fixture group" in card for card in cards)
+
+
+def test_merges_of_equal_names_are_told_apart_before_undo(owner: Owner) -> None:
+    person = name()
+    signals = [owner.signal(person), owner.signal(person)]
+    others = [owner.whatsapp(person)[0], owner.whatsapp(person)[0]]
+    for whatsapp, signal in zip(others, signals, strict=True):
+        assert owner.post(f"{PAGE}/confirm", whatsapp=str(whatsapp), signal=str(signal)) == 303
+
+    rows = owner.cards("merged")
+    assert len(rows) >= 2 and rows[0] != rows[1]
+    for row in rows[:2]:
+        assert re.search(r"Merged \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", row)
+        assert "Moved: Ref" in row and "Into: Ref" in row
+        assert "WhatsApp chat" in row and "Signal chat" in row
 
 
 def test_web_role_cannot_rename_contacts_or_forget_dismissals(owner: Owner) -> None:

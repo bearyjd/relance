@@ -1,12 +1,13 @@
 """Suggest that a WhatsApp contact and a Signal contact are one person. Only the owner merges.
 
-Names are chosen by senders, so a matching name is a hint and never evidence. The owner sees
-where each side was seen, and nothing changes until they confirm one pair.
+Names are chosen by senders, so a matching name is a hint and never evidence. Each side also
+carries marks a sender cannot choose (our own reference and the time we first saw them), so two
+people using one name stay apart on screen. Nothing changes until the owner confirms one pair.
 """
 
 import unicodedata
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from uuid import UUID
 
 from psycopg.rows import DictRow
@@ -55,14 +56,30 @@ def match_key(name: str) -> str:
     return "" if key == UNNAMED else key
 
 
+def when(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+@dataclass(frozen=True)
+class Mark:
+    """What tells identities apart when their names do not."""
+
+    ref: str  # from our own random identity id
+    first_seen: datetime  # our clock, not the time a sender put on a message
+    conversations: list[tuple[UUID, str, int]] = field(repr=False)  # id, title, messages
+
+    @property
+    def seen(self) -> str:
+        return when(self.first_seen)
+
+
 @dataclass(frozen=True)
 class Side:
     contact: UUID
     name: str = field(repr=False)  # readable
     key: str = field(repr=False)
     identities: frozenset[UUID]
-    conversations: list[tuple[UUID, str]] = field(repr=False)
-    first_seen: datetime
+    mark: Mark
     hidden: bool  # the name holds characters that do not show
 
 
@@ -70,7 +87,8 @@ class Side:
 class Suggestion:
     whatsapp: Side  # merged into the Signal contact
     signal: Side
-    shared_name: bool  # another Signal contact uses this name too
+    namesakes: int  # Signal contacts using this name, this one included
+    order: int  # this one's place among them, by when we first saw each
 
 
 @dataclass(frozen=True)
@@ -81,8 +99,8 @@ class MergePage:
     merges: list[DictRow] = field(repr=False)
 
 
-def _sides(connection: Connection) -> tuple[list[Side], list[Side]]:
-    """Contacts visible in an enabled conversation: those on Signal, and those on WhatsApp only."""
+def _identities(connection: Connection) -> list[DictRow]:
+    """Every identity, once for each enabled conversation it has written in."""
     # Held to the end of the transaction, so consent cannot be withdrawn halfway.
     scope = [
         row["id"]
@@ -90,20 +108,46 @@ def _sides(connection: Connection) -> tuple[list[Side], list[Side]]:
             "SELECT id FROM ingest.conversations WHERE enabled ORDER BY id FOR SHARE"
         ).fetchall()
     ]
-    rows = connection.execute(
+    return connection.execute(
         """
         SELECT identity.id, identity.contact_id, identity.channel, identity.first_seen,
-               contact.display_name, conversation.id AS conversation_id, conversation.title
+               contact.display_name, conversation.id AS conversation_id, conversation.title,
+               seen.messages
           FROM ingest.identities identity
           JOIN ingest.contacts contact ON contact.id = identity.contact_id
           LEFT JOIN (
-              SELECT DISTINCT author_identity_id, conversation_id
+              SELECT author_identity_id, conversation_id, count(*) AS messages
                 FROM ingest.messages WHERE conversation_id = ANY(%s)
+               GROUP BY author_identity_id, conversation_id
           ) seen ON seen.author_identity_id = identity.id
           LEFT JOIN ingest.conversations conversation ON conversation.id = seen.conversation_id
         """,
         (scope,),
     ).fetchall()
+
+
+def _mark(rows: list[DictRow]) -> Mark:
+    """Marks for one person's identities, named after the earliest of them."""
+    first = min(rows, key=lambda row: (row["first_seen"], row["id"]))
+    titles: dict[UUID, str] = {}
+    counts: dict[UUID, int] = {}
+    for row in rows:
+        scope = row["conversation_id"]
+        if scope is not None:
+            titles[scope] = readable(row["title"])
+            counts[scope] = counts.get(scope, 0) + row["messages"]
+    return Mark(
+        first["id"].hex[-8:],
+        first["first_seen"],
+        [
+            (scope, titles[scope], counts[scope])
+            for scope in sorted(titles, key=lambda s: (titles[s], s))
+        ],
+    )
+
+
+def _sides(rows: list[DictRow]) -> tuple[list[Side], list[Side]]:
+    """Contacts visible in an enabled conversation: those on Signal, and those on WhatsApp only."""
     contacts: dict[UUID, list[DictRow]] = {}
     for row in rows:
         contacts.setdefault(row["contact_id"], []).append(row)
@@ -114,27 +158,27 @@ def _sides(connection: Connection) -> tuple[list[Side], list[Side]]:
         if not visible:
             continue
         name = visible[0]["display_name"]
+        on_signal = any(row["channel"] == "signal" for row in visible)
+        # A Signal contact is dated by its Signal identities: an import merged earlier does not
+        # change which namesake appeared first.
+        marked = [row for row in owned if row["channel"] == "signal"] if on_signal else owned
         side = Side(
             contact,
             readable(name),
             match_key(name),
             frozenset(row["id"] for row in owned),
-            sorted(
-                {(row["conversation_id"], readable(row["title"])) for row in visible},
-                key=lambda pair: (pair[1], pair[0]),
-            ),
-            min(row["first_seen"] for row in owned),
+            replace(_mark(marked), conversations=_mark(owned).conversations),
             readable(name) != name,
         )
-        if any(row["channel"] == "signal" for row in visible):
+        if on_signal:
             signal.append(side)
         elif all(row["channel"] == "whatsapp" for row in owned):
             whatsapp.append(side)
     return signal, whatsapp
 
 
-def _suggestions(connection: Connection) -> list[Suggestion]:
-    signal, whatsapp = _sides(connection)
+def _suggestions(connection: Connection, rows: list[DictRow]) -> list[Suggestion]:
+    signal, whatsapp = _sides(rows)
     named: dict[str, list[Side]] = {}
     for side in signal:
         if side.key:
@@ -147,21 +191,23 @@ def _suggestions(connection: Connection) -> list[Suggestion]:
     }
     found = []
     for other in whatsapp:
-        matches = named.get(other.key, [])
-        for side in matches:
+        matches = sorted(
+            named.get(other.key, []), key=lambda side: (side.mark.first_seen, side.contact)
+        )
+        for order, side in enumerate(matches, 1):
             if any(
                 frozenset((mine, theirs)) in dismissed
                 for mine in side.identities
                 for theirs in other.identities
             ):
                 continue
-            found.append(Suggestion(other, side, len(matches) > 1))
+            found.append(Suggestion(other, side, len(matches), order))
     # Oldest first: names that arrive later cannot push earlier suggestions off the page.
     return sorted(
         found,
         key=lambda pair: (
-            max(pair.signal.first_seen, pair.whatsapp.first_seen),
-            pair.signal.first_seen,
+            max(pair.signal.mark.first_seen, pair.whatsapp.mark.first_seen),
+            pair.signal.mark.first_seen,
             pair.signal.contact,
             pair.whatsapp.contact,
         ),
@@ -173,7 +219,8 @@ class Merges:
         self._book = book
 
     def page(self, connection: Connection) -> MergePage:
-        found = _suggestions(connection)
+        rows = _identities(connection)
+        found = _suggestions(connection, rows)
         shown = found[:SHOWN]
         kept = connection.execute(
             "SELECT contact_id FROM knowledge.notes WHERE contact_id = ANY(%(ids)s) "
@@ -183,7 +230,8 @@ class Merges:
         ).fetchall()
         merges = connection.execute(
             """
-            SELECT log.id, log.merged_at, source.display_name AS source_name,
+            SELECT log.id, log.merged_at, log.moved_identity_ids,
+                   source.display_name AS source_name,
                    target.display_name AS target_name, target.id AS target_id
               FROM ingest.merge_log log
               JOIN ingest.contacts source ON source.id = log.source_contact_id
@@ -201,6 +249,16 @@ class Merges:
         for merge in merges:
             merge["source_name"] = readable(merge["source_name"])
             merge["target_name"] = readable(merge["target_name"])
+            merge["merged"] = when(merge["merged_at"])
+            moved = set(merge["moved_identity_ids"])
+            source = [row for row in rows if row["id"] in moved]
+            target = [
+                row
+                for row in rows
+                if row["contact_id"] == merge["target_id"] and row["id"] not in moved
+            ]
+            merge["source"] = _mark(source) if source else None
+            merge["target"] = _mark(target) if target else None
         return MergePage(
             shown, len(found) - len(shown), {row["contact_id"] for row in kept}, merges
         )
@@ -208,7 +266,7 @@ class Merges:
     def _offered(self, connection: Connection, whatsapp: UUID, signal: UUID) -> Suggestion:
         """Lock the pair, then require that it is still suggested."""
         lock_contacts(connection, whatsapp, signal)
-        for pair in _suggestions(connection):
+        for pair in _suggestions(connection, _identities(connection)):
             if (pair.whatsapp.contact, pair.signal.contact) == (whatsapp, signal):
                 return pair
         raise ContactConflict("That suggestion is no longer available")

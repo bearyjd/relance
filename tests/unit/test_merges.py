@@ -12,7 +12,7 @@ from relance.ingest.store import IngestStore
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
 from relance.web.contacts import Contacts
-from relance.web.merges import SHOWN, MergePage, Merges, Side, Suggestion, match_key, readable
+from relance.web.merges import SHOWN, Mark, MergePage, Merges, Side, Suggestion, match_key, readable
 
 START = datetime(2025, 12, 20, tzinfo=UTC)
 
@@ -59,6 +59,7 @@ class Tables:
         contact: UUID | None = None,
         age: int = 0,
         seen: bool = True,
+        messages: int = 1,
     ) -> UUID:
         contact = contact or uuid4()
         self.people.append(
@@ -70,6 +71,7 @@ class Tables:
                 "display_name": name,
                 "conversation_id": uuid4() if seen else None,
                 "title": "Fixture\u202e chat" if seen else None,
+                "messages": messages if seen else None,
             }
         )
         return contact
@@ -114,7 +116,15 @@ def test_only_a_whatsapp_only_contact_is_offered_to_a_visible_signal_contact() -
     tables.add("Sam", "whatsapp", contact=both)  # already on both channels
     tables.add("Sam", "whatsapp")
     tables.kept = [{"contact_id": whatsapp}]
-    tables.merges = [{"source_name": "a\u200b", "target_name": "b"}]
+    tables.merges = [
+        {
+            "source_name": "a\u200b",
+            "target_name": "b",
+            "target_id": signal,
+            "merged_at": START,
+            "moved_identity_ids": [tables.people[1]["id"]],
+        }
+    ]
 
     page = merges().page(tables)  # type: ignore[arg-type]
 
@@ -124,8 +134,11 @@ def test_only_a_whatsapp_only_contact_is_offered_to_a_visible_signal_contact() -
     assert hidden not in {pair.signal.contact for pair in page.suggestions}
     assert page.kept_apart == {whatsapp} and page.waiting == 0
     assert page.merges[0]["source_name"] == "a[U+200B]"
-    assert page.suggestions[0].signal.conversations[0][1] == "Fixture[U+202E] chat"
-    assert not page.suggestions[0].shared_name
+    assert page.suggestions[0].signal.mark.conversations[0][1:] == ("Fixture[U+202E] chat", 1)
+    assert page.suggestions[0].namesakes == 1
+    assert page.merges[0]["source"].ref == tables.people[1]["id"].hex[-8:]
+    assert page.merges[0]["target"].ref == tables.people[0]["id"].hex[-8:]
+    assert page.merges[0]["merged"] == "2025-12-20 00:00:00 UTC"
     assert tables.written == []
 
 
@@ -142,7 +155,26 @@ def test_later_names_cannot_push_an_earlier_suggestion_off_the_page() -> None:
     first = page.suggestions[0]
     assert (first.whatsapp.contact, first.signal.contact) == (whatsapp, signal)
     assert len(page.suggestions) == SHOWN and page.waiting == 1
-    assert page.suggestions[1].shared_name
+    assert page.suggestions[1].namesakes == SHOWN
+
+
+def test_namesakes_are_ordered_by_first_appearance_and_marked_apart() -> None:
+    tables = Tables()
+    later = tables.add("Dana", "signal", age=5, messages=2)
+    earlier = tables.add("Dana", "signal", age=1, messages=40)
+    # An import merged into the later contact earlier does not make it the older namesake.
+    tables.add("Dana", "whatsapp", contact=later, age=0)
+    tables.add("Dana", "whatsapp", age=6)
+
+    pairs = merges().page(tables).suggestions  # type: ignore[arg-type]
+
+    assert [(pair.signal.contact, pair.order, pair.namesakes) for pair in pairs] == [
+        (earlier, 1, 2),
+        (later, 2, 2),
+    ]
+    assert pairs[0].signal.mark.ref != pairs[1].signal.mark.ref
+    assert pairs[1].signal.mark.first_seen == START + timedelta(days=5)
+    assert sum(count for *_, count in pairs[1].signal.mark.conversations) == 3
 
 
 def test_confirm_and_dismiss_require_a_current_suggestion() -> None:
@@ -181,16 +213,28 @@ def test_merge_routes_need_a_session_and_the_form_token() -> None:
     sessions.authorized_write.side_effect = lambda supplied, write: write(txn)
     sessions.authorized_read.side_effect = lambda supplied, read: read(txn)
     whatsapp, signal = uuid4(), uuid4()
+    mark = Mark("0a1b2c3d", START, [(uuid4(), "Chat", 3)])
     pair = Suggestion(
-        Side(whatsapp, "<dana>", "dana", frozenset(), [(uuid4(), "Chat")], START, True),
-        Side(signal, "Dana", "dana", frozenset(), [(uuid4(), "Chat")], START, False),
-        True,
+        Side(whatsapp, "<dana>", "dana", frozenset(), mark, True),
+        Side(signal, "Dana", "dana", frozenset(), mark, False),
+        2,
+        1,
     )
     views.page.return_value = MergePage(
         [pair],
         2,
         {whatsapp},
-        [{"id": 7, "source_name": "Sam", "target_name": "Sam", "target_id": signal}],
+        [
+            {
+                "id": 7,
+                "source_name": "Sam",
+                "target_name": "Sam",
+                "target_id": signal,
+                "merged": "2025-12-20 00:00:00 UTC",
+                "source": mark,
+                "target": None,
+            }
+        ],
     )
 
     def app(with_merges: Merges | None) -> TestClient:
@@ -216,6 +260,8 @@ def test_merge_routes_need_a_session_and_the_form_token() -> None:
         page = web.get("/contacts/suggestions").text
         assert "&lt;dana&gt;" in page and "2 more" in page and "hidden characters" in page
         assert 'action="/contacts/merges/7/undo"' in page
+        assert "Ref 0a1b2c3d, first seen 2025-12-20 00:00:00 UTC." in page
+        assert "number 1 of 2" in page and "Merged 2025-12-20" in page
         for path in ("confirm", "dismiss"):
             url = f"/contacts/suggestions/{path}"
             assert web.post(url, data={**form, "csrf": "wrong"}).status_code == 403
