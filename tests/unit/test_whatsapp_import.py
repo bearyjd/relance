@@ -1,3 +1,4 @@
+import random
 import secrets
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
@@ -79,6 +80,61 @@ def test_a_deletion_erases_the_stored_message_and_an_older_file_cannot_restore_i
     assert conversation.load([*after, text("new")]) == ["new"]
 
 
+def test_unknown_lines_do_not_shield_a_withdrawn_one() -> None:
+    edited, older = [text("edited"), text(None)], [text("original"), text("withdrawn")]
+    for exports in (
+        [[text("edited"), text("withdrawn")], edited, older],
+        [edited, older],
+        [edited, older[::-1]],
+    ):
+        conversation = Conversation()
+        for lines in exports:
+            conversation.load(lines)
+        assert conversation.bodies() == ["edited"]
+
+
+def test_a_second_deletion_counts_after_one_mark_erased_two_rows() -> None:
+    conversation = Conversation()
+    conversation.load([text("first"), text("second"), text("third")])
+    conversation.load([text("first edited"), text(None), text("third")])
+    assert conversation.bodies() == ["first edited", "third"]
+    conversation.load([text("first edited"), text(None), text(None)])
+    assert conversation.bodies() == ["first edited"]
+
+
+def test_expired_text_is_not_stored_again_beside_a_deletion() -> None:
+    row = Stored(uuid4(), 0, "text", None, expired=True)
+    decided = plan([text("expired"), text(None)], {("a", NOW): [row]})
+    assert decided.new == [] and decided.erase == []
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_no_import_order_leaves_withdrawn_text_readable(seed: int) -> None:
+    """One minute on a phone: messages are sent, edited and deleted between exports."""
+    chance = random.Random(seed)  # noqa: S311 - repeatable cases, not a secret
+    phone: list[str | None] = []
+    exports: list[tuple[list[Line], set[str]]] = []
+    withdrawn: set[str] = set()
+    for step in range(12):
+        shown = [place for place, body in enumerate(phone) if body is not None]
+        act = chance.choice(("send", "send", "edit", "delete"))
+        if act == "send" or not shown:
+            phone.append(f"message {step}")
+        else:
+            place = chance.choice(shown)
+            if act == "delete":
+                withdrawn |= {str(phone[place])}
+            phone[place] = None if act == "delete" else f"edit {step}"
+        exports.append(([text(body) for body in phone], set(withdrawn)))
+    conversation = Conversation()
+    known: set[str] = set()
+    for lines, gone in chance.choices(exports, k=8):
+        conversation.load(lines)
+        known |= gone
+        assert not known & set(conversation.bodies())
+        assert conversation.load(lines) == []
+
+
 def test_a_deletion_seen_first_blocks_the_older_text() -> None:
     conversation = Conversation()
     assert conversation.load([text(None), text("kept")]) == [None, "kept"]
@@ -156,6 +212,7 @@ def test_import_sends_only_ciphertext_and_ids() -> None:
                 "kind": "text",
                 "body_enc": protector.protect("message", known, "stored"),
                 "key_version": 1,
+                "erased_reason": None,
             }
         ],
         None,
@@ -190,7 +247,7 @@ PLAIN = "20/12/2025, 09:14 - Dana: hello\n20/12/2025, 09:15 - Robin: hi\n"
 
 
 def test_the_same_file_is_not_read_again() -> None:
-    fake = connection({"?": 1}, [], {"?": 1}, None)
+    fake = connection({"?": 1}, [], {"owner_name": None, "date_order": "dmy"}, None)
     import_export(
         fake,
         FieldProtector(secrets.token_bytes(32)),
@@ -234,6 +291,9 @@ def test_unsafe_imports_are_refused_before_any_write(monkeypatch: pytest.MonkeyP
     assert "another participant" in refused(connection({"?": 1}, earlier), None)
     known = [{"label": "Dana", "identity_id": uuid4()}]
     assert "someone else" in refused(connection({"?": 1}, [], None, known), "Dana")
+    for before in ("Robin", "mdy"), (None, "dmy"):
+        same = dict(zip(("owner_name", "date_order"), before, strict=True))
+        assert "other answers" in refused(connection({"?": 1}, [], same), "Robin")
     later = (datetime.now(UTC) + timedelta(days=3)).strftime("%d/%m/%Y")
     assert "future" in refused(connection({"?": 1}), None, f"{later}, 09:14 - Dana: hello\n")
     monkeypatch.setattr("relance.ingest.whatsapp_import.MAX_PARTICIPANTS", 1)

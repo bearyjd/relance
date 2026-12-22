@@ -52,6 +52,7 @@ class Stored:
     ordinal: int
     kind: str
     body: str | None = field(repr=False)  # None once erased
+    expired: bool = False  # erased here by retention, so the export still shows it
 
 
 @dataclass(frozen=True)
@@ -101,15 +102,18 @@ def plan(lines: list[Line], stored: dict[tuple[str, int], list[Stored]]) -> Plan
                 matches.pop()
             else:
                 unmatched.append(index)
-        # An older export can still hold a message erased since. Its text is gone, so it cannot
-        # be recognised: the first unknown lines stand for it and are not stored again.
-        unmatched = unmatched[max(0, erased - len(deleted)) :]
-        fresh_deletions = deleted[erased:]
-        if fresh_deletions:
-            # The export does not say which message went. Erase all it no longer shows here.
+        # An export can still hold a message erased here. Its text is gone, so it cannot be told
+        # apart from the other unknown lines: none of them is stored.
+        if erased > len(deleted) or any(row.expired for row in rows):
+            unmatched = []
+        if deleted:
+            # The export does not say which messages went. Erase all it no longer shows here.
+            # One mark can erase several rows, so the rows never tell which marks are new.
             gone = [identifier for matches in live.values() for identifier in matches]
             erase += gone
-            fresh_deletions = fresh_deletions[len(gone) :]
+            erased += len(gone)
+        # Every mark keeps at least one erased row. That is what an older export is held against.
+        fresh_deletions = deleted[erased:]
         ordinal = max((row.ordinal for row in rows), default=-1)
         for index in sorted([*unmatched, *fresh_deletions]):
             ordinal += 1
@@ -133,10 +137,14 @@ def last_import(
     connection: psycopg.Connection[DictRow], conversation: UUID
 ) -> dict[str, Any] | None:
     return connection.execute(
+        # The date order that stored messages have: a run that added none says nothing about it.
         "SELECT added, skipped, run.imported_at AT TIME ZONE 'UTC' AS imported_at, owner_name, "
-        "date_order FROM ingest.import_runs run WHERE conversation_id = %s "
+        "(SELECT adding.date_order FROM ingest.import_runs adding "
+        "WHERE adding.conversation_id = %s AND adding.added > 0 "
+        "ORDER BY adding.imported_at DESC, adding.id LIMIT 1) AS date_order "
+        "FROM ingest.import_runs run WHERE conversation_id = %s "
         "ORDER BY run.imported_at DESC, id LIMIT 1",
-        (conversation,),
+        (conversation, conversation),
     ).fetchone()
 
 
@@ -186,9 +194,15 @@ def import_export(
 
     lines: list[Line] = []
     same_file = connection.execute(
-        "SELECT 1 FROM ingest.import_runs WHERE conversation_id = %s AND file_sha256 = %s LIMIT 1",
+        "SELECT owner_name, date_order FROM ingest.import_runs "
+        "WHERE conversation_id = %s AND file_sha256 = %s LIMIT 1",
         (conversation, digest),
     ).fetchone()
+    # Nothing is read again, so other answers would be recorded but not true of what is stored.
+    if same_file is not None and (
+        same_file["owner_name"] != owner or same_file["date_order"] != export.date_order
+    ):
+        raise ImportRefused("This file was already imported here with other answers.")
     if same_file is None:
         senders = {
             row["label"]: str(row["identity_id"])
@@ -248,7 +262,8 @@ def _stored(
     if not lines:
         return stored
     rows = connection.execute(
-        "SELECT id, author_key, sent_ts_ms, dedupe_ordinal, kind, body_enc, key_version "
+        "SELECT id, author_key, sent_ts_ms, dedupe_ordinal, kind, body_enc, key_version, "
+        "erased_reason "
         "FROM ingest.messages WHERE conversation_id = %s AND sent_ts_ms BETWEEN %s AND %s",
         (conversation, min(line.stamp for line in lines), max(line.stamp for line in lines)),
     )
@@ -261,6 +276,12 @@ def _stored(
             )
         )
         stored[row["author_key"], row["sent_ts_ms"]].append(
-            Stored(row["id"], row["dedupe_ordinal"], row["kind"], body)
+            Stored(
+                row["id"],
+                row["dedupe_ordinal"],
+                row["kind"],
+                body,
+                expired=row["erased_reason"] == "retention",
+            )
         )
     return stored

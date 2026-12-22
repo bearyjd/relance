@@ -91,10 +91,15 @@ class Owner:
         )
         return response.status_code, response.text
 
-    def load(self, scope: UUID, data: str | bytes, owner: str = "Robin") -> tuple[int, str]:
+    def load(
+        self, scope: UUID, data: str | bytes, owner: str = "Robin", read_as: str = "dmy"
+    ) -> tuple[int, str]:
         """Upload a file and answer the questions. Returns the last status and page."""
         status, page = self.upload(scope, data)
         assert status == 200, page
+        if dates := re.search(r'action="(/conversations/[^"]+/dates)"', page):
+            status, page, _ = self.post(dates[1], order=read_as)
+            assert status == 200, page
         action = re.search(r'action="(/conversations/[^"]+/import/[^"]+)"', page)
         order = re.search(r'name="order" value="(\w+)"', page)
         choice = re.search(rf'value="(\d+)" required(?: checked)?> {owner}<', page)
@@ -301,6 +306,56 @@ def test_a_deletion_in_a_later_export_erases_and_stays_erased(owner: Owner) -> N
             "WHERE conversation_id = %s AND body_enc IS NULL",
             (scope,),
         ).fetchall() == [("remote",)]
+
+
+def minute(*bodies: str) -> str:
+    """An export where Dana wrote everything in one minute."""
+    return "".join(f"20/12/2025, 09:15 - Dana: {body}\n" for body in ("start", *bodies))
+
+
+MARK = "This message was deleted"
+
+
+@pytest.mark.parametrize(
+    "exports",
+    [
+        [("U edited", CANARY), ("U edited", MARK), ("U", CANARY)],
+        [("U edited", MARK), ("U", CANARY)],
+        [("U", "X", CANARY), ("U edited", MARK, CANARY), ("U edited", MARK, MARK)],
+    ],
+)
+def test_withdrawn_text_does_not_survive_an_edit_beside_it(
+    owner: Owner, exports: list[tuple[str, ...]]
+) -> None:
+    scope = owner.create()
+    for bodies in exports:
+        assert owner.load(scope, minute(*bodies))[0] == 303
+    assert [body for body in owner.texts(scope) if body] == ["start", "U edited"]
+    if len(exports[-1]) == 3:
+        assert owner.events(scope).count("message.erased") == 3
+
+
+def test_the_same_file_with_other_answers_is_refused_and_changes_nothing(owner: Owner) -> None:
+    scope = owner.create()
+    assert owner.load(scope, FIRST, owner="nobody")[0] == 303
+    status, page = owner.load(scope, FIRST)
+    assert status == 422 and "already imported here with other answers" in page
+    longer = FIRST + "20/12/2025, 09:18 - Dana: later\n"
+    assert owner.load(scope, longer, owner="nobody")[0] == 303
+    assert owner.result(scope) == (1, 6)
+
+    scope = owner.create()
+    ambiguous = "02/01/2025, 09:14 - Dana: one\n03/01/2025, 09:15 - Dana: two\n"
+    assert owner.load(scope, ambiguous)[0] == 303
+    assert owner.load(scope, ambiguous, read_as="mdy")[0] == 422
+    # Nor does a file that adds nothing change the date order shown for the next one.
+    same_date = "01/01/2025, 09:14 - Dana: \n"
+    assert owner.load(scope, same_date, read_as="mdy")[0] == 303
+    assert owner.result(scope)[0] == 0
+    longer = ambiguous + "04/01/2025, 09:15 - Dana: three\n"
+    assert "were read day first" in owner.upload(scope, longer)[1]
+    assert owner.load(scope, longer)[0] == 303
+    assert owner.texts(scope) == ["one", "two", "three"]
 
 
 def test_the_owner_cannot_change_between_imports(owner: Owner) -> None:

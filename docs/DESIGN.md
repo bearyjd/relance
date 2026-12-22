@@ -219,7 +219,12 @@ disabled ones refuse. The web role has no write access to messages: two database
 - **Times** are stored as written, read as UTC. An export names no time zone.
 - **Deletes:** where a later export shows "This message was deleted", stored messages from that
   participant and time that it no longer shows are erased, with a `message.erased` event. The erased
-  row stays, so an older export cannot bring the text back.
+  row stays. Where there are more erased rows than such lines, no unknown line from that participant
+  and time is stored, so an older export cannot bring the text back. An export does not say which
+  message was deleted, so an edited message, or one missing from an older export, can be lost too if
+  it shares its written time with a deleted one.
+- **Answers:** the same file with a different date order or participant is refused. It would add
+  nothing, but the new answers would mislead later imports.
 - **Media** is stored as `[attachment]` or its caption. File names are dropped.
 - **Identity:** a name belongs to one conversation. The same name in two chats is two contacts.
 
