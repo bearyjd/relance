@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import Awaitable
+from contextlib import suppress
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -8,9 +10,10 @@ import pytest
 
 from relance.extraction.fake import FakeLLM
 from relance.extraction.output import validate_output
-from relance.extraction.provider import ExtractionInput, LLMProvider
+from relance.extraction.provider import ExtractionInput
 from relance.extraction.reader import ConversationPolicy, IngestReader, Message, Snapshot
-from relance.knowledge import proposals
+from relance.knowledge import dispatch, proposals
+from relance.knowledge.dispatch import KnowledgeTransport, SubmissionPermit, SubmissionRefused
 from relance.knowledge.proposals import SourceRevision, StaleKnowledgeSources
 
 
@@ -70,6 +73,7 @@ def test_staged_candidate_writes_versions_and_always_checks_current_consent(
         current,
         enabled,
         fetch_all([source]),
+        fetch_one(None),
         fetch_one(None),
         fetch_one({"id": candidate}),
         MagicMock(),
@@ -143,7 +147,7 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
     conversation, message, author = uuid4(), uuid4(), uuid4()
     source_text = "We decided to use the synthetic fixture"
     reader = MagicMock(spec=IngestReader)
-    provider = MagicMock(spec=LLMProvider)
+    provider = MagicMock(spec=KnowledgeTransport)
     now = datetime(2026, 2, 3, tzinfo=UTC)
     row = Message(
         id=message,
@@ -170,14 +174,18 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
     commit = MagicMock(return_value=1)
     monkeypatch.setattr(proposals, "_commit", commit)
 
-    async def mutate(request: ExtractionInput) -> object:
+    async def respond(request: ExtractionInput) -> object:
         assert request["new"][0]["text"] == source_text
         assert request["open_items"] == [] and request["examples"] == []
         output = await FakeLLM().extract(request)
         request["new"][0]["text"] = "Synthetic provider mutation"
         return output
 
-    provider.extract.side_effect = mutate
+    async def mutate(request: ExtractionInput, permit: SubmissionPermit) -> object:
+        permit.send(lambda: None)
+        return respond(request)
+
+    provider.submit.side_effect = mutate
     reader.snapshot.return_value = None
     assert (
         asyncio.run(
@@ -192,7 +200,7 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
         )
         == 0
     )
-    provider.extract.assert_not_called()
+    provider.submit.assert_not_called()
 
     reader.snapshot.return_value = captured
     txn = AsyncMock()
@@ -213,7 +221,7 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
                 timezone="UTC",
             )
         )
-    provider.extract.assert_not_called()
+    provider.submit.assert_not_called()
 
     cursor.fetchone.return_value = {"knowledge_generation": 2}
     cursor.fetchall.return_value = [
@@ -236,3 +244,75 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
     assert scope == conversation and generation == 2
     assert revisions["m1"].id == message
     assert candidates[0].text == source_text
+
+
+def test_permit_sends_once_and_never_after_closing_or_its_deadline() -> None:
+    async def exercise() -> None:
+        clock = asyncio.get_running_loop().time
+        sent: list[str] = []
+        permit = SubmissionPermit(clock() + 60)
+        permit.send(lambda: sent.append("first"))
+        closed, expired = SubmissionPermit(clock() + 60), SubmissionPermit(clock())
+        closed.close()
+        for refused in (permit, closed, expired):
+            with pytest.raises(SubmissionRefused):
+                refused.send(lambda: sent.append("late"))
+        assert sent == ["first"]
+
+    asyncio.run(exercise())
+
+
+def test_a_transport_that_ignores_cancellation_cannot_send_after_its_deadline() -> None:
+    async def exercise() -> None:
+        clock = asyncio.get_running_loop().time
+        release = asyncio.Event()
+        sent: list[str] = []
+        refused: list[bool] = []
+
+        async def stubborn(permit: SubmissionPermit) -> Awaitable[object]:
+            while not release.is_set():
+                with suppress(asyncio.CancelledError):
+                    await release.wait()
+            try:
+                permit.send(lambda: sent.append("late"))
+            except SubmissionRefused:
+                refused.append(True)
+            return asyncio.sleep(0)
+
+        permit = SubmissionPermit(clock() + 0.05)
+        task = asyncio.ensure_future(stubborn(permit))
+        started = clock()
+        with pytest.raises(TimeoutError):
+            await proposals._acknowledged(task, permit)
+        assert clock() - started < 1 and not task.done()
+        release.set()
+        await (await task)
+        assert sent == [] and refused == [True]
+
+    asyncio.run(exercise())
+
+
+def test_submission_without_the_permit_and_late_responses_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        clock = asyncio.get_running_loop().time
+        pending: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+
+        async def bypass() -> Awaitable[object]:
+            return pending
+
+        permit = SubmissionPermit(clock() + 60)
+        with pytest.raises(SubmissionRefused):
+            await proposals._acknowledged(asyncio.ensure_future(bypass()), permit)
+        assert pending.cancelled()
+
+        monkeypatch.setattr(proposals, "RESPONSE_SECONDS", 0.01)
+        monkeypatch.setattr(dispatch, "CANCEL_GRACE_SECONDS", 0.01)
+        slow: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        with pytest.raises(TimeoutError):
+            await proposals._receive(slow)
+        await dispatch.settle(slow)
+        assert slow.cancelled()
+
+    asyncio.run(exercise())

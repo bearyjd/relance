@@ -1,6 +1,7 @@
 """Persist scoped knowledge candidates and the source versions reviewed by the model."""
 
 import asyncio
+from collections.abc import Awaitable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,18 +11,23 @@ import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from relance.extraction.output import Knowledge, validate_output
-from relance.extraction.provider import LLMProvider
 from relance.extraction.reader import IngestReader
 from relance.extraction.window import build_window
+from relance.knowledge.dispatch import (
+    KnowledgeTransport,
+    SubmissionPermit,
+    SubmissionRefused,
+    settle,
+)
 
 Connection = psycopg.Connection[DictRow]
 
 
-# The current adapter is one await for both submission and response. Bound the
-# time it can retain the conversation lock. A live dispatcher needs a separate
-# acknowledged submission boundary to use a longer response budget.
-DISPATCH_SECONDS = 4
-CONNECTION_OPTIONS = "-c statement_timeout=5000"
+# The conversation lock is held only until the prompt is handed off. The response has its
+# own budget. The server-side idle limit releases the lock even if the event loop stalls.
+SUBMIT_SECONDS = 4
+RESPONSE_SECONDS = 90
+CONNECTION_OPTIONS = "-c statement_timeout=5000 -c idle_in_transaction_session_timeout=5000"
 CONSENT = (
     "SELECT knowledge_generation FROM ingest.conversations "
     "WHERE id = %s AND enabled AND knowledge_enabled"
@@ -47,7 +53,7 @@ class StaleKnowledgeSources(RuntimeError):
 async def propose(
     url: str,
     reader: IngestReader,
-    provider: LLMProvider,
+    transport: KnowledgeTransport,
     conversation: UUID,
     fresh_ids: set[UUID],
     *,
@@ -68,22 +74,67 @@ async def propose(
         for alias, src in window.sources.items()
     }
     by_id = {source.id: source for source in versions.values()}
-    async with await psycopg.AsyncConnection.connect(
-        url, row_factory=dict_row, connect_timeout=3, options=CONNECTION_OPTIONS
-    ) as connection:
-        await connection.set_isolation_level(psycopg.IsolationLevel.READ_COMMITTED)
-        scope = await (
-            await connection.execute(CONSENT + " FOR NO KEY UPDATE", (conversation,))
-        ).fetchone()
-        _check_consent(scope, generation)
-        actual = await (await connection.execute(SOURCES, (conversation, list(by_id)))).fetchall()
-        _check_sources(actual, by_id)
-        async with asyncio.timeout(DISPATCH_SECONDS):
-            output = await provider.extract(deepcopy(window.request))
+    clock = asyncio.get_running_loop().time
+    submission: asyncio.Future[Awaitable[object]] | None = None
+    response: asyncio.Future[object] | None = None
+    permit: SubmissionPermit | None = None
+    try:
+        async with await psycopg.AsyncConnection.connect(
+            url, row_factory=dict_row, connect_timeout=3, options=CONNECTION_OPTIONS
+        ) as connection:
+            await connection.set_isolation_level(psycopg.IsolationLevel.READ_COMMITTED)
+            scope = await (
+                await connection.execute(CONSENT + " FOR NO KEY UPDATE", (conversation,))
+            ).fetchone()
+            _check_consent(scope, generation)
+            actual = await (
+                await connection.execute(SOURCES, (conversation, list(by_id)))
+            ).fetchall()
+            _check_sources(actual, by_id)
+            permit = SubmissionPermit(clock() + SUBMIT_SECONDS)
+            submission = asyncio.ensure_future(transport.submit(deepcopy(window.request), permit))
+            response = await _acknowledged(submission, permit)
+        output = await _receive(response)
+    finally:
+        if permit is not None:
+            permit.close()
+        for task in (submission, response):
+            if task is not None and not task.done():
+                await settle(task)
     proposals = validate_output(output, window.request, crm_enabled=False).knowledge
     if not proposals:
         return 0
     return await asyncio.to_thread(_commit, url, conversation, generation, versions, proposals)
+
+
+async def _acknowledged(
+    submission: "asyncio.Future[Awaitable[object]]", permit: SubmissionPermit
+) -> "asyncio.Future[object]":
+    """Return once the handoff is acknowledged, or revoke the permit at its deadline.
+
+    This never waits for cancellation, so the caller can release the lock on time.
+    """
+    clock = asyncio.get_running_loop().time
+    try:
+        done, _ = await asyncio.wait({submission}, timeout=max(0, permit.deadline - clock()))
+        if not done or clock() >= permit.deadline:
+            raise TimeoutError("The knowledge prompt was not acknowledged in time")
+        response = asyncio.ensure_future(submission.result())
+        if not permit.used:
+            response.cancel()
+            raise SubmissionRefused("The transport did not send through its permit")
+        return response
+    finally:
+        permit.close()
+
+
+async def _receive(response: "asyncio.Future[object]") -> object:
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + RESPONSE_SECONDS
+    done, _ = await asyncio.wait({response}, timeout=RESPONSE_SECONDS)
+    if not done or clock() >= deadline:
+        raise TimeoutError("The knowledge response arrived too late")
+    return response.result()
 
 
 def _check_consent(scope: DictRow | None, generation: int) -> None:
@@ -175,6 +226,8 @@ def _stage(
         ).fetchone()
         if freshness is not None and freshness["current"]:
             return _refresh(connection, existing["id"], sources, dependencies)
+    if _lapsed(connection, conversation, proposal.kind, sources):
+        return False
     created = connection.execute(
         """
         INSERT INTO knowledge.candidates
@@ -195,6 +248,48 @@ def _stage(
         (candidate,),
     )
     return True
+
+
+def _lapsed(
+    connection: Connection, conversation: UUID, kind: str, sources: list[SourceRevision]
+) -> bool:
+    """Whether an expired candidate already offered all of this evidence.
+
+    Expiry erases the text, so the match uses source revisions and retains no content.
+    A new or edited source is new evidence.
+    """
+    return (
+        connection.execute(
+            """
+            SELECT 1 FROM knowledge.candidates lapsed
+             WHERE lapsed.conversation_id = %s AND lapsed.kind = %s AND NOT lapsed.source_redacted
+               AND (lapsed.status = 'expired' OR (lapsed.status = 'pending'
+                    AND lapsed.updated_at <= clock_timestamp() - interval '30 days'))
+               AND NOT EXISTS (
+                 SELECT 1 FROM unnest(%s::uuid[], %s::timestamptz[], %s::text[], %s::bigint[])
+                          AS offered(message_id, edited_at, quote_author, quote_at)
+                  WHERE NOT EXISTS (
+                    SELECT 1 FROM knowledge.candidate_sources link
+                     WHERE link.candidate_id = lapsed.id AND link.source_version_set
+                       AND link.message_id = offered.message_id
+                       AND link.source_edited_at IS NOT DISTINCT FROM offered.edited_at
+                       AND link.source_quote_author_key IS NOT DISTINCT FROM offered.quote_author
+                       AND link.source_quote_ts_ms IS NOT DISTINCT FROM offered.quote_at
+                  )
+               )
+             LIMIT 1
+            """,
+            (
+                conversation,
+                kind,
+                [source.id for source in sources],
+                [source.edited_at for source in sources],
+                [source.quote_author_key for source in sources],
+                [source.quote_ts_ms for source in sources],
+            ),
+        ).fetchone()
+        is not None
+    )
 
 
 def _refresh(

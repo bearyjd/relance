@@ -1,6 +1,7 @@
 import asyncio
 import os
 import secrets
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -18,7 +19,13 @@ from relance.extraction.reader import IngestReader, Snapshot
 from relance.ingest.app import create_app
 from relance.ingest.store import IngestStore
 from relance.knowledge import proposals
-from relance.knowledge.candidates import Action, CandidateStore, CandidateText
+from relance.knowledge.candidates import (
+    Action,
+    CandidateStore,
+    CandidateText,
+    InvalidDecision,
+)
+from relance.knowledge.dispatch import SubmissionPermit
 from relance.knowledge.proposals import StaleKnowledgeSources, propose
 
 
@@ -60,20 +67,35 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
             return captured
 
     class LockCheckingProvider:
-        async def extract(self, request: ExtractionInput) -> object:
-            assert request["context"][0]["text"] == "Changed fixture"
+        async def submit(
+            self, request: ExtractionInput, permit: SubmissionPermit
+        ) -> Awaitable[object]:
             with psycopg.connect(url) as competing, pytest.raises(psycopg.errors.LockNotAvailable):
+                competing.execute(
+                    "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE NOWAIT", (scope,)
+                )
+            permit.send(lambda: None)
+            return self.respond(request)
+
+        async def respond(self, request: ExtractionInput) -> object:
+            assert request["context"][0]["text"] == "Changed fixture"
+            await asyncio.sleep(0.2)
+            with psycopg.connect(url) as competing:
                 competing.execute(
                     "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE NOWAIT", (scope,)
                 )
             return await FakeLLM().extract(request)
 
     class NeverDispatch:
-        async def extract(self, request: ExtractionInput) -> object:
+        async def submit(
+            self, request: ExtractionInput, permit: SubmissionPermit
+        ) -> Awaitable[object]:
             raise AssertionError("A stale prompt was dispatched")
 
     class StalledProvider:
-        async def extract(self, request: ExtractionInput) -> object:
+        async def submit(
+            self, request: ExtractionInput, permit: SubmissionPermit
+        ) -> Awaitable[object]:
             await asyncio.Event().wait()
             raise AssertionError("Expected the provider call to time out")
 
@@ -88,7 +110,7 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
                 await editing.aclose()
 
             with monkeypatch.context() as change:
-                change.setattr(proposals, "DISPATCH_SECONDS", 0.05)
+                change.setattr(proposals, "SUBMIT_SECONDS", 0.05)
                 with pytest.raises(TimeoutError):
                     await propose(url, reader, StalledProvider(), scope, {source}, timezone="UTC")
             with psycopg.connect(url) as competing:
@@ -115,6 +137,39 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
                 == 1
             )
             assert await propose(url, reader, FakeLLM(), scope, {source}, timezone="UTC") == 0
+            stale = ingest.ingest(
+                {
+                    "sourceUuid": sender,
+                    "dataMessage": {
+                        "timestamp": sent + 1,
+                        "message": "We decided to expire this synthetic note",
+                    },
+                }
+            )
+            assert stale is not None
+            assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 1
+            with psycopg.connect(url) as connection:
+                connection.execute(
+                    "UPDATE knowledge.candidates SET updated_at = now() - interval '31 days' "
+                    "WHERE conversation_id = %s AND body LIKE %s",
+                    (scope, "%expire this%"),
+                )
+            assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 0
+            assert CandidateStore(url).expire() >= 1
+            assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 0
+            ingest.ingest(
+                {
+                    "sourceUuid": sender,
+                    "editMessage": {
+                        "targetSentTimestamp": sent + 1,
+                        "dataMessage": {
+                            "timestamp": sent + 3,
+                            "message": "We decided to revise this synthetic note",
+                        },
+                    },
+                }
+            )
+            assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 1
             with psycopg.connect(url) as connection:
                 row = connection.execute(
                     "SELECT id, ref FROM knowledge.candidates WHERE conversation_id = %s", (scope,)
@@ -152,6 +207,18 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
             )
             assert replay is not None and replay != source
             assert await propose(url, reader, FakeLLM(), scope, {replay}, timezone="UTC") == 0
+            with psycopg.connect(url) as connection:
+                duplicate = connection.execute(
+                    "INSERT INTO knowledge.candidates (kind, conversation_id, subject, body, "
+                    "confidence, original_subject, original_body) "
+                    "SELECT kind, conversation_id, original_subject, original_body, confidence, "
+                    "original_subject, original_body FROM knowledge.candidates WHERE id = %s "
+                    "RETURNING ref",
+                    (candidate,),
+                ).fetchone()
+            assert duplicate is not None
+            with pytest.raises(InvalidDecision, match="was rejected"):
+                reviews.decide(scope, duplicate[0], Action.APPROVE, expected_revision=1)
             reviews.decide(scope, ref, Action.UNDO, expected_revision=4)
             approved = reviews.decide(scope, ref, Action.APPROVE, expected_revision=5)
             assert approved.note is not None

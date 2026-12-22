@@ -78,10 +78,20 @@ def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
     available.fetchall.return_value = []
     candidate.fetchone.return_value["source_redacted"] = False
     transaction.reset_mock()
-    transaction.execute.side_effect = [read_committed, consent, candidate, stamp, linked, available]
+    not_rejected = MagicMock()
+    not_rejected.fetchone.return_value = None
+    transaction.execute.side_effect = [
+        read_committed,
+        consent,
+        candidate,
+        stamp,
+        not_rejected,
+        linked,
+        available,
+    ]
     with pytest.raises(InvalidDecision, match="unavailable sources"):
         decision()
-    assert transaction.execute.call_count == 6
+    assert transaction.execute.call_count == 7
 
 
 def test_user_edit_and_expiry_inputs_are_bounded() -> None:
@@ -119,6 +129,7 @@ def test_candidate_approval_checks_dependencies_before_enqueuing_vault_write() -
             }
         ),
         cursor(one={"checked_at": now}),
+        cursor(),
         cursor(one={"linked": 1, "unavailable": 0}),
         cursor(many=[{"id": uuid4()}]),
         cursor(),
@@ -131,7 +142,7 @@ def test_candidate_approval_checks_dependencies_before_enqueuing_vault_write() -
     )
     assert decision.note == note and decision.status == "approved"
     calls = transaction.execute.call_args_list
-    assert "candidate_dependencies" in calls[5].args[0]
-    assert calls[6].args[1][3:6] == (now, "approved", now)
+    assert "candidate_dependencies" in calls[6].args[0]
+    assert calls[7].args[1][3:6] == (now, "approved", now)
     assert "VALUES (%s, 'vault', 'upsert')" in calls[-1].args[0]
     assert calls[-1].args[1] == (note,)

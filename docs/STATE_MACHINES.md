@@ -55,14 +55,23 @@ stateDiagram-v2
 
 An authenticated ingest snapshot carries the conversation's consent generation. Under the
 conversation lock used by ingest mutations, the knowledge worker verifies that generation
-and the current revision of every model-visible message before passing the prompt to the
-provider. Because the existing provider interface combines transmission and response, this
-path limits the provider call to four seconds while holding that lock. The writer checks
-the same generation and source revisions before storing output. Turning knowledge off
-and on invalidates earlier snapshots. A production dispatcher with a longer response
-budget needs a separate, acknowledged submission boundary.
+and the current revision of every model-visible message, then hands the prompt to a
+transport through a single-use submission permit. The permit refuses once its four-second
+deadline passes or the worker closes it. The worker stops waiting at that deadline even if
+the transport ignores cancellation, and PostgreSQL ends a transaction left idle for five
+seconds. The lock is released once submission is acknowledged, and the response has a
+separate 90-second budget. A later response is rejected. The writer checks the same
+generation and source revisions before storing output, so turning knowledge off and on
+invalidates earlier snapshots.
+
+The handoff point is the permitted write: withdrawing consent afterwards cannot recall a
+prompt already sent. A transport's write must not block. The subscription transports do not
+implement this boundary yet, so they cannot be used for knowledge extraction.
 
 A refreshed candidate can replace the revisions used for approval. All previously visible
 source IDs remain available to erasure handling, and an erased historical source prevents
 approval before the collector runs. An active rejection takes precedence over a pending
-match. A pending candidate past its review deadline cannot be revived by extraction.
+match, and blocks approval of matching pending text until the owner undoes it. A pending
+candidate past its review deadline cannot be revived by extraction. A proposal whose sources
+were all cited by an expired candidate of the same kind is not staged again; a new or edited
+source counts as new evidence.

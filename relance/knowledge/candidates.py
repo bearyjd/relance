@@ -98,10 +98,11 @@ class CandidateStore:
             if isolation is None or isolation["transaction_isolation"] != "read committed":
                 raise InvalidDecision("Candidate decisions require read committed isolation")
             # Every ingest mutation takes this conversation row FOR UPDATE before touching
-            # messages. Keep the approval and source version check inside the shared lock.
+            # messages. Keep the approval and source version check inside this lock, which
+            # also serializes decisions so a rejection cannot race a duplicate's approval.
             policy = connection.execute(
                 "SELECT 1 FROM ingest.conversations WHERE id = %s "
-                "AND enabled AND knowledge_enabled FOR SHARE",
+                "AND enabled AND knowledge_enabled FOR NO KEY UPDATE",
                 (conversation,),
             ).fetchone()
             if policy is None:
@@ -138,6 +139,7 @@ class CandidateStore:
             )
             candidate = row["id"]
             if status == "approved":
+                self._verify_not_rejected(connection, candidate)
                 self._verify_sources(connection, conversation, candidate)
             connection.execute(
                 "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
@@ -177,6 +179,29 @@ class CandidateStore:
                     (note,),
                 )
             return Decision(status, note)
+
+    @staticmethod
+    def _verify_not_rejected(connection: psycopg.Connection[DictRow], candidate: UUID) -> None:
+        rejected = connection.execute(
+            """
+            SELECT 1 FROM knowledge.candidates chosen
+              JOIN knowledge.candidates other
+                ON other.conversation_id = chosen.conversation_id AND other.kind = chosen.kind
+               AND other.id <> chosen.id
+             WHERE chosen.id = %s AND other.status = 'rejected' AND NOT other.source_redacted
+               AND other.decided_at > clock_timestamp() - interval '30 days'
+               AND ((chosen.subject, chosen.body) IN
+                        ((other.subject, other.body),
+                         (other.original_subject, other.original_body))
+                    OR (chosen.original_subject, chosen.original_body) IN
+                        ((other.subject, other.body),
+                         (other.original_subject, other.original_body)))
+             LIMIT 1
+            """,
+            (candidate,),
+        ).fetchone()
+        if rejected is not None:
+            raise InvalidDecision("Matching text was rejected. Undo that rejection first")
 
     @staticmethod
     def _verify_sources(
