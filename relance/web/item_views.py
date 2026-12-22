@@ -33,7 +33,8 @@ class ItemViews:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             rows = connection.execute(
                 """
-                SELECT item.id, item.ref, item.kind, item.status, item.confidence, item.updated_at,
+                SELECT item.id, item.ref, item.kind, item.channel, item.status, item.confidence,
+                       item.updated_at,
                        CASE WHEN item.source_redacted OR safety.hidden THEN 'Source deleted'
                             ELSE item.summary END AS summary,
                        CASE WHEN NOT safety.hidden THEN item.due_hint END AS due_hint,

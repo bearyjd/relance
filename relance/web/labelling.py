@@ -206,7 +206,7 @@ class Labelling:
     def _conversation(connection: Connection, conversation: UUID) -> DictRow:
         # Ingest locks this row to disable or delete, so the reads that follow stay current.
         row = connection.execute(
-            "SELECT id, title, type, knowledge_enabled FROM ingest.conversations "
+            "SELECT id, title, channel, type, knowledge_enabled FROM ingest.conversations "
             "WHERE id = %s AND enabled FOR SHARE",
             (conversation,),
         ).fetchone()

@@ -127,7 +127,9 @@ def test_a_refused_item_command_saves_nothing(
 ) -> None:
     text, refs, calls = run(command, {"relay_lock_item": locked})
     assert text.startswith(answer) and refs == ()
-    assert [name for name, _ in calls] == ["relay_lock_item"]
+    # A refusal about a changed or closed item looks up its channel for the mark. None writes.
+    looked_up = ["relay_items"] if "changed" in answer or "already done" in answer else []
+    assert [name for name, _ in calls] == ["relay_lock_item", *looked_up]
 
 
 @pytest.mark.parametrize(
@@ -150,7 +152,10 @@ def test_candidate_answers(run: Run, code: str | None, answer: str) -> None:
         Ref("candidate", 5, SHOWN),
     )
     assert text.startswith(answer)
-    assert calls == [("relay_decide_candidate", (5, "approve", None, SHOWN))]
+    assert calls == [
+        ("relay_decide_candidate", (5, "approve", None, SHOWN)),
+        ("relay_candidate_channel", (5,)),
+    ]
     assert [(ref, ref.version) for ref in refs] == (
         [(Ref("candidate", 5), "8")] if code is None else []
     )

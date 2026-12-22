@@ -27,6 +27,7 @@ from fastapi.templating import Jinja2Templates
 from psycopg.rows import DictRow
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from relance.channels import channel_tag
 from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.db.fields import FieldProtector, InvalidProtectedField
@@ -210,6 +211,7 @@ def create_app(
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.mount("/assets", StaticFiles(directory=ROOT / "static"), name="assets")
     templates = Jinja2Templates(directory=ROOT / "templates")
+    templates.env.filters["channel_tag"] = channel_tag
     login_lock = asyncio.Lock()
     failures: deque[float] = deque()
     uploads = Uploads()
@@ -378,7 +380,7 @@ def create_app(
         return display(
             request,
             "messages.html",
-            title=row["title"],
+            title=channel_tag(row.get("channel")) + row["title"],
             csrf=sessions.csrf(token),
             messages=history,
         )
@@ -812,7 +814,7 @@ def create_app(
             return display(
                 request,
                 "label_messages.html",
-                title=policy["title"],
+                title=channel_tag(policy.get("channel")) + policy["title"],
                 csrf=sessions.csrf(token),
                 conversation=conversation,
                 messages=messages,
@@ -834,7 +836,7 @@ def create_app(
             return display(
                 request,
                 "label_segment.html",
-                title=view.conversation["title"],
+                title=channel_tag(view.conversation.get("channel")) + view.conversation["title"],
                 csrf=sessions.csrf(token),
                 view=view,
                 others=[party for party in view.participants if party != "me"],
@@ -1011,7 +1013,7 @@ def create_app(
             request,
             "import.html",
             status=422 if error else 200,
-            title=f"Import into {scope['title']}",
+            title=f"Import into {channel_tag(scope.get('channel'))}{scope['title']}",
             csrf=sessions.csrf(token),
             conversation=scope["id"],
             error=error,

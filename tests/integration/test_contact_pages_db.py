@@ -158,7 +158,9 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             token, lambda tx: views.render(tx, contact, lambda page: page)
         )
         assert page.contact["vip"]
-        assert page.notes == [{"subject": "Synthetic title", "body": "A private fixture"}]
+        assert page.notes == [
+            {"subject": "Synthetic title", "body": "A private fixture", "channel": "signal"}
+        ]
         with psycopg.connect(url) as connection:
             assert connection.execute(
                 "SELECT entry.sink, entry.op FROM knowledge.sink_deliveries entry "

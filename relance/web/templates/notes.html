@@ -5,8 +5,8 @@
   <ol class="messages">
     {% for row in notes %}
       <li>
-        {% if row.title %}<small><a href="/conversations/{{ row.conversation_id }}">{{ row.title }}</a></small>{% endif %}
-        <h2>{{ row.subject }}</h2>
+        {% if row.title %}<small><a href="/conversations/{{ row.conversation_id }}">{{ row.channel | channel_tag }}{{ row.title }}</a></small>{% endif %}
+        <h2>{{ row.channel | channel_tag }}{{ row.subject }}</h2>
         <p>{{ row.body }}</p>
       </li>
     {% endfor %}

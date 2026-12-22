@@ -111,7 +111,7 @@ def _scope(connection: Connection, *, knowledge: bool) -> list[DictRow]:
     if isolation is None or isolation["transaction_isolation"] != "read committed":
         raise RuntimeError("Knowledge pages require read committed isolation")
     return connection.execute(
-        "SELECT id, title, knowledge_enabled FROM ingest.conversations "
+        "SELECT id, title, channel, knowledge_enabled FROM ingest.conversations "
         "WHERE enabled AND (knowledge_enabled OR NOT %s) ORDER BY id FOR SHARE",
         (knowledge,),
     ).fetchall()
@@ -131,6 +131,7 @@ class KnowledgeViews:
             raise ValueError("Unknown candidate list")
         scope = _scope(connection, knowledge=True)
         titles = {row["id"]: row["title"] for row in scope}
+        channels = {row["id"]: row["channel"] for row in scope}
         rows = connection.execute(
             CANDIDATES,
             {
@@ -143,6 +144,7 @@ class KnowledgeViews:
         ).fetchall()
         for row in rows:
             row["title"] = titles[row["conversation_id"]]
+            row["channel"] = channels[row["conversation_id"]]
             if not row["current"]:
                 # A source edit may have removed text the candidate repeats. Show only that it
                 # is waiting for a fresh extraction.
@@ -160,6 +162,7 @@ class KnowledgeViews:
         """Draw up to LIMIT notes, newest first, starting after the ``after`` key."""
         scope = _scope(connection, knowledge=False)
         titles = {row["id"]: row["title"] for row in scope}
+        channels = {row["id"]: row["channel"] for row in scope}
         consented = [row["id"] for row in scope if row["knowledge_enabled"]]
         rows = connection.execute(
             NOTES,
@@ -173,4 +176,5 @@ class KnowledgeViews:
         ).fetchall()
         for row in rows:
             row["title"] = titles.get(row["conversation_id"])
+            row["channel"] = channels.get(row["conversation_id"])
         return draw(rows[:LIMIT], len(rows) > LIMIT)

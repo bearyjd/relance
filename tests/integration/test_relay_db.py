@@ -310,6 +310,7 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
             "crm.relay_toggle_ignored",
             "ingest.relay_contacts",
             "knowledge.relay_add_note",
+            "knowledge.relay_candidate_channel",
             "knowledge.relay_count_notes",
             "knowledge.relay_decide_candidate",
             "relay.open_items",
