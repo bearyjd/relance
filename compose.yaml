@@ -49,6 +49,7 @@ services:
       - web-password:/run/relance/web-password
       - web-db:/run/relance/web-db
       - ingest-db:/run/relance/ingest-db
+      - worker-db:/run/relance/worker-db
       - relay-db:/run/relance/relay-db
       - signal-socket:/run/relance/socket
 
@@ -63,6 +64,7 @@ services:
       - field:/run/relance/field
       - web-db:/run/relance/web-db:ro
       - ingest-db:/run/relance/ingest-db:ro
+      - worker-db:/run/relance/worker-db:ro
       - relay-db:/run/relance/relay-db:ro
     networks: [database]
     depends_on:
@@ -125,6 +127,25 @@ services:
       migrate: {condition: service_completed_successfully}
       gateway: {condition: service_started}
 
+  # Internal network only: no field key, no gateway token and no route to a provider.
+  worker:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "worker"]
+    environment:
+      <<: *owner
+      RELANCE_INGEST_ORIGIN: http://ingest:8000
+      RELANCE_INGEST_READ_TOKEN_FILE: /run/relance/ingest-read/value
+      RELANCE_CRM_ENABLED: ${RELANCE_CRM_ENABLED:-true}
+      RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
+    volumes:
+      - ingest-read:/run/relance/ingest-read:ro
+      - worker-db:/run/relance/worker-db:ro
+    networks: [database]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      ingest: {condition: service_started}
+
   # No field key: the relay cannot read a message body.
   relay:
     <<: *app
@@ -176,6 +197,7 @@ volumes:
   pgdata: {}
   web-db: {}
   ingest-db: {}
+  worker-db: {}
   relay-db: {}
   field: {}
   gateway-ingest: {}
