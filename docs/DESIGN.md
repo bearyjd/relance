@@ -286,8 +286,9 @@ disabled ones refuse. The web role has no write access to messages: two database
 
 ### Purge
 
-The owner opens `/purge/contact/<id>` or `/purge/conversation/<id>` from Contacts or Settings. The page
-shows what goes, lists messages elsewhere that match the name (reading R4), and needs a confirmation of
+The owner opens `/purge/contact/<id>` or `/purge/conversation/<id>` from Contacts or Settings.
+`/purge/contact` lists the name of everyone who can be purged, including people who only reacted and people
+whose conversations are all disabled. The page of a purge shows what goes, lists messages elsewhere that match the name (reading R4), and needs a confirmation of
 exactly the scope it showed. A scope that changed meanwhile is refused.
 
 The name search uses each part of the person's names and of the titles of their one-to-one
@@ -305,7 +306,8 @@ take too long are replaced by a note, so a large history never blocks the purge.
 writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
 being purged. The worker's `collect` job calls `core.advance_purge`, which commits up to 100 messages at a
 time with everything derived from them, and picks its rows by what is left. An interrupted purge therefore
-resumes at the next run. Each step also invalidates a page of events the collector has already read.
+resumes at the next run. A purge whose step fails waits 5 seconds, then longer each time up to 5 minutes,
+while the others go on, and Settings says so. Each step also invalidates a page of events the collector has already read.
 When the database is clean the purge forgets its IDs. Its row goes once the vault has removed every file.
 Neither role can delete a message itself: both only execute these functions.
 

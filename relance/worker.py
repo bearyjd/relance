@@ -122,16 +122,20 @@ def build_jobs(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) ->
 
     async def collect(_: datetime) -> int:
         # Neither may hold up the other: a purge needs no ingest service, and a purge that
-        # fails must not delay erasures. Its error is still reported and retried.
+        # fails must not delay erasures or other purges. Its error is still reported and
+        # retried. A second failure ends the steps, as each can take the whole time limit.
         failure = None
         more = False
-        try:
-            for _step in range(PURGE_STEPS):
+        for _step in range(PURGE_STEPS):
+            try:
                 more = await asyncio.to_thread(queue.advance_purge, limit=BATCH)
-                if not more:
+            except psycopg.Error as error:
+                if failure is not None:
                     break
-        except psycopg.Error as error:
-            failure = error
+                failure = error
+                continue
+            if not more:
+                break
         collected = await collect_events(queue, ingest, limit=BATCH)
         if failure is not None:
             raise failure

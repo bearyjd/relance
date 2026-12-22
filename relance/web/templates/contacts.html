@@ -11,4 +11,5 @@
 {% else %}
   <p>No contacts in enabled conversations.</p>
 {% endif %}
+{% if purges_enabled %}<p><a href="/purge/contact">Purge a contact who is not listed here</a></p>{% endif %}
 {% endblock %}

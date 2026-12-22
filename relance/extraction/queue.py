@@ -1,6 +1,7 @@
 """Advance a durable ingest cursor with body-free jobs and source redactions."""
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -60,12 +61,22 @@ class ExtractionQueue:
             return int(row[0]), int(row[1])
 
     def advance_purge(self, *, limit: int = 100) -> bool:
-        """Commit one step of the oldest unfinished purge. True means another step is ready."""
-        with psycopg.connect(self._url, **LIMITS) as connection:
-            row = connection.execute("SELECT core.advance_purge(%s)", (limit,)).fetchone()
-            if row is None:
-                raise RuntimeError("The purge step returned no result")
-            return bool(row[0])
+        """Commit one step of the first purge that is due. True means another step is ready.
+
+        A purge whose step the database refused is postponed, so that the next call can go on
+        with another one.
+        """
+        try:
+            with psycopg.connect(self._url, **LIMITS) as connection:
+                row = connection.execute("SELECT core.advance_purge(%s)", (limit,)).fetchone()
+        except psycopg.Error as error:
+            if error.sqlstate is not None:  # otherwise the database was not reached
+                with suppress(psycopg.Error), psycopg.connect(self._url, **LIMITS) as connection:
+                    connection.execute("SELECT core.postpone_purge()")
+            raise
+        if row is None:
+            raise RuntimeError("The purge step returned no result")
+        return bool(row[0])
 
     def pending(self) -> int:
         """Count the messages waiting for extraction, without reading what they are."""

@@ -88,6 +88,7 @@ class Tables:
         self.chats = [{"id": uuid4(), "title": "Example team"}]
         self.bodies: list[dict[str, Any]] = []
         self.answer: str | None = "accepted"
+        self.failing = False
         self.slow: tuple[str, ...] = ()  # queries that run into their time limit
 
     def transaction(self) -> nullcontext[None]:
@@ -132,11 +133,18 @@ class Tables:
                 if values["stamp"] is None or row["sent_ts_ms"] < values["stamp"]
             ]
             result.fetchall.return_value = rows[: values["batch"]]
+        elif "web_purge_contacts" in query:
+            skipped, size = values
+            result.fetchall.return_value = [
+                {"id": uuid4(), "display_name": name, "whatsapp": name == "Wendy"}
+                for name in self.names[skipped : skipped + size]
+            ]
         elif "FROM core.purges" in query:
             result.fetchall.return_value = [
                 {
                     "kind": "contact",
                     "cleared": False,
+                    "failing": self.failing,
                     "requested_at": datetime(2026, 2, 3, 9, 15, tzinfo=UTC),
                 }
             ]
@@ -308,6 +316,29 @@ def test_the_screen_escapes_names_and_asks_for_confirmation() -> None:
     assert "Purges in progress" in settings
     assert f"/purge/conversation/{browser.tables.chat}" in settings
     assert "<b>Off</b>" not in settings
+    assert "The last step failed" not in settings
+    browser.tables.failing = True
+    assert "The last step failed" in browser.client.get("/settings").text
+
+
+def test_the_list_of_contacts_is_paged_and_escaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    browser = Browser()
+    monkeypatch.setattr(purges, "PEOPLE_PAGE", 2)
+    browser.tables.names = ["<script>x</script>", "", "Wendy"]
+    first = browser.client.get("/purge/contact").text
+    assert "&lt;script&gt;x" in first and "<script>x" not in first and "Unnamed" in first
+    assert "?page=2" in first and "Previous page" not in first and "Wendy" not in first
+    second = browser.client.get("/purge/contact?page=2").text
+    assert '[WA] <bdi class="name">Wendy</bdi>' in second
+    assert "?page=1" in second and "Next page" not in second
+    assert "No contacts on this page." in browser.client.get("/purge/contact?page=9").text
+    browser.tables.names = []
+    assert "No contacts to purge." in browser.client.get("/purge/contact").text
+    for page in ("0", "10001", "x"):
+        assert browser.client.get(f"/purge/contact?page={page}").status_code == 422
+    browser.client.cookies.clear()
+    browser.sessions.active.return_value = False
+    assert browser.client.get("/purge/contact").status_code == 303
 
 
 def re_checkbox(page: str) -> bool:
@@ -340,6 +371,7 @@ def test_without_the_feature_there_is_no_screen_or_link() -> None:
     browser = Browser(wired=False)
     assert browser.client.get(f"/purge/contact/{TARGET}").status_code == 404
     assert browser.submit() == 404
+    assert browser.client.get("/purge/contact").status_code == 404
     assert "/purge/" not in browser.client.get("/settings").text
 
 
@@ -362,3 +394,24 @@ def test_a_page_read_before_a_purge_step_is_refused(monkeypatch: pytest.MonkeyPa
     for call in (queue.position, queue.advance_purge):
         with pytest.raises(RuntimeError):
             call()
+
+
+def test_a_refused_purge_step_is_postponed_and_still_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect = MagicMock()
+    execute = connect.return_value.__enter__.return_value.execute
+    connect.return_value.__exit__.return_value = False
+    monkeypatch.setattr("relance.extraction.queue.psycopg.connect", connect)
+    queue = ExtractionQueue("unused")
+    for postponed in (MagicMock(), psycopg.OperationalError("synthetic")):
+        execute.side_effect = [psycopg.errors.QueryCanceled(), postponed]
+        with pytest.raises(psycopg.errors.QueryCanceled):
+            queue.advance_purge()
+        assert execute.call_args.args == ("SELECT core.postpone_purge()",)
+    # Without an answer from the server there is nothing to postpone.
+    connect.reset_mock()
+    connect.side_effect = psycopg.OperationalError("synthetic")
+    with pytest.raises(psycopg.OperationalError):
+        queue.advance_purge()
+    connect.assert_called_once()

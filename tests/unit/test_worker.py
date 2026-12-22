@@ -146,6 +146,16 @@ def test_purge_steps_and_collection_do_not_hold_each_other_up(
     with pytest.raises(psycopg.OperationalError):
         asyncio.run(run())
     collected.assert_awaited_once()
+    # One failure leaves the other purges their turn. A second one ends the steps.
+    for answers, calls in (
+        ([psycopg.OperationalError("synthetic"), True, False], 3),
+        ([psycopg.OperationalError("synthetic")] * 3, 2),
+    ):
+        step.reset_mock()
+        step.side_effect = answers
+        with pytest.raises(psycopg.OperationalError):
+            asyncio.run(run())
+        assert step.call_count == calls
 
 
 @pytest.mark.parametrize("mode", ["simulator", "live"])

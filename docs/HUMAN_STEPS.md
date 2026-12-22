@@ -168,7 +168,8 @@ Settings lists the conversations with queued or failed extraction work.
 
 ## Purge a contact or conversation
 
-Use the Purge link on a contact's page or in Settings. The worker does the removing, and Settings shows
+Use the Purge link on a contact's page or in Settings. For someone without a contact page, use "Choose a
+contact to purge" in Settings. The worker does the removing, and Settings shows
 the purge until the vault has finished too. If one stays there, check the `worker` and `vault` services
 as described above. If you made a labelled evaluation set and the labelling page is off, delete
 `data/eval/labelled.jsonl` or turn the page on until the segments are gone.

@@ -8,7 +8,9 @@ down_revision = "0022"
 SIGNATURES = (
     "core.web_purge_scope(text, uuid)",
     "core.web_request_purge(text, uuid, text)",
+    "core.web_purge_contacts(integer, integer)",
     "core.advance_purge(integer)",
+    "core.postpone_purge()",
 )
 
 
@@ -25,7 +27,9 @@ def upgrade() -> None:
             contact_ids       uuid[] NOT NULL,
             identity_ids      uuid[] NOT NULL,
             member_ids        uuid[] NOT NULL,
-            cleared_at        timestamptz
+            cleared_at        timestamptz,
+            failures          integer NOT NULL DEFAULT 0,
+            retry_at          timestamptz NOT NULL DEFAULT clock_timestamp()
         )
     """)
     op.execute("""
@@ -39,6 +43,9 @@ def upgrade() -> None:
     for table, column in (
         ("ingest.messages", "author_identity_id"),
         ("ingest.attachments", "message_id"),
+        ("ingest.reactions", "author_key"),
+        ("ingest.identities", "contact_id"),
+        ("ingest.merge_dismissals", "second_identity_id"),
         ("ingest.events", "message_id"),
         ("crm.item_events", "item_id"),
         ("crm.item_classification_sources", "message_id"),
@@ -103,6 +110,26 @@ def upgrade() -> None:
                 target_kind, contact_ids, identity_ids, conversation_ids)::text, 'UTF8')), 'hex');
             RETURN NEXT;
         END;
+        $$
+    """)
+    # Everyone the owner can purge, whatever they left and wherever: a name and nothing else. A
+    # contact merged into another is purged with that one, and one being purged is not offered.
+    op.execute("""
+        CREATE FUNCTION core.web_purge_contacts(skipped integer, size integer) RETURNS TABLE (
+            id uuid, display_name text, whatsapp boolean
+        ) LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+            SELECT contact.id, contact.display_name, EXISTS (
+                       SELECT 1 FROM ingest.identities identity
+                        WHERE identity.contact_id = contact.id AND identity.channel = 'whatsapp')
+              FROM ingest.contacts contact
+             WHERE NOT EXISTS (
+                       SELECT 1 FROM core.purges purge WHERE contact.id = ANY(purge.contact_ids))
+               AND (EXISTS (SELECT 1 FROM ingest.identities identity
+                             WHERE identity.contact_id = contact.id)
+                    OR NOT EXISTS (SELECT 1 FROM ingest.merge_log log
+                                    WHERE log.source_contact_id = contact.id
+                                      AND log.undone_at IS NULL))
+             ORDER BY lower(contact.display_name), contact.id OFFSET skipped LIMIT size
         $$
     """)
     # Records the purge and detaches its target in one commit. From then on a message from the
@@ -183,6 +210,7 @@ def upgrade() -> None:
             candidate_keys uuid[];
             note_keys uuid[] := '{}';
             quoting uuid[] := '{}';
+            used uuid[];
             gone uuid[];
             people uuid[];
         BEGIN
@@ -190,8 +218,9 @@ def upgrade() -> None:
                OR current_setting('transaction_isolation') <> 'read committed' THEN
                 RAISE EXCEPTION 'Invalid purge step' USING ERRCODE = '22023';
             END IF;
-            SELECT * INTO purge FROM core.purges WHERE cleared_at IS NULL
-             ORDER BY requested_at, id LIMIT 1 FOR UPDATE SKIP LOCKED;
+            SELECT * INTO purge FROM core.purges
+             WHERE cleared_at IS NULL AND retry_at <= clock_timestamp()
+             ORDER BY retry_at, id LIMIT 1 FOR UPDATE SKIP LOCKED;
             IF NOT FOUND THEN
                 -- Only the vault is left. A removal without a note comes from a purge.
                 finished := ARRAY(SELECT id FROM core.purges WHERE cleared_at IS NOT NULL);
@@ -209,6 +238,9 @@ def upgrade() -> None:
                 RETURN false;
             END IF;
 
+            IF purge.failures > 0 THEN
+                UPDATE core.purges SET failures = 0 WHERE id = purge.id;
+            END IF;
             PERFORM 1 FROM core.extraction_cursor FOR UPDATE;
             PERFORM 1 FROM ingest.contacts contact
              WHERE contact.id = ANY(purge.contact_ids) OR contact.id IN (
@@ -316,17 +348,23 @@ def upgrade() -> None:
             PERFORM 1 FROM ingest.identities
              WHERE id = ANY(purge.identity_ids) OR id = ANY(purge.member_ids)
              ORDER BY id FOR UPDATE;
+            -- Each table is read once for all members. A test per member costs members times
+            -- rows, which a large group turns into a step that can never finish.
+            used := ARRAY(
+                SELECT author_identity_id FROM ingest.messages
+                 WHERE author_identity_id = ANY(purge.member_ids)
+                UNION
+                SELECT author_key::uuid FROM ingest.reactions
+                 WHERE author_key = ANY(purge.member_ids::text[])
+                UNION
+                SELECT identity_id FROM crm.items WHERE identity_id = ANY(purge.member_ids)
+                UNION
+                SELECT identity_id FROM knowledge.candidates
+                 WHERE identity_id = ANY(purge.member_ids));
             gone := ARRAY(
-                SELECT identity.id FROM ingest.identities identity
-                 WHERE identity.id = ANY(purge.identity_ids) OR (
-                     identity.id = ANY(purge.member_ids)
-                     AND NOT EXISTS (SELECT 1 FROM ingest.messages
-                                      WHERE author_identity_id = identity.id)
-                     AND NOT EXISTS (SELECT 1 FROM ingest.reactions
-                                      WHERE author_key = identity.id::text)
-                     AND NOT EXISTS (SELECT 1 FROM crm.items WHERE identity_id = identity.id)
-                     AND NOT EXISTS (SELECT 1 FROM knowledge.candidates
-                                      WHERE identity_id = identity.id)));
+                SELECT id FROM ingest.identities
+                 WHERE id = ANY(purge.identity_ids)
+                    OR (id = ANY(purge.member_ids) AND id <> ALL(used)));
             people := purge.contact_ids || ARRAY(
                 SELECT contact_id FROM ingest.identities WHERE id = ANY(gone)
                 UNION
@@ -340,14 +378,15 @@ def upgrade() -> None:
             DELETE FROM ingest.merge_log
              WHERE moved_identity_ids = '{}' AND source_contact_id = ANY(people);
             -- A contact stays while it has an identity, a note, or a merge that can be undone.
+            used := ARRAY(
+                SELECT contact_id FROM ingest.identities WHERE contact_id = ANY(people)
+                UNION
+                SELECT contact_id FROM knowledge.notes WHERE contact_id = ANY(people)
+                UNION
+                SELECT source_contact_id FROM ingest.merge_log
+                 WHERE source_contact_id = ANY(people) AND undone_at IS NULL);
             people := ARRAY(
-                SELECT contact.id FROM ingest.contacts contact
-                 WHERE contact.id = ANY(people)
-                   AND NOT EXISTS (SELECT 1 FROM ingest.identities
-                                    WHERE contact_id = contact.id)
-                   AND NOT EXISTS (SELECT 1 FROM knowledge.notes WHERE contact_id = contact.id)
-                   AND NOT EXISTS (SELECT 1 FROM ingest.merge_log
-                                    WHERE source_contact_id = contact.id AND undone_at IS NULL));
+                SELECT id FROM ingest.contacts WHERE id = ANY(people) AND id <> ALL(used));
             DELETE FROM ingest.merge_log
              WHERE source_contact_id = ANY(people) OR target_contact_id = ANY(people);
             DELETE FROM crm.contact_prefs WHERE contact_id = ANY(people);
@@ -377,6 +416,20 @@ def upgrade() -> None:
              WHERE id = purge.id;
             RETURN true;
         END;
+        $$
+    """)
+    # The worker calls this after a step failed and rolled back. The purge waits, longer each
+    # time, so that the others go on. Ordering by retry_at makes this the one that just failed.
+    op.execute("""
+        CREATE FUNCTION core.postpone_purge() RETURNS void
+        LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+            UPDATE core.purges
+               SET failures = failures + 1,
+                   retry_at = clock_timestamp()
+                       + least(300, 5 * 2 ^ least(failures, 10)) * interval '1 second'
+             WHERE id = (SELECT id FROM core.purges
+                          WHERE cleared_at IS NULL AND retry_at <= clock_timestamp()
+                          ORDER BY retry_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
         $$
     """)
     for signature in SIGNATURES:

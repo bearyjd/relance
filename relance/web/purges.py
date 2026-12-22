@@ -26,6 +26,7 @@ SCAN_SECONDS = 4
 SCAN_MESSAGES = 20_000
 SCAN_BATCH = 200
 SCAN_BODY_BYTES = 262_144
+PEOPLE_PAGE = 100
 MAX_NAMES = 50
 
 # Rows are found from the messages through an index, never by testing each row in Relance.
@@ -173,6 +174,22 @@ class Purges:
     def __init__(self, protector: FieldProtector) -> None:
         self._protector = protector
 
+    def contacts(self, connection: Connection, page: int) -> tuple[list[DictRow], bool]:
+        """One page of everyone who can be purged, and whether more follow."""
+        rows = connection.execute(
+            "SELECT id, display_name, whatsapp FROM core.web_purge_contacts(%s, %s)",
+            ((page - 1) * PEOPLE_PAGE, PEOPLE_PAGE + 1),
+        ).fetchall()
+        people = [
+            {
+                "id": row["id"],
+                "name": readable(row["display_name"]).strip() or "Unnamed",
+                "channel": "whatsapp" if row["whatsapp"] else "signal",
+            }
+            for row in rows[:PEOPLE_PAGE]
+        ]
+        return people, len(rows) > PEOPLE_PAGE
+
     def page(self, connection: Connection, kind: str, target: UUID) -> PurgePage:
         scope = connection.execute(
             "SELECT contact_ids, identity_ids, conversation_ids, seen "
@@ -313,7 +330,7 @@ class Purges:
 
     def running(self, connection: Connection) -> list[DictRow]:
         rows = connection.execute(
-            "SELECT kind, requested_at, cleared_at IS NOT NULL AS cleared FROM core.purges "
-            "ORDER BY requested_at, id"
+            "SELECT kind, requested_at, cleared_at IS NOT NULL AS cleared, "
+            "failures > 0 AS failing FROM core.purges ORDER BY requested_at, id"
         ).fetchall()
         return [{**row, "requested_at": when(row["requested_at"])} for row in rows]

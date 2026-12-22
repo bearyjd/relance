@@ -4,7 +4,7 @@
 <h2>Purges in progress</h2>
 <ul class="rows">
 {% for purge in running %}
-  <li><div>{{ purge.kind | capitalize }}<small>Requested {{ purge.requested_at }}. {{ "Waiting for the vault to remove its files." if purge.cleared else "Removing data." }}</small></div></li>
+  <li><div>{{ purge.kind | capitalize }}<small>Requested {{ purge.requested_at }}. {{ "Waiting for the vault to remove its files." if purge.cleared else "The last step failed and will be tried again." if purge.failing else "Removing data." }}</small></div></li>
 {% endfor %}
 </ul>
 <p>A purge leaves this list when nothing remains. If the labelling page is on, the labelled set follows within a minute.</p>
@@ -80,6 +80,10 @@
   <li><div>{{ row.title }}</div><a href="/purge/conversation/{{ row.id }}" aria-label="Purge {{ row.title }}">Purge</a></li>
 {% endfor %}
 </ul>
+{% endif %}
+{% if purges_enabled %}
+<h2>Purge a contact</h2>
+<p><a href="/purge/contact">Choose a contact to purge</a>, including people from disabled conversations.</p>
 {% endif %}
 <h2>WhatsApp exports</h2>
 <p>Create a conversation here, then import its exported chat into it. Enabling it stores the messages and participant names from the files you import.</p>

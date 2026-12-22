@@ -17,7 +17,7 @@ from uuid import UUID
 import httpx2
 import psycopg
 from anyio import to_thread
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as RoutePath
 from fastapi.responses import RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1065,6 +1065,27 @@ def create_app(
         if purges is None or kind not in PURGE_KINDS:
             raise HTTPException(status_code=404, detail="Purge unavailable")
         return purges
+
+    @app.get("/purge/contact")
+    async def purge_contacts(
+        request: Request, page: Annotated[int, Query(ge=1, le=10_000)] = 1
+    ) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        views = require_purges("contact")
+        people, more = await asyncio.to_thread(
+            sessions.authorized_read, token, lambda tx: views.contacts(tx, page)
+        )
+        return display(
+            request,
+            "purge_contacts.html",
+            title="Purge a contact",
+            csrf=sessions.csrf(token),
+            people=people,
+            page=page,
+            more=more,
+        )
 
     @app.get("/purge/{kind}/{target}")
     async def purge_page(request: Request, kind: str, target: UUID) -> Response:

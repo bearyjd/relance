@@ -1045,6 +1045,177 @@ def test_the_page_loads_for_a_large_purge_among_many_other_items(
     assert world.purge("contact", world.dana_contact) == 303
 
 
+@pytest.mark.parametrize("authors", [1, 300])
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_a_large_group_is_purged_among_many_other_reactions(
+    world: World, authors: int, analyzed: bool
+) -> None:
+    """Every step keeps to the worker's time limit, whatever the planner knows."""
+    with psycopg.connect(world.admin) as connection:
+        big = world.ingest.enable("big", "group", "Big group", knowledge=True)
+        # The first 1000 people write in the group. Some of them, or one, also react and are
+        # noted elsewhere, and all of these must stay.
+        connection.execute(
+            "CREATE TEMP TABLE person AS SELECT n, gen_random_uuid() AS identity, "
+            "gen_random_uuid() AS contact FROM generate_series(1, 1000) n"
+        )
+        connection.execute(
+            "INSERT INTO ingest.contacts (id, display_name) "
+            "SELECT contact, 'Member ' || n FROM person"
+        )
+        connection.execute(
+            "INSERT INTO ingest.identities (id, contact_id, channel, kind, value) "
+            "SELECT identity, contact, 'signal', 'aci', identity::text FROM person"
+        )
+        for scope, first, count, author in (
+            (big, 1, 1000, "n"),
+            (world.other, 10_001, 50_000, None),
+        ):
+            connection.execute(
+                sql.SQL(
+                    "INSERT INTO ingest.messages (conversation_id, author_identity_id, "
+                    "author_key, sent_ts_ms, sent_at, channel, from_me, kind, writer_revision) "
+                    "SELECT {}, author, author::text, n, to_timestamp(n), 'signal', false, "
+                    "'text', 1 FROM (SELECT line AS n, {} AS author "
+                    "FROM generate_series({}, {}) line {}) entry"
+                ).format(
+                    sql.Literal(scope),
+                    sql.SQL("person.identity" if author else "{}::uuid").format(
+                        sql.Literal(world.robin_identity)
+                    ),
+                    sql.Literal(first),
+                    sql.Literal(first + count - 1),
+                    sql.SQL("JOIN person ON person.n = line" if author else ""),
+                )
+            )
+        connection.execute(
+            "INSERT INTO ingest.reactions (message_id, author_key, emoji, reacted_at) "
+            "SELECT source.id, person.identity::text, 'x', now() FROM (SELECT id, "
+            "row_number() OVER () AS place FROM ingest.messages WHERE conversation_id = %s "
+            "AND sent_ts_ms BETWEEN 10001 AND 60000) source "
+            "JOIN person ON person.n = 1 + source.place %% %s",
+            (world.other, authors),
+        )
+    if analyzed:
+        with psycopg.connect(world.admin, autocommit=True) as connection:
+            connection.execute("ANALYZE")
+    assert world.purge("conversation", big) == 303
+    assert world.purge("contact", world.dana_contact) == 303
+    for _ in range(100):
+        if not world.step(100):
+            break
+    assert world.value("SELECT count(*) FROM core.purges WHERE cleared_at IS NULL") == 0
+    assert world.value("SELECT sum(failures) FROM core.purges") == 0
+    members = "SELECT count(*) FROM ingest.contacts WHERE display_name LIKE 'Member %%'"
+    assert world.value(members) == authors
+    assert world.value("SELECT count(*) FROM ingest.reactions") == 50_000
+    assert world.rows("SELECT 1 FROM ingest.conversations WHERE id = %s", big) == []
+    assert world.rows("SELECT 1 FROM ingest.contacts WHERE id = %s", world.dana_contact) == []
+
+
+def test_a_failing_purge_neither_blocks_the_others_nor_is_given_up(world: World) -> None:
+    world.rows(
+        "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN RAISE EXCEPTION 'synthetic'; END $$"
+    )
+    world.rows(
+        "CREATE TRIGGER refuse BEFORE DELETE ON ingest.conversations FOR EACH ROW "
+        "WHEN (OLD.type = 'group') EXECUTE FUNCTION public.refuse()"
+    )
+    assert world.purge("conversation", world.team) == 303
+    assert world.purge("contact", world.dana_contact) == 303
+    with pytest.raises(psycopg.errors.RaiseException):
+        world.collect()
+    # One run was enough for the later purge. The failed one waits and says so.
+    assert world.rows(
+        "SELECT kind, cleared_at IS NULL, failures, retry_at > now() FROM core.purges "
+        "ORDER BY requested_at"
+    ) == [("conversation", True, 1, True), ("contact", False, 0, False)]
+    assert "The last step failed and will be tried again." in world.client.get("/settings").text
+    # It is not tried before its time, then waits longer.
+    world.collect()
+    world.rows("UPDATE core.purges SET retry_at = now() WHERE cleared_at IS NULL")
+    with pytest.raises(psycopg.errors.RaiseException):
+        world.collect()
+    assert world.rows(
+        "SELECT failures, retry_at > now() + interval '8 seconds' FROM core.purges "
+        "WHERE cleared_at IS NULL"
+    ) == [(2, True)]
+    world.rows("DROP TRIGGER refuse ON ingest.conversations")
+    world.rows("UPDATE core.purges SET retry_at = now() WHERE cleared_at IS NULL")
+    world.finish()
+    assert world.left() == []
+
+
+def test_everyone_can_be_purged_from_the_web_pages(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also people who only reacted, and people whose conversations are all disabled."""
+    lee = str(uuid4())
+    world.ingest.ingest(
+        {
+            "sourceUuid": lee,
+            "sourceName": "Lee Reactor",
+            "dataMessage": {
+                "timestamp": world.sent + 1,
+                "groupInfo": {"groupId": "team", "type": "DELIVER"},
+                "reaction": {
+                    "emoji": "\U0001f44d",
+                    "targetAuthorUuid": world.robin,
+                    "targetSentTimestamp": world.value(
+                        "SELECT sent_ts_ms FROM ingest.messages WHERE id = %s", world.plain
+                    ),
+                    "isRemove": False,
+                },
+            },
+        }
+    )
+    lee_contact = world.identity(lee)[1]
+    # Someone of whom only the owner's note is left, as a conversation purge can leave them.
+    noted = world.value(
+        "INSERT INTO ingest.contacts (display_name) VALUES ('Noted Example') RETURNING id"
+    )
+    for scope in (world.direct, world.team, world.whatsapp):
+        assert world.ingest.disable(scope)
+    assert world.client.get(f"/contacts/{world.dana_contact}").status_code == 404
+    for start in ("/settings", "/contacts"):
+        assert 'href="/purge/contact"' in world.client.get(start).text
+
+    def offered() -> dict[str, str]:
+        found, link = {}, "/purge/contact"
+        while True:
+            page = world.client.get(link).text
+            for name, target in re.findall(
+                r'class="name">([^<]+)</bdi></span><a href="/purge/contact/([0-9a-f-]+)"', page
+            ):
+                assert target not in found
+                found[target] = name
+            following = re.search(r'href="([^"]+)">Next page', page)
+            if following is None:
+                return found
+            link = following[1]
+
+    monkeypatch.setattr("relance.web.purges.PEOPLE_PAGE", 1)
+    # The contact merged into Dana goes with her, so it has no entry of its own.
+    assert offered() == {
+        str(world.dana_contact): f"Dana {CANARY}",
+        str(lee_contact): "Lee Reactor",
+        str(noted): "Noted Example",
+        str(world.robin_contact): "Robin Example",
+    }
+    for target in (world.dana_contact, lee_contact, noted):
+        assert world.purge("contact", target) == 303
+        assert str(target) not in offered()
+    world.finish()
+    world.traces |= {lee, "Lee Reactor", "Noted Example"}
+    assert world.left() == []
+    assert offered() == {str(world.robin_contact): "Robin Example"}
+    # Robin's messages in the disabled group are not collateral.
+    assert world.value(
+        "SELECT count(*) FROM ingest.messages WHERE conversation_id = %s", world.team
+    )
+
+
 def test_a_nameless_contact_is_looked_for_by_the_title_of_its_chat(world: World) -> None:
     sender = str(uuid4())
     world.ingest.enable(sender, "direct", "Quillon Example")
@@ -1117,10 +1288,12 @@ def test_roles_can_only_ask_for_or_advance_a_purge(world: World) -> None:
             "INSERT INTO core.purges (kind, conversation_ids, contact_ids, identity_ids, "
             "member_ids) VALUES ('contact', '{}', '{}', '{}', '{}')",
             "SELECT contact_ids FROM core.purges",
+            "SELECT core.postpone_purge()",
         ),
         "worker": (
             "SELECT core.web_request_purge('contact', gen_random_uuid(), '')",
             "SELECT * FROM core.web_purge_scope('contact', gen_random_uuid())",
+            "SELECT * FROM core.web_purge_contacts(0, 1)",
             "SELECT id FROM core.purges",
             "DELETE FROM ingest.messages",
             "DELETE FROM crm.items",
