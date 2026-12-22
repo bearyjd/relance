@@ -81,6 +81,7 @@ def test_staged_candidate_writes_versions_and_always_checks_current_consent(
         fetch_all([source]),
         fetch_one({"cutoff": datetime(2026, 1, 1, tzinfo=UTC)}),
         fetch_one(None),
+        fetch_one({"cutoff": datetime(2026, 1, 1, tzinfo=UTC)}),
         fetch_one(None),
         fetch_one({"id": candidate}),
         MagicMock(),
@@ -123,7 +124,10 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
         fetch_one({"knowledge_generation": 1}),
         fetch_all([row]),
         fetch_one({"cutoff": datetime(2026, 1, 1, tzinfo=UTC)}),
-        fetch_one({"id": candidate, "status": "pending"}),
+        fetch_one(
+            {"id": candidate, "status": "pending", "updated_at": datetime(2026, 2, 1, tzinfo=UTC)}
+        ),
+        fetch_one({"cutoff": datetime(2026, 1, 1, tzinfo=UTC)}),
         fetch_one(None),
     ]
     connection.execute.side_effect = [
@@ -149,10 +153,35 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
     connection.cursor.assert_called_once()
 
     connection.reset_mock()
-    connection.execute.side_effect = [*opening[:5], fetch_one({"?column?": 1})]
+    connection.execute.side_effect = [*opening[:6], fetch_one({"?column?": 1})]
     assert proposals._commit("fixture", scope, 1, versions, candidates) == 0
-    assert connection.execute.call_count == 6
+    assert connection.execute.call_count == 7
     connection.cursor.assert_not_called()
+
+    # The candidate expired while the match waited for its lock. It is not refreshed, and
+    # suppression uses the later cutoff.
+    connection.reset_mock()
+    later = datetime(2026, 2, 2, tzinfo=UTC)
+    connection.execute.side_effect = [
+        *opening[:5],
+        fetch_one({"cutoff": later}),
+        fetch_one({"?column?": 1}),
+    ]
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 0
+    assert connection.execute.call_args.args[1][2] == later
+    connection.cursor.assert_not_called()
+
+    connection.reset_mock()
+    connection.execute.side_effect = [
+        *opening[:5],
+        fetch_one({"cutoff": later}),
+        fetch_one(None),
+        fetch_one({"id": uuid4()}),
+        MagicMock(),
+        MagicMock(),
+    ]
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 1
+    assert "INSERT INTO knowledge.candidates" in connection.execute.call_args_list[7].args[0]
 
 
 def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(

@@ -212,14 +212,11 @@ def _stage(
     if not sources or not subject or not body:
         raise ValueError("A knowledge proposal requires text and sources")
     ids = [source.id for source in sources]
-    # One review cutoff, so matching, suppression and refresh agree on what has expired.
-    clock = connection.execute("SELECT clock_timestamp() - interval '30 days' AS cutoff").fetchone()
-    if clock is None:
-        raise RuntimeError("Could not read the knowledge review clock")
-    cutoff = clock["cutoff"]
+    cutoff = _cutoff(connection)
     existing = connection.execute(
         """
-        SELECT existing.id, existing.status FROM knowledge.candidates existing
+        SELECT existing.id, existing.status, existing.updated_at
+          FROM knowledge.candidates existing
          WHERE existing.conversation_id = %s AND existing.kind = %s AND NOT existing.source_redacted
            AND (
              (existing.status = 'rejected'
@@ -253,12 +250,17 @@ def _stage(
             ids,
         ),
     ).fetchone()
+    # The match may have waited for its row lock. Decide expiry, suppression and refresh on
+    # one cutoff taken after the lock, so a candidate that expired during the wait is treated
+    # as expired everywhere.
+    cutoff = _cutoff(connection)
     if _lapsed(connection, conversation, proposal.kind, sources, cutoff):
         return False
     if existing is not None:
         if existing["status"] != "pending":
             return False
-        return _refresh(connection, existing["id"], sources, dependencies)
+        if existing["updated_at"] > cutoff:
+            return _refresh(connection, existing["id"], sources, dependencies)
     created = connection.execute(
         """
         INSERT INTO knowledge.candidates
@@ -279,6 +281,14 @@ def _stage(
         (candidate,),
     )
     return True
+
+
+def _cutoff(connection: Connection) -> datetime:
+    clock = connection.execute("SELECT clock_timestamp() - interval '30 days' AS cutoff").fetchone()
+    if clock is None:
+        raise RuntimeError("Could not read the knowledge review clock")
+    cutoff: datetime = clock["cutoff"]
+    return cutoff
 
 
 def _lapsed(

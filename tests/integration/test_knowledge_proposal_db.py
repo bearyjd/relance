@@ -183,6 +183,16 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
             assert CandidateStore(url).expire() >= 1
             assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 0
             with psycopg.connect(url) as connection:
+                # Ordinary staging records the digest of the cited quote revision.
+                recorded = connection.execute(
+                    "SELECT bool_and(offer.quote_digest = knowledge.quote_digest("
+                    "message.quote_author_key, message.quote_ts_ms)) "
+                    "FROM knowledge.candidate_offers offer "
+                    "JOIN ingest.messages message ON message.id = offer.message_id "
+                    "WHERE offer.message_id = %s",
+                    (stale,),
+                ).fetchone()
+                assert recorded == (True,)
                 connection.execute(
                     "UPDATE ingest.messages SET quote_ts_ms = 1 WHERE id = %s", (stale,)
                 )
