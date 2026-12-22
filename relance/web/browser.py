@@ -56,7 +56,7 @@ CORRECTIONS: dict[Action, tuple[Feedback, str]] = {
 CANDIDATE_REFUSALS = {
     "changed": "This candidate changed since you opened the page. Reload it.",
     "expired": "This candidate is past its 30-day review window.",
-    "rejected_match": "Matching text was rejected. Undo that rejection first.",
+    "rejected_match": "Matching text was rejected. Undo it under Rejected first.",
     "sources": "A source changed or was deleted. Wait for the next extraction.",
     "deleted": "A source of this candidate was deleted.",
     "state": "That action is not available for this candidate now.",
@@ -549,7 +549,7 @@ def create_app(
 
     @app.get("/knowledge")
     @app.get("/notes")
-    async def knowledge_page(request: Request) -> Response:
+    async def knowledge_page(request: Request, view: str = "pending") -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
@@ -571,6 +571,8 @@ def create_app(
                     ),
                 ),
             )
+        if view not in ("pending", "rejected"):
+            raise HTTPException(status_code=404, detail="Knowledge view unavailable")
         return await asyncio.to_thread(
             sessions.authorized_read,
             token,
@@ -583,7 +585,9 @@ def create_app(
                     csrf=sessions.csrf(token),
                     candidates=rows,
                     overflow=overflow,
+                    current_view=view,
                 ),
+                status=view,
             ),
         )
 

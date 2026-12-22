@@ -25,6 +25,7 @@ CANDIDATES = """
            WHERE link.candidate_id = candidate.id
       ) citations
      WHERE candidate.conversation_id = ANY(%s) AND NOT candidate.source_redacted
+       AND candidate.status = %s
        AND ((candidate.status = 'pending'
              AND candidate.updated_at > clock_timestamp() - interval '30 days')
             OR (candidate.status = 'rejected'
@@ -78,12 +79,25 @@ def _scope(connection: Connection, *, knowledge: bool) -> list[DictRow]:
 
 
 class KnowledgeViews:
-    def render_review(self, connection: Connection, draw: Callable[[list[DictRow], bool], T]) -> T:
+    def render_review(
+        self,
+        connection: Connection,
+        draw: Callable[[list[DictRow], bool], T],
+        *,
+        status: str = "pending",
+    ) -> T:
+        if status not in ("pending", "rejected"):
+            raise ValueError("Unknown candidate list")
         scope = _scope(connection, knowledge=True)
         titles = {row["id"]: row["title"] for row in scope}
-        rows = connection.execute(CANDIDATES, (list(titles), LIMIT + 1)).fetchall()
+        rows = connection.execute(CANDIDATES, (list(titles), status, LIMIT + 1)).fetchall()
         for row in rows:
             row["title"] = titles[row["conversation_id"]]
+            if not row["current"]:
+                # A source edit may have removed text the candidate repeats. Show only that it
+                # is waiting for a fresh extraction.
+                row["subject"] = row["body"] = None
+                row["source_ids"] = []
         return draw(rows[:LIMIT], len(rows) > LIMIT)
 
     def render_notes(self, connection: Connection, draw: Callable[[list[DictRow], bool], T]) -> T:

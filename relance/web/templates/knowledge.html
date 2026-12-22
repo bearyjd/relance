@@ -1,6 +1,10 @@
 {% extends "base.html" %}
 {% block content %}
-<nav aria-label="Knowledge views"><a aria-current="page" href="/knowledge">Review</a><a href="/notes">Saved notes</a></nav>
+<nav aria-label="Knowledge views">
+  <a {% if current_view == "pending" %}aria-current="page" {% endif %}href="/knowledge">Review</a>
+  <a {% if current_view == "rejected" %}aria-current="page" {% endif %}href="/knowledge?view=rejected">Rejected</a>
+  <a href="/notes">Saved notes</a>
+</nav>
 {% if candidates %}
   <ol class="messages">
     {% for row in candidates %}
@@ -10,6 +14,7 @@
           · {{ (row.confidence * 100) | round | int }}% confidence
           {% if row.status == "rejected" %} · Rejected{% endif %}
         </small>
+        {% if row.current %}
         <h2>{{ row.subject }}</h2>
         <p>{{ row.body }}</p>
         <nav aria-label="Sources">
@@ -17,8 +22,8 @@
           <a href="/conversations/{{ row.conversation_id }}/messages/{{ source }}">Source {{ loop.index }}</a>
           {% endfor %}
         </nav>
-        {% if row.status == "pending" and not row.current %}
-          <p>A source changed after this was proposed. It can be approved after the next extraction.</p>
+        {% else %}
+        <p>A source changed after this was proposed. Its text is hidden until the next extraction.</p>
         {% endif %}
         <form class="enable item-actions" action="/knowledge/{{ row.conversation_id }}/{{ row.ref }}/decision" method="post">
           <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -30,7 +35,7 @@
             <button class="quiet" name="action" value="undo">Undo rejection</button>
           {% endif %}
         </form>
-        {% if row.status == "pending" %}
+        {% if row.status == "pending" and row.current %}
           <details class="item-actions">
             <summary>Edit</summary>
             <form class="candidate-edit" action="/knowledge/{{ row.conversation_id }}/{{ row.ref }}/edit" method="post">
@@ -47,6 +52,6 @@
   </ol>
   {% if overflow %}<p>Showing the first 100 candidates.</p>{% endif %}
 {% else %}
-  <p>No candidates to review.</p>
+  <p>{% if current_view == "rejected" %}No rejected candidates in the last 30 days.{% else %}No candidates to review.{% endif %}</p>
 {% endif %}
 {% endblock %}

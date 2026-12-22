@@ -173,7 +173,9 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
                     "UPDATE ingest.messages SET edited_at = clock_timestamp() WHERE id = %s",
                     source,
                 )
-                assert [row["current"] for row in review()] == [False]
+                assert [(row["current"], row["subject"], row["body"]) for row in review()] == [
+                    (False, None, None)
+                ]
                 with pytest.raises(InvalidDecision, match="unavailable sources"):
                     approve()
 
@@ -188,7 +190,11 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
 
             with connection.transaction(force_rollback=True):
                 store.decide(scope, ref, Action.REJECT, expected_revision=1, transaction=connection)
-                assert [row["status"] for row in review()] == ["rejected"]
+                assert review() == []
+                rejected = views.render_review(
+                    connection, lambda rows, _overflow: rows, status="rejected"
+                )
+                assert [row["status"] for row in rejected] == ["rejected"]
                 store.decide(scope, ref, Action.UNDO, expected_revision=2, transaction=connection)
                 assert [row["status"] for row in review()] == ["pending"]
             connection.rollback()

@@ -42,7 +42,7 @@ def test_knowledge_pages_are_owner_only_and_decide_in_the_session_transaction() 
         "current": True,
         "source_ids": [source],
     }
-    views.render_review.side_effect = lambda _tx, draw: draw([candidate], False)
+    views.render_review.side_effect = lambda _tx, draw, status: draw([candidate], False)
     views.render_notes.side_effect = lambda _tx, draw: draw(
         [{"subject": "<synthetic note>", "body": "Synthetic", "conversation_id": None}], False
     )
@@ -65,8 +65,13 @@ def test_knowledge_pages_are_owner_only_and_decide_in_the_session_transaction() 
         page = web.get("/knowledge").text
         assert "&lt;synthetic subject&gt;" in page and "Approve" in page
         assert f"/conversations/{conversation}/messages/{source}" in page
-        candidate["current"] = False
-        assert 'value="approve"' not in web.get("/knowledge").text
+        candidate.update(current=False, subject=None, body=None, source_ids=[])
+        stale = web.get("/knowledge").text
+        assert 'value="approve"' not in stale and "candidate-edit" not in stale
+        assert "Its text is hidden" in stale and str(source) not in stale
+        assert web.get("/knowledge?view=rejected").status_code == 200
+        assert views.render_review.call_args.kwargs == {"status": "rejected"}
+        assert web.get("/knowledge?view=other").status_code == 404
         assert "&lt;synthetic note&gt;" in web.get("/notes").text
         assert web.post(decision, data={**approve, "csrf": "wrong"}).status_code == 403
         assert web.post(decision, data={**approve, "action": "edit"}).status_code == 422
@@ -92,7 +97,7 @@ def test_knowledge_pages_are_owner_only_and_decide_in_the_session_transaction() 
         )
         candidates.decide.side_effect = InvalidDecision("Synthetic", code="rejected_match")
         refused = web.post(decision, data=approve)
-        assert refused.status_code == 409 and "Undo that rejection" in refused.text
+        assert refused.status_code == 409 and "Undo it under Rejected" in refused.text
         candidates.decide.side_effect = InvalidDecision("Synthetic", code="unknown")
         assert "Reload" in web.post(decision, data=approve).text
         candidates.decide.side_effect = CandidateNotFound
