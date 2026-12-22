@@ -72,26 +72,26 @@ def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
 
     stamp = MagicMock()
     stamp.fetchone.return_value = {"checked_at": now}
-    linked = MagicMock()
-    linked.fetchone.return_value = {"linked": 1, "unavailable": 0}
-    available = MagicMock()
-    available.fetchall.return_value = []
+    refused = MagicMock()
+    refused.fetchone.return_value = {
+        "note_id": None,
+        "refusal": "The candidate has unavailable sources",
+    }
     candidate.fetchone.return_value["source_redacted"] = False
     transaction.reset_mock()
-    not_rejected = MagicMock()
-    not_rejected.fetchone.return_value = None
     transaction.execute.side_effect = [
         read_committed,
         consent,
         candidate,
         stamp,
-        not_rejected,
-        linked,
-        available,
+        MagicMock(),
+        MagicMock(),
+        refused,
     ]
     with pytest.raises(InvalidDecision, match="unavailable sources"):
         decision()
     assert transaction.execute.call_count == 7
+    assert "web_record_approval" in transaction.execute.call_args.args[0]
 
 
 def test_user_edit_and_expiry_inputs_are_bounded() -> None:
@@ -130,19 +130,14 @@ def test_candidate_approval_checks_dependencies_before_enqueuing_vault_write() -
         ),
         cursor(one={"checked_at": now}),
         cursor(),
-        cursor(one={"linked": 1, "unavailable": 0}),
-        cursor(many=[{"id": uuid4()}]),
         cursor(),
-        cursor(),
-        cursor(one={"id": note}),
-        cursor(),
+        cursor(one={"note_id": note, "refusal": None}),
     ]
     decision = store.decide(
         conversation, 1, Action.APPROVE, expected_revision=1, transaction=transaction
     )
     assert decision.note == note and decision.status == "approved"
     calls = transaction.execute.call_args_list
-    assert "candidate_dependencies" in calls[6].args[0]
-    assert calls[7].args[1][3:6] == (now, "approved", now)
-    assert "VALUES (%s, 'vault', 'upsert')" in calls[-1].args[0]
-    assert calls[-1].args[1] == (note,)
+    assert calls[4].args[1][3:6] == (now, "approved", now)
+    assert "web_record_approval" in calls[-1].args[0]
+    assert calls[-1].args[1] == (candidate,)

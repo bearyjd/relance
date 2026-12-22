@@ -30,10 +30,18 @@ from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.examples import Feedback
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
+from relance.knowledge.candidates import Action as KnowledgeAction
+from relance.knowledge.candidates import (
+    CandidateNotFound,
+    CandidateStore,
+    CandidateText,
+    InvalidDecision,
+)
 
 from .auth import LIFETIME, InactiveSession, Sessions
 from .contacts import Connection, Contacts, ContactUnavailable
 from .item_views import VIEWS, ItemViews
+from .knowledge_views import KnowledgeViews
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 
 ROOT = Path(__file__).parent
@@ -118,6 +126,8 @@ def create_app(
     search: SearchStore | None = None,
     contacts: Contacts | None = None,
     corrections: CorrectionStore | None = None,
+    knowledge_views: KnowledgeViews | None = None,
+    candidates: CandidateStore | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -157,6 +167,7 @@ def create_app(
                 "items_enabled": item_views is not None,
                 "search_enabled": search is not None,
                 "contacts_enabled": contacts is not None,
+                "knowledge_enabled": knowledge_views is not None,
                 **context,
             },
             status_code=status,
@@ -528,6 +539,111 @@ def create_app(
             raise HTTPException(status_code=422, detail="Invalid contact note") from None
         return RedirectResponse(f"/contacts/{contact}", 303)
 
+    @app.get("/knowledge")
+    @app.get("/notes")
+    async def knowledge_page(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        if knowledge_views is None:
+            raise HTTPException(status_code=404, detail="Knowledge unavailable")
+        if request.url.path == "/notes":
+            return await asyncio.to_thread(
+                sessions.authorized_read,
+                token,
+                lambda tx: knowledge_views.render_notes(
+                    tx,
+                    lambda rows, overflow: display(
+                        request,
+                        "notes.html",
+                        title="Saved notes",
+                        csrf=sessions.csrf(token),
+                        notes=rows,
+                        overflow=overflow,
+                    ),
+                ),
+            )
+        return await asyncio.to_thread(
+            sessions.authorized_read,
+            token,
+            lambda tx: knowledge_views.render_review(
+                tx,
+                lambda rows, overflow: display(
+                    request,
+                    "knowledge.html",
+                    title="Knowledge review",
+                    csrf=sessions.csrf(token),
+                    candidates=rows,
+                    overflow=overflow,
+                ),
+            ),
+        )
+
+    def candidate_revision(value: str) -> int:
+        if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None or int(value) > 2**63 - 1:
+            raise HTTPException(status_code=422, detail="Invalid candidate revision")
+        return int(value)
+
+    async def change_candidate(
+        token: str,
+        conversation: UUID,
+        ref: int,
+        action: KnowledgeAction,
+        revision: int,
+        text: CandidateText | None = None,
+    ) -> Response:
+        if candidates is None:
+            raise HTTPException(status_code=404, detail="Candidate unavailable")
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda txn: candidates.decide(
+                    conversation,
+                    ref,
+                    action,
+                    expected_revision=revision,
+                    text=text,
+                    transaction=txn,
+                ),
+            )
+        except CandidateNotFound:
+            raise HTTPException(status_code=404, detail="Candidate unavailable") from None
+        except InvalidDecision:
+            raise HTTPException(status_code=409, detail="Candidate state changed") from None
+        return RedirectResponse("/knowledge", 303)
+
+    @app.post("/knowledge/{conversation}/{ref}/decision")
+    async def candidate_decision(
+        request: Request, conversation: UUID, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+    ) -> Response:
+        token, values = await authorized_form(request, {"action", "version"})
+        decisions = {
+            action.value: action
+            for action in (KnowledgeAction.APPROVE, KnowledgeAction.REJECT, KnowledgeAction.UNDO)
+        }
+        action = decisions.get(values["action"])
+        if action is None:
+            raise HTTPException(status_code=422, detail="Unknown candidate decision")
+        revision = candidate_revision(values["version"])
+        return await change_candidate(token, conversation, ref, action, revision)
+
+    @app.post("/knowledge/{conversation}/{ref}/edit")
+    async def candidate_edit(
+        request: Request, conversation: UUID, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+    ) -> Response:
+        token, values = await authorized_form(
+            request, {"version", "subject", "body"}, max_bytes=52_000
+        )
+        revision = candidate_revision(values["version"])
+        try:
+            text = CandidateText(values["subject"], values["body"]).normalized()
+        except InvalidDecision:
+            raise HTTPException(status_code=422, detail="Invalid candidate text") from None
+        return await change_candidate(
+            token, conversation, ref, KnowledgeAction.EDIT, revision, text
+        )
+
     @app.get("/settings")
     async def settings(request: Request) -> Response:
         token = await session(request)
@@ -635,4 +751,6 @@ def from_env() -> FastAPI:
         search=SearchStore(database, protector),
         contacts=Contacts(),
         corrections=CorrectionStore(database, protector),
+        knowledge_views=KnowledgeViews(),
+        candidates=CandidateStore(database),
     )

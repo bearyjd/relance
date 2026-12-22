@@ -138,9 +138,6 @@ class CandidateStore:
                 else CandidateText(row["subject"], row["body"])
             )
             candidate = row["id"]
-            if status == "approved":
-                self._verify_not_rejected(connection, candidate)
-                self._verify_sources(connection, conversation, candidate)
             connection.execute(
                 "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
                 "updated_at = %s, revision = revision + 1, "
@@ -164,90 +161,17 @@ class CandidateStore:
             )
             note = None
             if status == "approved":
-                record = connection.execute(
-                    "INSERT INTO knowledge.notes "
-                    "(candidate_id, conversation_id, origin, subject, body) "
-                    "VALUES (%s, %s, 'candidate', %s, %s) RETURNING id",
-                    (candidate, conversation, content.subject, content.body),
+                # The note and its vault delivery are created only by this function, which
+                # repeats the consent, rejection and source checks under the same locks.
+                recorded = connection.execute(
+                    "SELECT note_id, refusal FROM knowledge.web_record_approval(%s)",
+                    (candidate,),
                 ).fetchone()
-                if record is None:
-                    raise RuntimeError("Could not create the candidate note")
-                note = record["id"]
-                connection.execute(
-                    "INSERT INTO knowledge.sink_deliveries (note_id, sink, op) "
-                    "VALUES (%s, 'vault', 'upsert')",
-                    (note,),
-                )
+                if recorded is None or recorded["note_id"] is None:
+                    refusal = recorded["refusal"] if recorded is not None else None
+                    raise InvalidDecision(refusal or "The candidate could not be approved")
+                note = recorded["note_id"]
             return Decision(status, note)
-
-    @staticmethod
-    def _verify_not_rejected(connection: psycopg.Connection[DictRow], candidate: UUID) -> None:
-        rejected = connection.execute(
-            """
-            SELECT 1 FROM knowledge.candidates chosen
-              JOIN knowledge.candidates other
-                ON other.conversation_id = chosen.conversation_id AND other.kind = chosen.kind
-               AND other.id <> chosen.id
-             WHERE chosen.id = %s AND other.status = 'rejected' AND NOT other.source_redacted
-               AND other.decided_at > clock_timestamp() - interval '30 days'
-               AND ((chosen.subject, chosen.body) IN
-                        ((other.subject, other.body),
-                         (other.original_subject, other.original_body))
-                    OR (chosen.original_subject, chosen.original_body) IN
-                        ((other.subject, other.body),
-                         (other.original_subject, other.original_body)))
-             LIMIT 1
-            """,
-            (candidate,),
-        ).fetchone()
-        if rejected is not None:
-            raise InvalidDecision("Matching text was rejected. Undo that rejection first")
-
-    @staticmethod
-    def _verify_sources(
-        connection: psycopg.Connection[DictRow], conversation: UUID, candidate: UUID
-    ) -> None:
-        total = connection.execute(
-            """
-            SELECT count(*) FILTER (WHERE proof.source_version_set) AS linked,
-                   count(*) FILTER (
-                       WHERE source.body_enc IS NULL
-                          OR (citation.message_id IS NOT NULL
-                              AND proof.source_version_set IS DISTINCT FROM true)
-                   ) AS unavailable
-              FROM knowledge.candidate_source_privacy history
-              LEFT JOIN knowledge.candidate_dependencies proof
-                ON proof.candidate_id = history.candidate_id
-               AND proof.message_id = history.message_id
-              LEFT JOIN knowledge.candidate_sources citation
-                ON citation.candidate_id = history.candidate_id
-               AND citation.message_id = history.message_id
-              LEFT JOIN ingest.messages source
-                ON source.id = history.message_id AND source.conversation_id = %s
-             WHERE history.candidate_id = %s
-            """,
-            (conversation, candidate),
-        ).fetchone()
-        if total is None or not total["linked"]:
-            raise InvalidDecision("The candidate has no available sources")
-        if total["unavailable"]:
-            raise InvalidDecision("The candidate has unavailable sources")
-        available = connection.execute(
-            """
-            SELECT source.id
-              FROM knowledge.candidate_dependencies link
-              JOIN ingest.messages source ON source.id = link.message_id
-               AND source.conversation_id = %s AND source.body_enc IS NOT NULL
-             WHERE link.candidate_id = %s AND link.source_version_set
-               AND source.edited_at IS NOT DISTINCT FROM link.source_edited_at
-               AND source.quote_author_key IS NOT DISTINCT FROM link.source_quote_author_key
-               AND source.quote_ts_ms IS NOT DISTINCT FROM link.source_quote_ts_ms
-             ORDER BY source.id
-            """,
-            (conversation, candidate),
-        ).fetchall()
-        if len(available) != total["linked"]:
-            raise InvalidDecision("The candidate has unavailable sources")
 
     def expire(self, *, limit: int = 100) -> int:
         if type(limit) is not int or not 1 <= limit <= 500:
