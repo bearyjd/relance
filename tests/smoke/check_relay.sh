@@ -46,8 +46,8 @@ with psycopg.connect(url) as connection:
     [(stamp,)] = connection.execute("SELECT sent_ts_ms FROM relay.outbound").fetchall()
 assert store.sent_refs(stamp) == (Ref("item", 12),)
 PY
-# A new ingest subscription replays the fixtures. The relay reconnects while ingest is down,
-# then sees one old Note to Self command: recorded, never run.
+# Every ingest subscription replays the fixtures, which hold one old Note to Self command.
+# However often the relay sees it, it is recorded once and never run.
 "${stack[@]}" stop ingest
 sleep 5
 "${stack[@]}" start ingest

@@ -163,6 +163,19 @@ class Relay:
                 logger.warning("An acknowledgement was not confirmed: %s", type(error).__name__)
 
 
+async def deliver(relay: Relay, frame: Json) -> None:
+    """Handle one frame, waiting out a database outage. The gateway will not send it again.
+
+    A claim that was already committed makes the next attempt a repeat, so nothing runs twice.
+    """
+    while True:
+        try:
+            return await relay.handle(frame)
+        except psycopg.Error as error:
+            logger.warning("A self message is waiting for PostgreSQL: %s", type(error).__name__)
+        await asyncio.sleep(RETRY_INTERVAL)
+
+
 async def follow(relay: Relay, store: RelayStore, client: httpx2.AsyncClient, token: str) -> None:
     """Read the self stream while PostgreSQL is available, reconnecting forever."""
     while True:
@@ -176,7 +189,7 @@ async def follow(relay: Relay, store: RelayStore, client: httpx2.AsyncClient, to
                 ) as response:
                     response.raise_for_status()
                     async for frame in stream_frames(response):
-                        await relay.handle(frame)
-            except (httpx2.HTTPError, IngestUnavailable, psycopg.Error) as error:
+                        await deliver(relay, frame)
+            except (httpx2.HTTPError, IngestUnavailable) as error:
                 logger.warning("The self stream was interrupted: %s", type(error).__name__)
         await asyncio.sleep(RETRY_INTERVAL)

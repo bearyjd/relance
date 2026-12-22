@@ -273,6 +273,7 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - Replays are dropped by timestamp; commands older than 24 h are not executed.
 - Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
+- The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
 - `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key.
 - Highlights carry names and summaries only. URLs are stripped from summaries. Daily cap 12, batching window 5 minutes, quiet hours hold everything.
 - **Residual:** text you forward to Note to Self that is exactly a command will run.

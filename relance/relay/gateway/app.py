@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import logging
 import os
 import secrets
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
@@ -22,7 +24,10 @@ from relance.json_wire import decode_wire
 from .link_health import LinkHealth
 from .signal import MAX_TEXT, TIMEOUT, Json, SignalAdapter, SignalUnavailable, Stream
 
+logger = logging.getLogger(__name__)
+
 MAX_BODY = 64 * 1024
+MAX_HELD = 64  # Self frames kept in memory until the relay reads them.
 
 
 @dataclass(frozen=True)
@@ -123,7 +128,18 @@ def create_app(
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     ingest_open = False
-    self_queue: asyncio.Queue[bytes | None] | None = None
+    self_open = False
+    # Signal delivers its backlog as soon as ingest subscribes, often before the relay is back.
+    self_held: deque[bytes] = deque()
+    self_ended = False
+    self_wake = asyncio.Event()
+
+    def hold(frame: bytes) -> None:
+        if len(self_held) == MAX_HELD:
+            self_held.popleft()
+            logger.warning("A Note to Self message was dropped: the relay is not reading them")
+        self_held.append(frame)
+        self_wake.set()
 
     @app.post("/self-message")
     async def send_self(request: Request) -> dict[str, int]:
@@ -144,12 +160,10 @@ def create_app(
             raise HTTPException(status_code=503, detail="Signal unavailable") from None
 
     def release_ingest() -> None:
-        nonlocal ingest_open
+        nonlocal ingest_open, self_ended
         ingest_open = False
-        if self_queue is not None:
-            if self_queue.full():
-                self_queue.get_nowait()
-            self_queue.put_nowait(None)
+        self_ended = True
+        self_wake.set()
 
     async def ingest_frames() -> AsyncGenerator[bytes, None]:
         try:
@@ -182,35 +196,39 @@ def create_app(
                     ).encode("ascii")
                     if destination == "ingest":
                         yield frame
-                    elif self_queue is not None:
-                        with suppress(asyncio.QueueFull):
-                            self_queue.put_nowait(frame)
+                    else:
+                        hold(frame)
         except (SignalUnavailable, TimeoutError):
             if link_health is not None:
                 await link_health.unavailable()
             return
 
-    async def self_frames(queue: asyncio.Queue[bytes | None]) -> AsyncGenerator[bytes, None]:
-        while (frame := await queue.get()) is not None:
-            yield frame
+    async def self_frames() -> AsyncGenerator[bytes, None]:
+        while True:
+            while self_held:
+                yield self_held.popleft()
+            if self_ended:
+                return
+            self_wake.clear()
+            await self_wake.wait()
 
     def release_self() -> None:
-        nonlocal self_queue
-        self_queue = None
+        nonlocal self_open
+        self_open = False
 
     @app.get("/events/{stream}")
     async def events(stream: Stream, request: Request) -> StreamingResponse:
-        nonlocal ingest_open, self_queue
+        nonlocal ingest_open, self_open, self_ended
         require_token(request, tokens.ingest if stream == "ingest" else tokens.self_stream)
         if stream == "ingest":
             if ingest_open:
                 raise HTTPException(status_code=409, detail="Stream already in use")
             ingest_open = True
             return GatewayStream(ingest_frames(), release_ingest)
-        if self_queue is not None:
+        if self_open:
             raise HTTPException(status_code=409, detail="Stream already in use")
-        self_queue = asyncio.Queue(maxsize=16)
-        return GatewayStream(self_frames(self_queue), release_self)
+        self_open, self_ended = True, False
+        return GatewayStream(self_frames(), release_self)
 
     return app
 

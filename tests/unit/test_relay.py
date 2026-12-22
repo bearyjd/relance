@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import AsyncIterator, Callable
+import threading
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -9,11 +10,17 @@ from uuid import UUID
 import httpx2
 import psycopg
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
+from relance.ingest import pull
+from relance.ingest.store import IngestStore
 from relance.relay import app as relay_app
 from relance.relay import service
 from relance.relay.commands import Command, Verb
+from relance.relay.gateway.app import GatewayTokens
+from relance.relay.gateway.app import create_app as create_gateway
+from relance.relay.gateway.signal import SignalAdapter, Stream
 from relance.relay.service import MAX_MESSAGE, TAG, Message, Relay, RelayUnavailable, follow
 from relance.relay.store import Ref, RelayStore
 
@@ -270,6 +277,96 @@ def test_the_follower_waits_for_the_database_and_reconnects(
     asyncio.run(run())
     assert seen == [{"a": 1}, {"a": 2}]
     assert "HTTPStatusError" in caplog.text
+
+
+def test_a_frame_waits_for_the_database_and_never_runs_twice(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(service, "RETRY_INTERVAL", 0)
+
+    async def deliver(harness: Harness) -> None:
+        async with httpx2.AsyncClient() as client:
+            relay = Relay(
+                harness.store,
+                client,
+                "example",
+                OWNER,
+                dispatch=harness.dispatch,
+                clock=lambda: NOW,
+            )
+            await service.deliver(relay, frame("note private fixture"))
+
+    before = Harness()
+    before.store.claim.side_effect = [psycopg.OperationalError, True]
+    asyncio.run(deliver(before))
+    assert len(before.executed) == 1
+    after = Harness()  # The database fails once the command has run.
+    after.store.claim.side_effect = [True, False]
+    after.store.finish.side_effect = psycopg.OperationalError
+    asyncio.run(deliver(after))
+    assert len(after.executed) == 1
+    assert "OperationalError" in caplog.text and "private fixture" not in caplog.text
+
+
+def test_a_command_written_during_an_outage_arrives_when_ingest_reconnects_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pull, "PROBE_INTERVAL", 0.01)
+    monkeypatch.setattr(service, "RETRY_INTERVAL", 0.2)
+    outages = 3
+    tokens = GatewayTokens("example-ingest-" * 3, "example-self-" * 3, "example-send-" * 3)
+    store, finished = make_store(), asyncio.Event()
+    ingest = MagicMock(spec=IngestStore)
+    ingest.writer_ready.return_value = True
+    subscriptions = 0
+
+    class Outages(SignalAdapter):
+        """Signal queues one command per outage, delivers it on subscribing, then fails."""
+
+        async def events(self) -> AsyncGenerator[tuple[Stream, dict[str, Any]], None]:
+            nonlocal subscriptions
+            subscriptions += 1
+            if subscriptions > outages:
+                await asyncio.Event().wait()
+            yield "self", frame("done 12", NOW_MS + subscriptions)
+
+    gateway = create_gateway(Outages(Path("unused"), OWNER), tokens)
+    server = uvicorn.Server(uvicorn.Config(gateway, host="127.0.0.1", port=0, log_level="error"))
+    thread = threading.Thread(target=server.run)
+    thread.start()
+    executed: list[Command] = []
+
+    async def dispatch(command: Command, refs: tuple[Ref, ...]) -> None:
+        executed.append(command)
+        if len(executed) == outages:
+            finished.set()
+
+    async def run() -> None:
+        async with asyncio.timeout(5):
+            while not server.started:
+                await asyncio.sleep(0.01)
+        origin = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+        async with httpx2.AsyncClient(base_url=origin, trust_env=False) as client:
+            relay = Relay(store, client, tokens.send, OWNER, dispatch=dispatch, clock=lambda: NOW)
+            # Ingest attaches first, every time.
+            first = asyncio.create_task(pull.follow(ingest, origin, tokens.ingest))
+            await asyncio.sleep(0.1)
+            second = asyncio.create_task(follow(relay, store, client, tokens.self_stream))
+            try:
+                await asyncio.wait_for(finished.wait(), 5)
+            finally:
+                for task in (first, second):
+                    task.cancel()
+                await asyncio.gather(first, second, return_exceptions=True)
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+    assert [call.args[0] for call in store.claim.call_args_list] == [
+        NOW_MS + number for number in range(1, outages + 1)
+    ]
 
 
 def test_health_follows_the_database_and_the_follower(
