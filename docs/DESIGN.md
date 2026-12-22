@@ -121,7 +121,7 @@ A message is identified by (conversation, author, sent timestamp).
 
 **Not propagated:** "delete for me" on your phone, and disappearing timers. Only delete-for-everyone, retention and purge erase data. A sender who set a timer will expect their message to be gone; Relance keeps it up to the retention period, and derived items and notes longer.
 
-**Enabling a conversation** without having stored anything from it: Settings lists contacts and groups live from `listContacts`/`listGroups` through the gateway. Names of non-enabled conversations are shown and never saved.
+**Enabling a conversation** without having stored anything from it: Settings lists contacts and groups live from `listContacts`/`listGroups` through the gateway. Names of non-enabled conversations are shown and never saved. A WhatsApp conversation is created there by name instead, because an export has no identifier.
 
 ## Q3. Extraction quality
 
@@ -207,6 +207,21 @@ See `THREAT_MODEL.md`.
 WhatsApp says an account [may be temporarily or permanently banned](https://faq.whatsapp.com/general/download-and-installation/about-linked-devices) for linking an unofficial app, and its [terms](https://www.whatsapp.com/legal/terms-of-service) forbid automated or unauthorised collection. (b) and (c) both carry that risk.
 
 **Recommendation:** (a) first; (b) behind a flag, off; not (c). Our adapter only reads Matrix events, as a user whose room power level cannot send. The bridge itself can still send if another Matrix client posts in the room, and it emits receipts, so the homeserver must be private and yours.
+
+**Import.** You create a WhatsApp conversation in Settings, which enables it, and upload an export
+into it. The upload stays in the web process's memory, for at most 10 minutes, while you confirm the
+date order and say which participant is you. The import holds the conversation row, checks that it is
+enabled, and writes bodies encrypted with one `message.created` event each. Signal conversations and
+disabled ones refuse. The web role has no write access to messages: two database functions do it.
+
+- **Dedupe:** by participant, written time and text, counting copies. A renamed participant, an edited
+  message, or a phone that changed time zone or platform no longer matches, and is added again.
+- **Times** are stored as written, read as UTC. An export names no time zone.
+- **Deletes:** where a later export shows "This message was deleted", stored messages from that
+  participant and time that it no longer shows are erased, with a `message.erased` event. The erased
+  row stays, so an older export cannot bring the text back.
+- **Media** is stored as `[attachment]` or its caption. File names are dropped.
+- **Identity:** a name belongs to one conversation. The same name in two chats is two contacts.
 
 **Unverified:** the export text format. The FAQ page could not be fetched, so P4 fixtures come from known iOS and Android variants and must be checked against one of your exports.
 

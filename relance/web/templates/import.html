@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% set orders = {'dmy': 'day first', 'mdy': 'month first'} %}
+{% block content %}
+{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+{% if question %}
+<h2>Which date order does this file use?</h2>
+<p>The dates can be read two ways. The file has, for example, {{ question.samples | join(', ') }}.</p>
+{% if latest %}<p>The last import here was read {{ orders[latest.date_order] }}.</p>{% endif %}
+<form action="/conversations/{{ conversation }}/import/{{ upload.id }}/dates" method="post" class="signin">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label><input type="radio" name="order" value="dmy" required> Day first</label>
+  <label><input type="radio" name="order" value="mdy" required> Month first</label>
+  <button>Continue</button>
+</form>
+{% elif export %}
+<h2>Check before importing</h2>
+<p>{{ export.messages | length }} entries, from {{ export.messages[0].sent_at.strftime('%d %B %Y') }} to {{ export.messages[-1].sent_at.strftime('%d %B %Y') }}, read {{ orders[export.date_order] }}{% if export.decided_by %} because of {{ export.decided_by | join(', ') }}{% endif %}. Times are stored as written, as UTC.</p>
+{% if export.folded %}<p>{{ export.folded }} lines that look like messages have no valid date in this order and stay part of the message before them.</p>{% endif %}
+{% if latest and latest.date_order != export.date_order %}<p role="alert">The last import here was read {{ orders[latest.date_order] }}. Continuing adds the same messages again under other dates.</p>{% endif %}
+<form action="/conversations/{{ conversation }}/import/{{ upload.id }}" method="post" class="signin">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="order" value="{{ export.date_order }}">
+  <fieldset>
+    <legend>Which participant is you?</legend>
+    {% for name in names %}
+    <label><input type="radio" name="owner" value="{{ loop.index0 }}" required{% if latest and latest.owner_name == name %} checked{% endif %}> {{ name }}</label><br>
+    {% endfor %}
+    <label><input type="radio" name="owner" value="none" required> None of these</label>
+  </fieldset>
+  <button>Import</button>
+</form>
+{% else %}
+{% if latest %}<p role="status">Last import {{ latest.imported_at.strftime('%d %b %Y, %H:%M UTC') }}: {{ latest.added }} added, {{ latest.skipped }} skipped. Skipped entries were already stored, are deleted messages or are notices.</p>{% endif %}
+<p>In WhatsApp, export the chat and choose the text file. Unzip it first if you got a zip file. The limit is 16 MB. The format has not been checked against a real export.</p>
+<p>The file is kept in memory for up to 10 minutes while you answer two questions, then dropped.</p>
+<form action="/conversations/{{ conversation }}/import" method="post" enctype="multipart/form-data" class="signin">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Exported chat <input type="file" name="file" accept=".txt,text/plain" required></label>
+  <button>Upload</button>
+</form>
+{% endif %}
+{% endblock %}
