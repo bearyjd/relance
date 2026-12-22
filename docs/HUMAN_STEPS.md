@@ -1,88 +1,91 @@
 # Steps only you can do
 
-The full list arrives with P1 and P5. These matter now.
+Do these in order. Steps 1 to 4 connect your real Signal account. Step 5 is waiting for your
+decision, and the rest are optional. Nothing here has been run against a real account or service:
+[STATUS.md](STATUS.md) ends with the list of what is untested.
 
-## Changing a gate
+## Decisions waiting for you
 
-Workflows, `ci/`, scanner settings and existing invariant tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
+| Decision | Why it matters |
+|---|---|
+| May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction stays off until you decide. No setting turns it on |
+| [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
+| [PR #74](https://github.com/bearyjd/relance/pull/74), purge: two high findings after three review rounds | Retention, backups and the audit log wait for it |
+| [PR #13](https://github.com/bearyjd/relance/pull/13), two gaps in the merge guard | It changes gate files, so only you can merge it. See [Changing a gate](#changing-a-gate) |
 
-## If the data check fails on a pushed branch
+**Before you enable real conversations,** know that this version cannot purge a contact or
+conversation, never deletes old message bodies, and makes no backups. Delete-for-everyone does work.
 
-The repository is public, so treat the data as published: rewrite the branch, delete the pull request's refs through GitHub support, and rotate anything secret.
+## 0. Try it with fictional data
 
-## Before the autonomous build
-
-- Run it in a container that holds only a token for this repository and your Claude and Codex sign-ins. Do not run it with `--dangerously-skip-permissions` on a machine with other accounts signed in.
-
-## Before any real messages
-
-- Turn off model training: <https://claude.ai/settings/data-privacy-controls>, and "Improve the model for everyone" in ChatGPT settings.
-
-## Browser password setup
-
-Generate the owner verifier with `uv run python -m relance.web.auth /path/to/private/hash`.
-The command prompts for the password and creates the file with mode `0600`.
-Mount the verifier at the path in `RELANCE_WEB_PASSWORD_FILE`. Set
-`RELANCE_WEB_HOSTS` to the HTTPS hostname used by Tailscale Serve. The
-configured UI runs with one worker. For a host-side process, use:
+Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD`. Then:
 
 ```sh
-uv run python -m relance.serve web relance.web.browser:from_env 127.0.0.1
+podman compose up -d --build
 ```
 
-Serve that loopback port over HTTPS with Tailscale Serve and restrict access to
-the intended tailnet users. Preserve the configured Host and keep the listener
-private. [Tailscale Serve documentation](https://tailscale.com/kb/1242/tailscale-serve).
+Open `http://localhost:8000` and sign in with `relance-simulator`. Choose a fictional conversation in
+Settings. Only this address is published, and only on this computer. Before you go on, remove the
+simulator and its data. With podman-compose, `down -v` leaves the vault volume behind, so name it. The
+prefix is the project name, by default the name of the checkout directory:
 
-For rotation, stop the browser service, generate a new verifier into a new
-private file, then revoke all active rows in `core.web_sessions`. Replace the
-mounted verifier and restart the browser service. Retain the original verifier
-only according to your credential backup policy.
+```sh
+podman compose down -v
+podman volume rm relance_vault
+```
 
-## Upgrade and recover at schema revision 0004
+## 1. Prepare the switch to real Signal
 
-1. Stop every ingest writer and let its database transactions finish. Take a
-   backup and run the migration to revision 0004.
-2. Start the updated ingest writers after the migration commits. PostgreSQL
-   rejects inserts from older ingest code after the migration, even if an old
-   process reconnects. Existing messages stay readable.
-### Recovery after a committed upgrade
+1. Turn off model training: <https://claude.ai/settings/data-privacy-controls>, and "Improve the
+   model for everyone" in ChatGPT settings.
+2. Check that the disk is encrypted. Summaries, notes and names are stored as plain text in the
+   database, and notes as plain files.
+3. Create the sign-in password. The command asks for it and writes a hash to a new private file:
 
-Deploy a compatible forward fix against revision 0004. A previous ingest binary
-cannot write to this revision.
+   ```sh
+   uv run python -m relance.web.auth /path/to/private/hash
+   ```
 
-Restore a pre-upgrade backup only to a separate offline recovery target.
-Preserve the original revision 0004 database for a forward fix. Before the
-restore, stop all ingest writers, readers, and event consumers for the
-recovery target. Isolate the restored database from application traffic
-and keep its downstream outputs unavailable.
+4. Put these in `.env`. Set `POSTGRES_PASSWORD` once: the database keeps the first one.
 
-Returning a restored copy to service requires reapplying every post-backup
-erasure and tombstone with a compatible recovery writer, reconciling affected
-downstream outputs, and verifying that both the restored database and the
-outputs exclude retracted content. Keep the copy isolated until those checks
-can be completed. Phase 5 will provide restore and reconciliation tooling.
-Use a compatible forward fix on the original database to recover revision
-0004 in the current release.
+   | Setting | Value |
+   |---|---|
+   | `POSTGRES_PASSWORD` | a long random value |
+   | `RELANCE_WEB_PASSWORD_HASH` | the contents of the hash file, in single quotes, so that Compose keeps its dollar signs |
+   | `RELANCE_WEB_HOSTS` | your Tailscale HTTPS hostname. Add `,localhost` if you also open it on this computer |
+   | `RELANCE_WEB_ORIGIN` | `https://` and that hostname, with no trailing slash. Highlights link to it |
+   | `RELANCE_LIVE_SOCKET_DIR` | the absolute path of the directory for signal-cli's socket |
+   | `RELANCE_SIGNAL_OWNER_ACI` | your account's ID, from step 2 |
 
-## Phase 1 simulator
+5. Serve port 8000 over HTTPS with [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve),
+   for your own devices only. Never publish it to the internet.
 
-Set `POSTGRES_PASSWORD` in your untracked `.env`, then run
-`podman compose up -d --build`. The simulator has fictional conversations.
-The only host port is the web UI at `http://localhost:8000` by default. Use
-`relance-simulator` as the simulator password. Choose a fictional conversation
-in Settings. Stop the simulator's PostgreSQL service, wait five seconds, and
-start it again. The follower reconnects and the simulator replays the fixtures.
+The live stack uses its own project name, so it shares nothing with the simulator. Define this
+shorthand in your shell, in the checkout. The commands below use it:
 
-## Link the real Signal account
+```sh
+relance() { podman compose -p relance-live -f compose.yaml -f compose.signal.yaml "$@"; }
+```
 
-Use a separate Compose project and fresh volumes for the real account. Install
-signal-cli v0.14.11, set up a dedicated private account directory outside the
-checkout, and run `signal-cli --data-dir "$SIGNAL_STATE" link -n Relance` in
-a terminal. In Signal on your phone, open Linked devices and scan its QR code.
-Treat the link output and account directory as sensitive.
+An optional overlay goes right after `relance`, as in `relance -f compose.bridge.yaml up -d`. Name the
+ones you use every time you run `up`, or they are switched off. Never repeat `compose.yaml` after
+`compose.signal.yaml`: that puts the services back in simulator mode.
 
-Run the daemon with exactly the one linked account and a dedicated socket directory.
+## 2. Link the device
+
+Install [signal-cli v0.14.11](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
+Set `SIGNAL_STATE` to a private directory outside the checkout, and `SIGNAL_SOCKET_DIR` to the same
+path as `RELANCE_LIVE_SOCKET_DIR`. Then link it as a device:
+
+```sh
+signal-cli --data-dir "$SIGNAL_STATE" link -n Relance
+```
+
+In Signal on your phone, open Linked devices and scan the QR code. If the command prints a link
+instead of a code, turn it into a QR code on this computer, for example with `qrencode -t utf8`, not
+on a website. The link and the directory are secrets: the directory is enough to impersonate you.
+
+Keep this daemon running, with only this one account:
 
 ```sh
 signal-cli --data-dir "$SIGNAL_STATE" daemon --socket "$SIGNAL_SOCKET_DIR/signal.sock" \
@@ -90,83 +93,86 @@ signal-cli --data-dir "$SIGNAL_STATE" daemon --socket "$SIGNAL_SOCKET_DIR/signal
   --ignore-avatars --ignore-stickers
 ```
 
-Grant the gateway's mapped UID 10001 permission to traverse the socket
-directory and connect to the private socket. Keep the account data directory
-outside that mount. Configure these values locally before the first start.
-
-- `RELANCE_LIVE_SOCKET_DIR` points to the absolute socket directory.
-- `RELANCE_SIGNAL_OWNER_ACI` is the linked account's ACI.
-- `RELANCE_WEB_PASSWORD_HASH` is the owner verifier generated above. Quote it as
-  a literal value so Compose preserves its dollar signs.
-- `RELANCE_WEB_HOSTS` includes the Tailscale HTTPS hostname. Keep `localhost`
-  in the list if you also use the loopback health probe.
-- `RELANCE_WEB_ORIGIN` is the same address as an origin, such as
-  `https://` followed by that hostname, without a trailing slash. Highlights link
-  to it. The default, `http://localhost:8000`, does not open from your phone.
-
-Start with `podman compose -p relance-live -f compose.yaml -f compose.signal.yaml up -d --build`.
-The live gateway checks that the socket returns exactly the configured account
-before it starts serving HTTP, and checks again on each Signal connection. If
-startup fails, check the daemon, socket permissions, and configured ACI locally,
-then restart the gateway.
-Run the owner-operated read-only contract check documented in
-[the Signal contract](signal-cli-contract.md) before enabling conversations.
-The live overlay has not been tested with a linked account.
-[Signal CLI v0.14.11 manual](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
-
-## Background worker
-
-The `worker` service needs no setup. Set `RELANCE_CRM_ENABLED=false` or
-`RELANCE_KNOWLEDGE_ENABLED=false` in `.env` to stop that consumer's scheduled
-changes. Deletions still apply to both. Check it with:
+Let the gateway's container user (UID 10001) enter the socket directory and connect to the socket,
+and nobody else. Keep the account directory outside it. Then read your account ID and put it in
+`RELANCE_SIGNAL_OWNER_ACI`:
 
 ```sh
-podman compose exec worker python -c \
-  'import urllib.request as r; print(r.urlopen("http://127.0.0.1:8000/healthz").read().decode())'
+SIGNAL_CLI_SOCKET="$SIGNAL_SOCKET_DIR/signal.sock" python3 -c '
+import json, os, socket
+with socket.socket(socket.AF_UNIX) as s:
+    s.connect(os.environ["SIGNAL_CLI_SOCKET"])
+    s.sendall(b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"listAccounts\"}\n")
+    print([row["aci"] for row in json.loads(s.makefile().readline())["result"]])'
 ```
 
-It reports extraction dispatch as `disabled` and counts the messages waiting for it.
-The status is `degraded` while a job is failing or overdue. If a job stays overdue
-with no failures, it is hanging: restart the `worker` service.
-
-## Knowledge vault
-
-Approved notes and manual notes are written as Markdown files to the `vault` volume, and need no
-setup. Copy them out with:
+## 3. Run the contract tests against real signal-cli
 
 ```sh
-mkdir -p vault-copy && podman compose exec -T vault tar -c -C /run/relance/vault . | tar -x -C vault-copy
+SIGNAL_CLI_SOCKET="$SIGNAL_SOCKET_DIR/signal.sock" PYTHONPATH=. \
+  uv run python tests/integration/test_signal_contract.py --live
 ```
 
-A copy is not updated: delete it when you no longer need it, because later deletions only reach the
-volume. You may rename, move and edit files in the volume itself. Keep the `relance_id` line at the
-top, since a renamed file is found by it when its source is deleted. Do not put other tools' private
-files there: a file the service cannot read keeps removals retrying.
+It reads the version, contacts and groups. It sends nothing and prints none of your data. If it does
+not print `Signal CLI read contract passed`, paste its one-line message into an issue or back to the
+agent, and stop here.
 
-Check it like the worker, with `vault` as the service name. `pending` counts notes waiting for consent
-or for a retry. While `retrying` is above zero, look for `vault_delivery_failed` in the service's log.
-
-## Logs, health and metrics
-
-Each service writes one JSON object per line: a fixed event name, and for a failure the error class
-and the line of Relance code that raised it (`at`). Error messages are never written, because they
-can quote a message, a name or a number. To learn why a service did not start, read the code at
-`at`. A live gateway that cannot confirm your account logs `signal_owner_unverified`. A record from a library shows as `external_log`, with its logger. PostgreSQL's log keeps only
-fatal errors and its own operating notices, without details or statements. signal-cli writes its own
-logs, which Relance does not filter: treat them as private.
-
-The ingest, gateway, worker, relay and vault services answer `/metrics` with counts and states, on
-their internal networks only. Read one with:
+## 4. Start Relance and enable conversations
 
 ```sh
-podman compose exec -T worker python -c \
-  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())"
+relance up -d --build
 ```
 
-The gateway's `/healthz` shows the link as `up`, `down` or `unknown` (nothing is asking to receive).
-Settings lists the conversations with queued or failed extraction work.
+The gateway starts only if the socket holds exactly the account you configured. If it does not start,
+check the daemon, the socket permissions and the account ID, then restart `gateway`.
 
-## Label your evaluation set
+Open Settings and enable conversations one at a time. Start with one, and compare what Relance shows
+with your phone. Nothing sent before you enable a conversation is stored. Turn on knowledge only
+where you want notes suggested; that waits for extraction too. Disabling a conversation stops
+storage but keeps what is already stored.
+
+Then test Note to Self: send `open` to yourself, and check that one answer comes back.
+
+## 5. Choose the model: not possible yet
+
+There is nothing to set. Messages wait in a queue, and the worker reports extraction as `disabled`.
+The providers for Claude, Codex, Ollama and OpenAI-compatible servers exist, but no running service
+uses them, so the `RELANCE_LLM_*` settings have no effect. This needs PR #61, the wiring after it,
+and your decision above. Until then, use manual notes, search and the message pages.
+
+## 6. Set the ntfy topic
+
+Set `RELANCE_NTFY_TOPIC_URL` in `.env` to your HTTPS topic URL, then run your `up -d` command again. Use
+a topic with access control: its server sees when an alert is sent. You get the fixed text
+`Relance: check Signal link` once when the link fails or no message arrives for a day. Change that
+time with `RELANCE_SIGNAL_SILENCE_SECONDS` (default 86400). A quiet account can cause an alert.
+The timer runs only while ingest is connected, so a database outage raises no alert.
+[ntfy publishing documentation](https://docs.ntfy.sh/publish/).
+
+### Getting notified of highlights
+
+Signal may not notify you about a message in Note to Self. Two settings can help.
+Both are off by default. Set them in `.env`, then run your
+`up -d` command again.
+
+- `RELANCE_SIGNAL_NOTIFY_SELF=true` makes signal-cli send each relay message,
+  command answers included, as a normal message to yourself, which Signal may
+  notify you about.
+- `RELANCE_NTFY_HIGHLIGHTS=true` publishes the fixed text `Relance: new highlight`
+  to `RELANCE_NTFY_TOPIC_URL` after highlights are posted. It needs that HTTPS
+  topic URL, and the gateway refuses to start without it. Subscribe to the topic
+  in the ntfy app on your phone.
+
+The ping holds no names, counts, message text or links. It is sent once for the
+highlights posted together, never in quiet hours (21:00 to 07:00 UTC) and not
+for command answers. It is best effort: it is tried once, so a failure loses that
+ping, never the highlight, and logs a warning without the URL. A highlight whose
+delivery was not confirmed gets no ping.
+
+After linking, turn on one setting at a time and see which reaches your lock
+screen.
+
+## 7. Label your evaluation set
 
 The labelling page is off by default. It lets you turn stored messages from
 enabled conversations into the eval set described in [EVAL.md](EVAL.md). It
@@ -174,13 +180,15 @@ writes only `data/eval/labelled.jsonl` in this checkout, which git ignores.
 
 For a host-side web process, set `RELANCE_LABELLING=true` and restart it. For
 rootless Podman, create the directory, hand it to the container user, and add the
-overlay to the command you already use to start the stack:
+overlay:
 
 ```sh
 mkdir -p data/eval && podman unshare chown -R 10001:10001 data/eval
-podman compose -p relance-live -f compose.yaml -f compose.signal.yaml \
-  -f compose.labelling.yaml up -d
+relance -f compose.labelling.yaml up -d
 ```
+
+`data` and `data/eval` must be real directories. If either is a link, for example into a synced
+folder, the container engine follows it and message text is written there.
 
 Open `/label`, pick a conversation, mark the first and last message of a segment,
 and fill in what extraction should produce. When you are done, restart without the
@@ -213,56 +221,9 @@ Disabling a conversation does not remove segments you already labelled. Starting
 the page against a different or restored database removes segments it cannot
 match, including any whose stored message can no longer be decrypted.
 
-## Signal link alerts
+## 8. Import a WhatsApp export (optional)
 
-Set `RELANCE_NTFY_TOPIC_URL` to your HTTPS topic URL to enable alerts. Each
-incident gets one publishing attempt with the fixed text `Relance: check Signal link`.
-A valid receive frame clears the incident. The default silence interval is
-86400 seconds and can be set with `RELANCE_SIGNAL_SILENCE_SECONDS`. A quiet
-account can trigger a silence alert. Database downtime closes the ingest
-subscription and the follower reconnects after PostgreSQL recovers.
-[ntfy publishing documentation](https://docs.ntfy.sh/publish/).
-
-The Compose migration service keeps the database bootstrap credential. Web,
-ingest, the worker, the vault and the relay use separate generated database users.
-The worker, the vault and the relay have no field key. The first provisioning
-transaction binds the database to its deployment mode, owner ACI, and field
-key. Preserve the `field` volume together with the database backup. A database
-with a missing or different field key must recover its matching key before
-the application services start. Use a fresh Compose project for a new deployment.
-
-Use an access-controlled ntfy topic for a linked account. Its server can see
-the alert timing and topic even though the message is fixed. A publishing
-failure is recorded as a generic service warning. The health timer observes
-the active receive stream, so it measures event silence only while ingest is
-connected. An ntfy alert does not interrupt that receive stream.
-
-## Getting notified of highlights
-
-Signal may not notify you about a message in Note to Self. Two settings can help.
-Both are off by default. Set them in `.env`, then recreate the gateway with your
-usual `up -d` command.
-
-- `RELANCE_SIGNAL_NOTIFY_SELF=true` makes signal-cli send each relay message,
-  command answers included, as a normal message to yourself, which Signal may
-  notify you about.
-- `RELANCE_NTFY_HIGHLIGHTS=true` publishes the fixed text `Relance: new highlight`
-  to `RELANCE_NTFY_TOPIC_URL` after highlights are posted. It needs that HTTPS
-  topic URL, and the gateway refuses to start without it. Subscribe to the topic
-  in the ntfy app on your phone.
-
-The ping holds no names, counts, message text or links. It is sent once for the
-highlights posted together, never in quiet hours (21:00 to 07:00 UTC) and not
-for command answers. It is best effort: it is tried once, so a failure loses that
-ping, never the highlight, and logs a warning without the URL. A highlight whose
-delivery was not confirmed gets no ping.
-
-After linking, turn on one setting at a time and see which reaches your lock
-screen.
-
-## Import a WhatsApp export
-
-This is optional. The parser has not been checked against a real export, so try a short chat first.
+The parser has not been checked against a real export, so try a short chat first.
 
 1. In WhatsApp, export the chat without media. Unzip it if you get a zip file.
 2. In Settings, create a WhatsApp conversation for that chat and choose the text file.
@@ -275,7 +236,7 @@ export from your computer yourself: Relance only drops its own copy.
 To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
 the conversations on both sides before you merge. You can undo a merge on the same page.
 
-## WhatsApp bridge (optional, untested against the live service)
+## 9. Pair a WhatsApp bridge (optional, untested against the live service)
 
 **Ban risk.** WhatsApp says an account
 [may be temporarily or permanently banned](https://faq.whatsapp.com/general/download-and-installation/about-linked-devices)
@@ -299,13 +260,13 @@ the bridge yourself, keep them private, and post nothing in those rooms.
    Set `RELANCE_MATRIX_BOTS` to the bridge's bot user (mautrix-whatsapp's default is
    `@whatsappbot:your.server`). A wrong value here erases disappearing messages when their timer
    runs out, instead of keeping them.
-5. Add `-f compose.yaml -f compose.bridge.yaml` to your usual `up -d` command. Connect the
-   homeserver to the `matrix` network, or use an address the ingest container can reach.
+5. Start the stack with `relance -f compose.bridge.yaml up -d`. Connect the homeserver to the
+   `matrix` network, or use an address the ingest container can reach.
 6. In Settings, enter each room's ID and enable it. Messages from before that moment are not stored.
 
 Look for `bridge_read_failed`, `bridge_failed` and `bridge_history_cut_short` in the ingest log: the
 health check does not report this adapter.
-To turn it off, recreate the stack without the override file. Deletions made on WhatsApp while it is
+To turn it off, run `up -d` without the overlay. Deletions made on WhatsApp while it is
 off are applied when you turn it on again. Messages are caught up to 10,000 events per room.
 
 Disappearing messages are kept, as for Signal: the bridge bot's "Message disappeared" redaction is
@@ -313,7 +274,160 @@ ignored. One whose timer ran out before the adapter read it cannot be stored. Br
 no timer badge. A message you "delete for me" on your phone may be erased here too, because the
 bridge redacts it like any other deletion.
 
+# Reference
+
+## Upgrade
+
+The database only moves forward: no version can be rolled back, and an older program cannot use a newer
+database. There is no release yet, so you upgrade from `main`.
+
+1. Read [What changes](#what-changes-when-you-upgrade) below.
+2. Set `COPY_DIR` to a private directory outside the checkout, so that nothing real can be committed.
+   Stop the services that write, and copy the database and its key:
+
+   ```sh
+   umask 077 && mkdir -p "$COPY_DIR"
+   relance stop gateway ingest worker relay vault web
+   relance exec -T postgres pg_dump -U relance -Fc relance > "$COPY_DIR/relance.dump"
+   podman volume export relance-live_field > "$COPY_DIR/field.tar"
+   ```
+
+   Keep both files on an encrypted disk. The first holds names, summaries and notes as plain text. The
+   second is the key to every message body: without it, a restored database cannot be read. Delete old
+   copies yourself.
+3. Get the new version and start it. The volumes are kept, and the database is upgraded before the
+   other services start:
+
+   ```sh
+   relance down
+   git pull --ff-only
+   relance up -d --build
+   ```
+
+4. Check the worker as shown under [Background worker](#background-worker), then sign in.
+
+Never add `-v` to `down` on the live stack: it deletes the database and the key. To delete everything on
+purpose, run `relance down -v` and then `podman volume rm relance-live_vault`, or your notes stay on disk.
+
+If the upgrade fails, the database keeps its earlier version, and the services do not start. Keep it
+and wait for a fix. **There is no tested restore.** Use a copy only on an isolated machine, with
+ingest, the relay and the vault stopped. Messages that people deleted after the copy was made come
+back in it. Do not return a restored copy to service until those deletions have been applied again.
+
+### What changes when you upgrade
+
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0023:
+
+- Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
+  on the first start.
+- Relance now writes to you. The relay runs commands from Note to Self and sends up to 12 highlights a
+  day. If items already exist, a late digest and weekly review can arrive soon after quiet hours.
+- Set `RELANCE_WEB_ORIGIN`, or the links in highlights do not open on your phone.
+- Notes you saved earlier are written to the vault volume as Markdown files.
+- A command typed before the upgrade about an existing item is refused. Send it again.
+- Wrong passwords are now counted in the database, so restarting the web service does not reset the limit.
+- Logs are one JSON object per line and leave out error text. PostgreSQL's log also leaves out ordinary
+  errors.
+- `python -m relance.serve` starts a service outside Compose. Do not start one with `uvicorn`, which
+  skips the log filter.
+
+From a version before revision 0004, stop every ingest process first. PostgreSQL refuses messages
+from the older program after the upgrade, and existing messages stay readable.
+
+## Change the password
+
+Create a new hash file as in step 1, and put the new hash in `.env`. The old hash is kept in a volume, so
+remove that volume while the stack is down. Every browser is signed out.
+
+```sh
+relance down
+podman volume rm relance-live_web-password
+relance up -d
+```
+
+To run the web page outside Compose, set `RELANCE_WEB_PASSWORD_FILE` to the hash file and use
+`uv run python -m relance.serve web relance.web.browser:from_env 127.0.0.1`. It needs the other
+settings that `compose.yaml` gives the `web` service.
+
+## Database users and the field key
+
+The Compose migration service keeps the database bootstrap credential. Web,
+ingest, the worker, the vault and the relay use separate generated database users.
+The worker, the vault and the relay have no field key. The first provisioning
+transaction binds the database to its deployment mode, owner ACI, and field
+key. Preserve the `field` volume together with the database backup. A database
+with a missing or different field key must recover its matching key before
+the application services start. Use a fresh Compose project for a new deployment.
+
+## Background worker
+
+The `worker` service needs no setup. Set `RELANCE_CRM_ENABLED=false` or
+`RELANCE_KNOWLEDGE_ENABLED=false` in `.env` to stop that consumer's scheduled
+changes. Deletions still apply to both. Check it with:
+
+```sh
+relance exec -T worker python -c \
+  'import urllib.request as r; print(r.urlopen("http://127.0.0.1:8000/healthz").read().decode())'
+```
+
+It reports extraction dispatch as `disabled` and counts the messages waiting for it.
+The status is `degraded` while a job is failing or overdue. If a job stays overdue
+with no failures, it is hanging: restart the `worker` service.
+
+## Knowledge vault
+
+Approved notes and manual notes are written as Markdown files to the `vault` volume, and need no
+setup. To copy them out, set `COPY_DIR` to a private directory outside the checkout, which is public:
+
+```sh
+mkdir -p "$COPY_DIR" && relance exec -T vault tar -c -C /run/relance/vault . | tar -x -C "$COPY_DIR"
+```
+
+A copy is not updated: delete it when you no longer need it, because later deletions only reach the
+volume. You may rename, move and edit files in the volume itself. Keep the `relance_id` line at the
+top, since a renamed file is found by it when its source is deleted. Do not put other tools' private
+files there: a file the service cannot read keeps removals retrying.
+
+Check it like the worker, with `vault` as the service name. `pending` counts notes waiting for consent
+or for a retry. While `retrying` is above zero, look for `vault_delivery_failed` in the service's log.
+
+## Logs, health and metrics
+
+Each service writes one JSON object per line: a fixed event name, and for a failure the error class
+and the line of Relance code that raised it (`at`). Error messages are never written, because they
+can quote a message, a name or a number. To learn why a service did not start, read the code at
+`at`. A live gateway that cannot confirm your account logs `signal_owner_unverified`. A record from a library shows as `external_log`, with its logger. PostgreSQL's log keeps only
+fatal errors and its own operating notices, without details or statements. signal-cli writes its own
+logs, which Relance does not filter: treat them as private.
+
+The ingest, gateway, worker, relay and vault services answer `/metrics` with counts and states, on
+their internal networks only. Read one with:
+
+```sh
+relance exec -T worker python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())"
+```
+
+The gateway's `/healthz` shows the link as `up`, `down` or `unknown` (nothing is asking to receive).
+Settings lists the conversations with queued or failed extraction work.
+
+## Changing a gate
+
+Workflows, `ci/`, scanner settings and existing invariant tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
+
+That script does not list `eval`, so running it removes `eval` from the required checks. Add it back in the same settings page.
+
+## If the data check fails on a pushed branch
+
+The repository is public, so treat the data as published: rewrite the branch, delete the pull request's refs through GitHub support, and rotate anything secret.
+
+## Running a build agent
+
+- Run it in a container that holds only a token for this repository and your Claude and Codex sign-ins. Do not run it with `--dangerously-skip-permissions` on a machine with other accounts signed in.
+
 ## Isolated subscription CLI worker
+
+Nothing runs this yet (step 5).
 
 `Containerfile.llm` builds the one-request worker for Linux AMD64. The worker
 expects a redacted extraction JSON object on stdin and returns the CLI event

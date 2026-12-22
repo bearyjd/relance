@@ -34,8 +34,7 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   and response validator, adversarial state-update assertions and blind-provider
   scorer belong to P2. Do not use public synthetic corpus scores as a measure
   of a live provider's quality.
-- The WhatsApp fixtures have no importer assertions until P4 introduces the
-  parser.
+- Closed by #60 and #65: the WhatsApp fixtures now have parser and import tests.
 
 ## feat/p1-schema
 
@@ -65,11 +64,10 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 
 ## feat/p1-web-minimal
 
-- Login throttling is per process. The Phase 1 web configuration is designed
-  for one worker behind Tailscale Serve. The full deployment and proxy
-  verification waits for the gateway.
+- Closed by #70: login throttling was per process and is now kept in PostgreSQL.
+  Tailscale Serve in front of the page is still untested.
 - Expiry and revocation immediately prevent session use. Scheduled pruning
-  of expired and revoked records belongs with the Phase 5 retention worker.
+  of expired and revoked records belongs with retention (P5-03), which is not built.
 - The browser service reads the existing `core.web_sessions` table from
   migration 0001. Its health route verifies the required columns before
   reporting readiness. The real migration and revocation are integration
@@ -262,3 +260,107 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 - The runner cancellation follow-up confirms absence after local Podman has settled. A slow
   engine can exhaust the cleanup deadline before the final check. The launcher logs unconfirmed
   cleanup and the worker still has its independent container lifetime limit.
+
+# Run of 22 December 2026
+
+Reviews in this run were done by fresh Claude Opus and Sonnet agents instead of Codex, with at most three
+rounds per pull request. Risks marked **open** are findings that were neither fixed nor accepted by the
+owner. The rest were accepted by the build agent for the reason given.
+
+## Waived by the owner's decision
+
+- The webhook half of P3-11: vault-only output.
+
+## Commands and relay (#58, #62, #66, #70)
+
+- A multi-line note is ignored without an answer: every command is one line.
+- Self messages held in the gateway are lost if it restarts, the oldest go first beyond 64, and one in
+  transit when the relay stops is lost. The gateway must not store anything; send the command again.
+- A quote-reply to a relay message whose timestamp was never recorded cannot be resolved. A typed number works.
+- Relay rows are not pruned. They hold numbers, verbs and times, no content. Retention is not built.
+- `done` from Signal records no correction example: that needs the body key.
+- A typed command written in the instant between a change's time stamp and its commit is not seen as
+  stale. Quote-replies have no such gap.
+- A phone clock that runs ahead can hide a change made during delivery. One that runs behind can cause a
+  harmless refusal, and so can two typed commands for one item written during an outage.
+- An erasure cannot recall a summary already sent to Note to Self.
+- Matching a name without regard to case depends on the database locale for accented capitals. The result is a
+  refusal, not a wrong match.
+- While a stranger keeps the shared login limit full, you cannot sign in from a browser that never signed in.
+  A known browser has its own limit.
+- A browser you no longer control keeps five guesses a minute until you change the password.
+- After an outage only 20 queued commands run; the rest must be sent again.
+
+## Highlights (#67, #71)
+
+- A crash between the commit and the send loses that highlight: at most once was chosen over a repeat.
+- While the gateway is unreachable, each retry leaves an unsent `relay.outbound` row, which the relay may not delete.
+- Opening `/i/<n>` while signed out does not return to the item after signing in.
+- Until the worker wakes a row, Today can show it as snoozed although its time has passed.
+- A ping is lost if the relay stops between the send and the ping. Smoke covers only the disabled ping.
+- **Open, medium:** `relay.pending_candidates` returns the subject of a candidate whose source was edited
+  afterwards. The review page hides that text.
+- **Open, medium:** `plain()` in `relance/relay/highlights.py` leaves bare domains in some Indic scripts, and
+  links holding characters such as U+034F or U+FE0F. P3-08 stays open for this.
+- **Open, medium:** no test fails if a highlight stops filtering decided candidates, the 30-day limit or the
+  48-hour limit.
+
+## Worker, vault and logs (#64, #69, #75)
+
+- The worker role can read the encrypted body column, and candidate text: existing cleanup queries need both.
+  It holds no key.
+- After repeated ingest failures, an erasure can wait up to 5 minutes for the next try.
+- A job whose database stays connected but never answers hangs until you restart the worker. `/healthz` shows it as overdue.
+- The web pages, contact book, extraction leases and corrections still connect without the shared TCP limits.
+  The last two should adopt them when extraction is wired.
+- Turning consent off leaves vault files already written: the design removes them on deletion only.
+- A vault copy without the note's ID, or synced elsewhere, cannot be found. The ID line is searched only in the
+  first 1 MiB. A file moved between folders during a search can be missed.
+- An unreadable file in the vault keeps removals retrying. A failed delivery whose consent was then withdrawn keeps health degraded.
+- Notes under `people/` do not name the contact, and vault files carry no `[WA]` mark.
+- signal-cli's own logs, the fake-signal double and host-side tools do not use the log filter.
+- Error text is dropped even when harmless, and PostgreSQL's log leaves out ordinary errors. Debugging is harder.
+
+## Providers and labelling (#59, #63)
+
+- A server declared local that forwards elsewhere is detected only where Ollama reports it.
+- Ollama's context window is not set. Check it before wiring, because a short default could cut a large window.
+- Names inside message text are not redacted.
+- The labelled file holds message text in the clear. While the page is off nothing checks it, and a deletion
+  can take about a minute to reach it while the page is on.
+- A damaged line is kept, with any deleted text in it, until you repair or delete it.
+- Only the 200 newest readable messages of a conversation are offered, and disabling it keeps saved segments.
+- **Open, medium:** with `compose.labelling.yaml` the container engine follows a link at `data` or `data/eval`,
+  which the app itself would refuse. You would have to create the link yourself; HUMAN_STEPS.md warns about it.
+
+## WhatsApp (#60, #65, #68, #72, #76)
+
+- The export format has no escaping: a sender can forge a line that looks like another person's message, yours included.
+- A deletion in an export can also erase, or keep out, another message of the same person and time: erasing too much is
+  preferred to keeping withdrawn text.
+- A renamed participant, an edited message or a changed phone time zone is added again as new.
+- Only English deletion phrases are known.
+- A wrong first answer about the owner or dates cannot be corrected in place until purge exists.
+- An import sends one event per message, so future extraction would queue the whole history.
+- A sender who copies a contact's name makes a suggestion appear, and can raise the message count shown. The page
+  shows marks that a sender cannot choose, and you decide. A dismissal cannot be taken back.
+- **Open, medium:** the "Into" line of a merged row can show an imported identity's marks as the Signal contact's
+  (`Merges.page` in `relance/web/merges.py`).
+- The static send test guards against accidents, not hidden code. Its list of network writers is strict, and only
+  the owner can change it. **Open, medium:** it treats GET as reading, so it would miss a gateway that sends on GET.
+- A name that itself begins with `[WA]` looks marked. Nothing depends on the mark.
+- A bridge gap of more than 10,000 events loses the older messages. Deletions are still applied.
+- "Delete for me" in a bridged chat may erase the message here: the bridge sends it like any other deletion.
+- A wrong bot ID in `RELANCE_MATRIX_BOTS`, or a changed reason text in a later bridge version, erases disappearing
+  messages when their timer runs out.
+- Neither health nor metrics reports the bridge adapter, and one failing read holds up every room.
+- Encrypted rooms, reactions, polls and membership changes are not read. The bridge itself can still send.
+- `docs/SCHEMA.sql` describes the first migration only, because a test pins it.
+
+## Accepted in the docs pull request
+
+- **Open, medium:** `podman compose down -v` leaves the `vault` volume with its plain-text notes under
+  podman-compose 1.5.0. The fix is in `compose.yaml`, outside a docs change. HUMAN_STEPS.md gives the extra command.
+- P5-10 and P5-11 stay unticked: the documents were checked by hand, and no test keeps them in step with the code.
+- `ci/protect-main.sh` leaves `eval` out of the required checks. It is a gate file, so HUMAN_STEPS.md tells the
+  owner to add it back after running the script.

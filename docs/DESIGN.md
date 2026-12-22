@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **Phase 0, readings accepted; autonomous build not yet started.** Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction dispatch, purge, retention and backups. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
 
 ## Accepted readings of the brief
 
@@ -20,7 +20,7 @@ Taken literally, four statements in the brief cannot be met. The owner accepted 
 | Latest signal-cli is v0.14.11 (2026-12-07), roughly monthly | Pin it. | [releases](https://github.com/AsamK/signal-cli/releases) |
 | Releases older than 3 months may stop working; JVM builds need Java 25 | Dependabot updates the image pin; health check alerts on silence. | [README](https://github.com/AsamK/signal-cli#readme) |
 | Up to 5 linked devices per primary | Relance takes one slot. | [wiki](https://github.com/AsamK/signal-cli/wiki/Linking-other-devices-(Provisioning)) |
-| Linking: `startLink` returns a short-lived `sgnl://linkdevice` URI, `finishLink` waits for the phone | Runbook renders it as a QR code. | [JSON-RPC man page](https://github.com/AsamK/signal-cli/blob/master/man/signal-cli-jsonrpc.5.adoc) |
+| Linking: `startLink` returns a short-lived `sgnl://linkdevice` URI, `finishLink` waits for the phone | The runbook uses `signal-cli link` and a QR code made locally. | [JSON-RPC man page](https://github.com/AsamK/signal-cli/blob/master/man/signal-cli-jsonrpc.5.adoc) |
 | No pre-link history transfer documented in signal-cli | Assume Relance starts empty. | not found in signal-cli docs |
 | Linked device dropped after ~45 idle days; primary must connect every ~30 days | Keep the daemon running; alert on silence. | **Unverified**: secondary sources only, Signal's support page refused the fetch |
 | Signal's stance on unofficial clients; ban reports | No statement or reports found. Risk is **unknown, not zero**. | not found |
@@ -65,14 +65,14 @@ Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{f
 ### Gateway (invariant 1, enforced by shape)
 
 - It exposes `POST /self-message {text}`. There is **no recipient parameter anywhere**. It builds `send` with `noteToSelf: true` and nothing else addressable.
-- JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and `startLink`/`finishLink` from the runbook command only. Everything else raises.
+- JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and nothing else. Everything else raises, `startLink` and `finishLink` included: you link with signal-cli itself.
 - Separate bearer tokens for the ingest stream, the self stream and `/self-message`.
 - `POST /ping` takes no input and uses the `/self-message` token. When the ping is enabled it publishes one fixed text to the owner's HTTPS ntfy topic, whose URL only the gateway holds.
 - A second guard rejects any outbound params carrying `recipient`, `groupId` or `username`.
 
 ### Delivery guarantee
 
-signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight. Restarts raise an ntfy alert so you know to glance at Signal.
+signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight. An ntfy alert on restart, so you know to glance at Signal, is planned and not built.
 
 ### Splitting consumers
 
@@ -309,7 +309,7 @@ disabled ones refuse. The web role has no write access to messages: two database
   The browser admits two simultaneous searches per worker. A scan skips encrypted bodies over 256
   KiB and indicates the limit in the results. Candidate-origin notes require recorded source links.
   No embeddings in v1.
-- **Retention:** bodies 90 days; items and notes until purged.
+- **Retention:** bodies 90 days; items and notes until purged. Not built yet: bodies are kept without limit.
 
 ## LLM providers and redaction
 
