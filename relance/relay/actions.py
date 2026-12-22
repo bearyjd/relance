@@ -9,7 +9,6 @@ import re
 import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import datetime
-from urllib.parse import urlsplit
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
@@ -17,6 +16,7 @@ from psycopg.rows import DictRow, dict_row
 from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
 
 from .commands import Command, Quoted, Verb
+from .highlights import web_origin as web_origin
 from .service import MAX_MESSAGE, TAG, ZONE, Message, utc_now
 from .store import Kind, Ref, connect
 
@@ -59,20 +59,6 @@ def clean(text: str, limit: int) -> str:
     )
     line = " ".join(bare.split())
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
-
-
-def web_origin(value: str) -> str:
-    """Check where links point. It comes from the environment only."""
-    url = urlsplit(value)
-    if (
-        url.scheme not in {"http", "https"}
-        or not url.hostname
-        or value != f"{url.scheme}://{url.netloc}"
-        or "@" in url.netloc
-        or re.search(r"\s", value)
-    ):
-        raise ValueError("RELANCE_WEB_ORIGIN must be an http or https origin without a path")
-    return value
 
 
 def resolve(command: Command, kind: Kind, refs: tuple[Ref, ...]) -> Ref:
