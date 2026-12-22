@@ -8,7 +8,7 @@ recorded timestamp is also refused as a command.
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -30,6 +30,7 @@ TAG = "Relance: "
 MAX_MESSAGE = 1800
 MAX_AGE_MS = 24 * 60 * 60 * 1000
 RETRY_INTERVAL = 2.0
+FAILED = "That command failed. Check the web before sending it again."
 ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
 
 
@@ -148,13 +149,15 @@ class Relay:
         )
         if not claimed or stale or self._dispatch is None:
             return
-        reply = None
+        # A phone clock ahead of ours must not vouch for changes made since.
+        command = replace(command, written=min(written, now))
         try:
             reply = await self._dispatch(command, quoted or ())
             outcome = "done"
         except Exception as error:  # One failing command must not stop the next one.
             logger.error("A command failed: %s", type(error).__name__)
             outcome = "failed"
+            reply = Message("ack", FAILED)
         await asyncio.to_thread(self._store.finish, message.sent_ts_ms, outcome)
         if reply is not None:
             try:

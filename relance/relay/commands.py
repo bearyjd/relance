@@ -61,6 +61,8 @@ class Command:
     until: datetime | None = None
     # who, note, find and ignore only.
     text: str | None = field(default=None, repr=False)
+    # When the owner wrote it, set by the relay once it accepts the command.
+    written: datetime | None = field(default=None, compare=False)
 
 
 def _day(word: str, today: date) -> tuple[date, time] | None:

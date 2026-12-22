@@ -1,0 +1,355 @@
+"""Run one parsed command for the owner and answer it in one line.
+
+The database functions hold the consent, revision and source checks. This module picks what a
+command refers to, plans item transitions with the shared state machine, and words the answer.
+"""
+
+import asyncio
+import re
+import unicodedata
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from urllib.parse import urlsplit
+
+import psycopg
+from psycopg.rows import DictRow, dict_row
+
+from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
+
+from .commands import Command, Verb
+from .service import MAX_MESSAGE, TAG, ZONE, Message, utc_now
+from .store import Kind, Ref, connect
+
+Connection = psycopg.Connection[DictRow]
+
+OLDEST = 5  # Items a digest always lists, before those due today.
+LISTED = 10
+MAX_NAME = 60
+MAX_SUMMARY = 120
+MAX_TITLE = 80
+MIN_TERM = 2
+URL = re.compile(
+    r"(?:[a-z][a-z0-9+.-]{0,23}://|www\.)\S+"
+    r"|(?<![\w@.-])\w[\w-]{0,62}(?:\.[\w-]{1,63}){0,8}\.[^\W\d_]{2,63}(?::\d+)?(?:[/?#]\S*)?(?!\w)",
+    re.IGNORECASE,
+)
+REFUSALS = {
+    "not_found": "There is no candidate {ref} to review.",
+    "deleted": "A source of candidate {ref} was deleted, so it can no longer be changed.",
+    "expired": "Candidate {ref} is past its 30-day review window.",
+    "sources": "The sources of candidate {ref} changed, so it cannot be approved.",
+    "rejected_match": "Text matching candidate {ref} was rejected. Undo that on the web first.",
+    "state": "Candidate {ref} was already decided.",
+}
+
+
+class Refused(Exception):
+    """The command changed nothing. The text is safe to show the owner."""
+
+
+def clean(text: str, limit: int) -> str:
+    """Flatten someone else's text to one short line that carries no link."""
+    flat = "".join(
+        " " if unicodedata.category(char) in {"Cc", "Zl", "Zp", "Zs"} else char
+        for char in text[:4000]
+        if unicodedata.category(char) not in {"Cf", "Cs"}
+    )
+    line = " ".join(URL.sub("[link]", flat).split())
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+def web_origin(value: str) -> str:
+    """Check where links point. It comes from the environment only."""
+    url = urlsplit(value)
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or value != f"{url.scheme}://{url.netloc}"
+        or "@" in url.netloc
+        or re.search(r"\s", value)
+    ):
+        raise ValueError("RELANCE_WEB_ORIGIN must be an http or https origin without a path")
+    return value
+
+
+def resolve(command: Command, kind: Kind, refs: Sequence[Ref]) -> tuple[int, datetime]:
+    """Return the number a command means, and when the owner last saw what is behind it.
+
+    A quoted message shows its references as they were when it was sent. A typed number
+    stands for the state at the moment the owner wrote it.
+    """
+    if command.ref is None:
+        if len(refs) != 1 or refs[0].kind != kind:
+            raise Refused(f"That message does not refer to exactly one {kind}. Add its number.")
+        chosen = refs[0]
+    elif refs:
+        named = [ref for ref in refs if ref == Ref(kind, command.ref)]
+        if not named:
+            raise Refused(f"That message does not mention {kind} {command.ref}.")
+        chosen = named[0]
+    else:
+        chosen = Ref(kind, command.ref, command.written)
+    if chosen.shown_at is None:
+        raise ValueError("A command needs the time its reference was seen")
+    return chosen.number, chosen.shown_at
+
+
+def label(row: DictRow) -> str:
+    """Number, name and summary of an item, never message text."""
+    summary = "source deleted" if row["hidden"] else clean(row["summary"], MAX_SUMMARY)
+    return f"{row['ref']} {person(row)}: {summary}"
+
+
+def person(row: DictRow) -> str:
+    tag = "[WA] " if row["channel"] == "whatsapp" else ""
+    return tag + clean(row["who"], MAX_NAME)
+
+
+def day(moment: datetime) -> str:
+    local = moment.astimezone(ZONE)
+    return f"{local.day} {local:%b %Y}"
+
+
+def one_line(head: str, rows: Sequence[DictRow], show: Callable[[DictRow], str]) -> Message:
+    """List as many items as fit. Only those shown can be meant by a quote-reply."""
+    text, shown = head, 0
+    for row in rows:
+        part = f"{' ' if shown == 0 else '; '}{show(row)}"
+        if len(TAG) + len(text) + len(part) + len("; and 9999999 more") > MAX_MESSAGE:
+            break
+        text, shown = text + part, shown + 1
+    if shown < len(rows):
+        text += f"; and {len(rows) - shown} more"
+    return Message("ack", text, tuple(Ref("item", row["ref"]) for row in rows[:shown]))
+
+
+class CommandRunner:
+    """The relay's dispatcher. Each command is one transaction."""
+
+    def __init__(
+        self, database_url: str, origin: str, *, clock: Callable[[], datetime] = utc_now
+    ) -> None:
+        self._database_url = database_url
+        self._origin = web_origin(origin)
+        self._clock = clock
+
+    async def __call__(self, command: Command, refs: tuple[Ref, ...]) -> Message:
+        return await asyncio.to_thread(self.run, command, refs)
+
+    def run(self, command: Command, refs: tuple[Ref, ...]) -> Message:
+        if command.verb == Verb.DRAFT:
+            return Message("ack", "Drafts are unavailable.")
+        try:
+            with connect(self._database_url, row_factory=dict_row) as connection:
+                connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+                return self._run(connection, command, refs)
+        except Refused as refusal:  # Raised inside the block, so the transaction rolled back.
+            return Message("ack", str(refusal))
+
+    def _run(self, connection: Connection, command: Command, refs: tuple[Ref, ...]) -> Message:
+        match command.verb:
+            case Verb.DONE:
+                return self._change_item(connection, command, refs, Action.DONE)
+            case Verb.SNOOZE:
+                return self._change_item(connection, command, refs, Action.SNOOZE)
+            case Verb.WHY:
+                return self._why(connection, resolve(command, "item", refs)[0])
+            case Verb.APPROVE | Verb.REJECT:
+                return self._decide(connection, command, refs)
+            case Verb.OPEN:
+                return self._open(connection)
+            case Verb.DIGEST:
+                return self._digest(connection)
+        if command.text is None:
+            raise ValueError("The command needs text")
+        match command.verb:
+            case Verb.NOTE:
+                return self._note(connection, command.text)
+            case Verb.WHO:
+                return self._who(connection, command.text)
+            case Verb.FIND:
+                return self._find(connection, command.text)
+            case Verb.IGNORE:
+                return self._ignore(connection, command.text)
+        raise ValueError("Unknown command")
+
+    @staticmethod
+    def _items(
+        connection: Connection, *, ref: int | None = None, term: str | None = None
+    ) -> list[DictRow]:
+        return connection.execute(
+            "SELECT * FROM crm.relay_items(%s, %s) ORDER BY created_at, ref", (ref, term)
+        ).fetchall()
+
+    def _change_item(
+        self, connection: Connection, command: Command, refs: tuple[Ref, ...], action: Action
+    ) -> Message:
+        ref, seen = resolve(command, "item", refs)
+        row = connection.execute(
+            "SELECT * FROM crm.relay_lock_item(%s, %s)", (ref, seen)
+        ).fetchone()
+        if row is None:
+            raise Refused(f"There is no item {ref}.")
+        if row.pop("changed"):
+            raise Refused(changed("Item", ref, refs))
+        state = ItemState(**row)
+        now = self._clock()
+        if action == Action.SNOOZE and (command.until is None or command.until <= now):
+            raise Refused("That time has already passed.")
+        try:
+            planned = plan_transition(state, action, now, until=command.until)
+        except InvalidTransition:
+            raise Refused(f"Item {ref} is already {state.status}.") from None
+        connection.execute(
+            "SELECT crm.relay_save_item(%s, %s)", (ref, planned.snoozed_until)
+        ).fetchone()
+        [shown] = self._items(connection, ref=ref)
+        until = planned.snoozed_until
+        head = "Done:" if until is None else f"Snoozed until {day(until)}, {until:%H:%M} UTC:"
+        return one_line(head, [shown], label)
+
+    def _why(self, connection: Connection, ref: int) -> Message:
+        rows = self._items(connection, ref=ref)
+        if not rows:
+            raise Refused(f"There is no item {ref}.")
+        [row] = rows
+        if row["hidden"]:
+            when, link = f"noted {day(row['created_at'])}", "its source was deleted"
+        elif row["source_id"] is None:
+            when, link = f"noted {day(row['created_at'])}", self._link("/items")
+        else:
+            when = day(row["said_at"])
+            link = self._link(
+                f"/conversations/{row['conversation_id']}/messages/{row['source_id']}"
+            )
+        kind = row["kind"].replace("_", " ")
+        confidence = f"{row['confidence']:.0%} confident"
+        return Message(
+            "ack",
+            f"Item {ref}: {kind}, {person(row)}, {when}, {confidence}, {link}",
+            (Ref("item", ref),),
+        )
+
+    def _decide(self, connection: Connection, command: Command, refs: tuple[Ref, ...]) -> Message:
+        ref, seen = resolve(command, "candidate", refs)
+        row = connection.execute(
+            "SELECT knowledge.relay_decide_candidate(%s, %s, %s) AS code",
+            (ref, command.verb.value, seen),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("The candidate decision returned no result")
+        if row["code"] == "changed":
+            raise Refused(changed("Candidate", ref, refs))
+        if row["code"] is not None:
+            raise Refused(REFUSALS[row["code"]].format(ref=ref))
+        done = "Approved" if command.verb == Verb.APPROVE else "Rejected"
+        return Message("ack", f"{done} candidate {ref}.", (Ref("candidate", ref),))
+
+    def _open(self, connection: Connection) -> Message:
+        rows = self._items(connection)
+        waiting = [row for row in rows if row["status"] == "open"]
+        snoozed = len(rows) - len(waiting)
+        head = f"{len(waiting)} open, {snoozed} snoozed" + (":" if waiting else ".")
+        return one_line(head, waiting, lambda row: f"{row['ref']} {person(row)}")
+
+    def _digest(self, connection: Connection) -> Message:
+        rows = [
+            row for row in self._items(connection) if row["status"] == "open" and not row["ignored"]
+        ]
+        today = self._clock().astimezone(ZONE).date()
+        chosen = [
+            row
+            for index, row in enumerate(rows)
+            if index < OLDEST
+            or (row["due_at"] is not None and row["due_at"].astimezone(ZONE).date() <= today)
+        ]
+        if not chosen:
+            return Message("ack", "Nothing is open.")
+
+        def show(row: DictRow) -> str:
+            due = "" if row["due_at"] is None else f" (due {day(row['due_at'])})"
+            return label(row) + due
+
+        return one_line(f"Digest, {len(rows)} open:", chosen, show)
+
+    def _find(self, connection: Connection, text: str) -> Message:
+        term = " ".join(text.split())
+        if len(term) < MIN_TERM:
+            raise Refused(f"Search needs at least {MIN_TERM} characters.")
+        rows = self._items(connection, term=term)
+        found = connection.execute(
+            "SELECT knowledge.relay_count_notes(%s) AS notes", (term,)
+        ).fetchone()
+        notes = 0 if found is None else found["notes"]
+        head = f"Found {count(len(rows), 'item')} and {count(notes, 'note')}, see "
+        head += self._link("/search") + (":" if rows else "")
+        return one_line(head, rows, label)
+
+    def _note(self, connection: Connection, text: str) -> Message:
+        memo = text.strip()
+        title = " ".join(memo.split())
+        if len(title) > MAX_TITLE:
+            title = title[: MAX_TITLE - 1].rstrip() + "…"
+        connection.execute("SELECT knowledge.relay_add_note(%s, %s)", (title, memo)).fetchone()
+        return Message("ack", "Noted.")
+
+    @staticmethod
+    def _contacts(connection: Connection, name: str) -> tuple[list[DictRow], list[DictRow]]:
+        """Return every match, and those where the whole name matches."""
+        rows = connection.execute(
+            "SELECT * FROM ingest.relay_contacts(%s)", (name.strip(),)
+        ).fetchall()
+        return rows, [row for row in rows if row["exact"]]
+
+    def _who(self, connection: Connection, name: str) -> Message:
+        rows, exact = self._contacts(connection, name)
+        rows = exact or rows
+        if not rows:
+            raise Refused("No contact matches that name.")
+        if len(rows) > 1:
+            raise Refused(self._several(rows))
+        [contact] = rows
+        items = [row for row in self._items(connection) if row["contact_id"] == contact["id"]]
+        ignored = ", ignored" if contact["ignored"] else ""
+        head = f"{clean(contact['display_name'], MAX_NAME)}{ignored}, "
+        head += self._link(f"/contacts/{contact['id']}")
+        head += f" {count(len(items), 'active item')}" + (":" if items else ".")
+        return one_line(head, items, lambda row: str(row["ref"]))
+
+    def _ignore(self, connection: Connection, name: str) -> Message:
+        """Leave one contact out of digests, or put them back. Nothing else changes."""
+        rows, exact = self._contacts(connection, name)
+        if not rows:
+            raise Refused("No contact has that name.")
+        if len(exact) != 1:
+            raise Refused(self._several(exact or rows))
+        [contact] = exact
+        row = connection.execute(
+            "SELECT crm.relay_toggle_ignored(%s) AS ignored", (contact["id"],)
+        ).fetchone()
+        if row is None or row["ignored"] is None:
+            raise Refused("No contact has that name.")
+        shown = clean(contact["display_name"], MAX_NAME)
+        if row["ignored"]:
+            return Message("ack", f"Ignoring {shown} in digests. Send it again to undo.")
+        return Message("ack", f"No longer ignoring {shown}.")
+
+    def _several(self, rows: list[DictRow]) -> str:
+        names = ", ".join(clean(row["display_name"], MAX_NAME) for row in rows[:LISTED])
+        return f"Use one contact's full name. Matches: {names}. See {self._link('/contacts')}"
+
+    def _link(self, path: str) -> str:
+        return self._origin + path
+
+
+def changed(kind: str, ref: int, refs: Sequence[Ref]) -> str:
+    if refs:
+        return (
+            f"{kind} {ref} changed after that message. Check it, then send the command "
+            "without quoting."
+        )
+    return f"{kind} {ref} changed after you wrote that. Check it, then send the command again."
+
+
+def count(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")

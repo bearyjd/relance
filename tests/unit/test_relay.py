@@ -216,6 +216,14 @@ def test_a_relative_day_counts_from_when_it_was_written() -> None:
     harness.run(frame("snooze 12 tomorrow", NOW_MS - DAY_MS + 1))
     [(command, _)] = harness.executed
     assert command.until == datetime(2026, 3, 4, 7, 0, tzinfo=UTC)
+    assert command.written == NOW - timedelta(days=1) + timedelta(milliseconds=1)
+
+
+def test_a_phone_clock_ahead_does_not_vouch_for_later_changes() -> None:
+    harness = Harness()
+    harness.run(frame("done 12", NOW_MS + 60_000))
+    [(command, _)] = harness.executed
+    assert command.written == NOW
 
 
 def test_without_a_dispatcher_a_command_is_recorded_as_unsupported() -> None:
@@ -230,6 +238,9 @@ def test_failures_are_contained_and_logged_without_text(caplog: pytest.LogCaptur
     broken.run(frame("note private fixture"), frame("done 12", NOW_MS + 1))
     assert len(broken.executed) == 2
     broken.store.finish.assert_called_with(NOW_MS + 1, "failed")
+    assert [request.content for request in broken.posted] == [
+        b'{"text":"Relance: That command failed. Check the web before sending it again."}'
+    ] * 2
     offline = Harness(reply=Message("ack", "private fixture"))
     offline.respond = lambda: httpx2.Response(503)
     offline.run(frame("done 12"))
@@ -412,10 +423,12 @@ def test_store_reads(connection: MagicMock) -> None:
     rows = connection.execute.return_value
     rows.fetchall.return_value = []
     assert store.sent_refs(1) is None
-    rows.fetchall.return_value = [(None, None)]
+    rows.fetchall.return_value = [(None, None, NOW)]
     assert store.sent_refs(1) == ()
-    rows.fetchall.return_value = [("candidate", 5), ("item", 12)]
-    assert store.sent_refs(1) == (Ref("candidate", 5), Ref("item", 12))
+    rows.fetchall.return_value = [("candidate", 5, NOW), ("item", 12, NOW)]
+    refs = store.sent_refs(1)
+    assert refs == (Ref("candidate", 5), Ref("item", 12))
+    assert [ref.shown_at for ref in refs] == [NOW, NOW]
     rows.fetchone.return_value = (True,)
     assert store.ready()
     rows.fetchone.return_value = (False,)
