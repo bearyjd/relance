@@ -182,6 +182,24 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
             assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 0
             assert CandidateStore(url).expire() >= 1
             assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 0
+            with psycopg.connect(url) as connection:
+                connection.execute(
+                    "UPDATE ingest.messages SET quote_ts_ms = 1 WHERE id = %s", (stale,)
+                )
+                connection.execute(
+                    "UPDATE knowledge.candidate_offers SET quote_digest = NULL "
+                    "WHERE message_id = %s",
+                    (stale,),
+                )
+            # An offer without a digest matches on edit time alone.
+            assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 0
+            with psycopg.connect(url) as connection:
+                connection.execute(
+                    "UPDATE knowledge.candidate_offers "
+                    "SET quote_digest = knowledge.quote_digest(NULL, NULL) WHERE message_id = %s",
+                    (stale,),
+                )
+            assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 1
             ingest.ingest(
                 {
                     "sourceUuid": sender,

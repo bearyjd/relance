@@ -72,11 +72,21 @@ class KnowledgeTransport(Protocol):
 async def settle(task: "asyncio.Future[Any]") -> None:
     """Cancel an unfinished response without trusting it to stop."""
     task.cancel()
-    done, _ = await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
-    if done:
-        _consume(task)
-    else:
-        _retain(task, _consume)
+    # Register first: the caller can be cancelled again during the wait.
+    _retain(task, _consume)
+    await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
+
+
+async def release(
+    pending: "PendingResponse | None", response: "asyncio.Future[Any] | None"
+) -> None:
+    """Settle the response task and close its handle, even if the caller is cancelled."""
+    try:
+        if response is not None:
+            await settle(response)
+    finally:
+        if pending is not None:
+            pending.close()
 
 
 _retained: set["asyncio.Future[Any]"] = set()

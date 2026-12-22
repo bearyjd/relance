@@ -21,7 +21,7 @@ from relance.knowledge.dispatch import (
     SubmissionPermit,
     SubmissionRefused,
     abandon,
-    settle,
+    release,
 )
 
 Connection = psycopg.Connection[DictRow]
@@ -110,10 +110,7 @@ async def propose(
             permit.close()
         if pending is None and submission is not None:
             abandon(submission)
-        if response is not None and not response.done():
-            await settle(response)
-        if pending is not None:
-            pending.close()
+        await release(pending, response)
     proposals = validate_output(output, window.request, crm_enabled=False).knowledge
     if not proposals:
         return 0
@@ -215,18 +212,23 @@ def _stage(
     if not sources or not subject or not body:
         raise ValueError("A knowledge proposal requires text and sources")
     ids = [source.id for source in sources]
+    # One review cutoff, so matching, suppression and refresh agree on what has expired.
+    clock = connection.execute("SELECT clock_timestamp() - interval '30 days' AS cutoff").fetchone()
+    if clock is None:
+        raise RuntimeError("Could not read the knowledge review clock")
+    cutoff = clock["cutoff"]
     existing = connection.execute(
         """
         SELECT existing.id, existing.status FROM knowledge.candidates existing
          WHERE existing.conversation_id = %s AND existing.kind = %s AND NOT existing.source_redacted
            AND (
              (existing.status = 'rejected'
-               AND existing.decided_at > clock_timestamp() - interval '30 days'
+               AND existing.decided_at > %s
                AND ((existing.original_subject = %s AND existing.original_body = %s)
                     OR (existing.subject = %s AND existing.body = %s)))
              OR (existing.status IN ('pending', 'approved')
                AND (existing.status <> 'pending'
-                    OR existing.updated_at > clock_timestamp() - interval '30 days')
+                    OR existing.updated_at > %s)
                AND existing.original_subject IS NOT NULL
                AND existing.subject = %s
                AND existing.body = %s AND EXISTS (
@@ -237,20 +239,26 @@ def _stage(
          ORDER BY (existing.status = 'rejected') DESC, existing.created_at, existing.id
          LIMIT 1 FOR UPDATE OF existing
         """,
-        (conversation, proposal.kind, subject, body, subject, body, subject, body, ids),
+        (
+            conversation,
+            proposal.kind,
+            cutoff,
+            subject,
+            body,
+            subject,
+            body,
+            cutoff,
+            subject,
+            body,
+            ids,
+        ),
     ).fetchone()
-    if _lapsed(connection, conversation, proposal.kind, sources):
+    if _lapsed(connection, conversation, proposal.kind, sources, cutoff):
         return False
     if existing is not None:
         if existing["status"] != "pending":
             return False
-        freshness = connection.execute(
-            "SELECT updated_at > clock_timestamp() - interval '30 days' AS current "
-            "FROM knowledge.candidates WHERE id = %s",
-            (existing["id"],),
-        ).fetchone()
-        if freshness is not None and freshness["current"]:
-            return _refresh(connection, existing["id"], sources, dependencies)
+        return _refresh(connection, existing["id"], sources, dependencies)
     created = connection.execute(
         """
         INSERT INTO knowledge.candidates
@@ -274,7 +282,11 @@ def _stage(
 
 
 def _lapsed(
-    connection: Connection, conversation: UUID, kind: str, sources: list[SourceRevision]
+    connection: Connection,
+    conversation: UUID,
+    kind: str,
+    sources: list[SourceRevision],
+    cutoff: datetime,
 ) -> bool:
     """Whether an expired candidate already offered all of this evidence.
 
@@ -287,15 +299,17 @@ def _lapsed(
             SELECT 1 FROM knowledge.candidates lapsed
              WHERE lapsed.conversation_id = %s AND lapsed.kind = %s AND NOT lapsed.source_redacted
                AND (lapsed.status = 'expired' OR (lapsed.status = 'pending'
-                    AND lapsed.updated_at <= clock_timestamp() - interval '30 days'))
+                    AND lapsed.updated_at <= %s))
                AND NOT EXISTS (
-                 SELECT 1 FROM unnest(%s::uuid[], %s::timestamptz[])
-                          AS offered(message_id, edited_at)
+                 SELECT 1 FROM unnest(%s::uuid[], %s::timestamptz[], %s::text[], %s::bigint[])
+                          AS offered(message_id, edited_at, quote_author, quoted_at)
                   WHERE NOT EXISTS (
                     SELECT 1 FROM knowledge.candidate_offers past
                      WHERE past.candidate_id = lapsed.id
                        AND past.message_id = offered.message_id
                        AND past.source_edited_at IS NOT DISTINCT FROM offered.edited_at
+                       AND (past.quote_digest IS NULL OR past.quote_digest =
+                            knowledge.quote_digest(offered.quote_author, offered.quoted_at))
                   )
                     -- A citation without a recorded revision needs a later edit to count.
                     AND NOT EXISTS (
@@ -311,8 +325,11 @@ def _lapsed(
             (
                 conversation,
                 kind,
+                cutoff,
                 [source.id for source in sources],
                 [source.edited_at for source in sources],
+                [source.quote_author_key for source in sources],
+                [source.quote_ts_ms for source in sources],
             ),
         ).fetchone()
         is not None
