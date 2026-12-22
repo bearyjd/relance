@@ -25,6 +25,7 @@ APPS = {
     "web": "relance.web.browser:from_env",
     "ingest": "relance.ingest.app:from_env",
     "gateway": "relance.relay.gateway.app:from_env",
+    "worker": "relance.worker:from_env",
 }
 
 
@@ -79,6 +80,7 @@ def initialize() -> None:
         "ingest-read",
         "web-db",
         "ingest-db",
+        "worker-db",
     ):
         install_secret(name, secrets.token_hex(32).encode())
     if not secret("web-password").exists() or web_hash:
@@ -135,6 +137,33 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
     "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
     "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
+    # The worker writes queue state, system transitions and redactions, and cannot create items,
+    # candidates or notes. It reads message revisions to drop stale corrections. A body counts
+    # only as present or erased there: the worker holds no key to decrypt it. Candidate text is
+    # readable because expiry looks for text left to trim.
+    "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge TO relance_worker",
+    "GRANT SELECT ON core.compose_deployment TO relance_worker",
+    "GRANT SELECT, UPDATE (seq) ON core.extraction_cursor TO relance_worker",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON core.extraction_pending TO relance_worker",
+    "GRANT SELECT (id, conversation_id, body_enc, edited_at, quote_author_key, quote_ts_ms) "
+    "ON ingest.messages TO relance_worker",
+    "GRANT SELECT (id, conversation_id, kind, status, resolution, dismiss_reason, snoozed_until, "
+    "source_redacted, created_at, updated_at, closed_at), "
+    "UPDATE (summary, due_at, due_hint, source_redacted, status, snoozed_until, resolution, "
+    "dismiss_reason, closed_at, updated_at) ON crm.items TO relance_worker",
+    "GRANT SELECT ON crm.item_source_privacy, crm.correction_sources TO relance_worker",
+    "GRANT INSERT ON crm.item_events TO relance_worker",
+    "GRANT SELECT (id, conversation_id, item_id, source_message_ids), DELETE "
+    "ON crm.corrections TO relance_worker",
+    "GRANT SELECT (id, conversation_id, status, subject, body, original_subject, original_body, "
+    "source_redacted, updated_at, decided_at, revision), "
+    "UPDATE (subject, body, original_subject, original_body, source_redacted, updated_at, "
+    "revision, status, decided_at) ON knowledge.candidates TO relance_worker",
+    "GRANT SELECT ON knowledge.candidate_source_privacy TO relance_worker",
+    "GRANT INSERT ON knowledge.candidate_events TO relance_worker",
+    "GRANT SELECT (id, candidate_id, conversation_id, origin, source_redacted), "
+    "UPDATE (subject, body, source_redacted, updated_at) ON knowledge.notes TO relance_worker",
+    "GRANT SELECT, INSERT, DELETE ON knowledge.sink_deliveries TO relance_worker",
 )
 
 
@@ -149,8 +178,13 @@ def deployment_binding() -> dict[str, str]:
     return {"mode": mode, "owner": owner, "field_key_sha256": hashlib.sha256(key).hexdigest()}
 
 
-def check_binding(url: str) -> None:
-    expected = deployment_binding()
+def check_binding(url: str, *, field_key: bool = True) -> None:
+    """Refuse another deployment's database. A service without the key checks the rest."""
+    if field_key:
+        expected = deployment_binding()
+    else:
+        mode, owner = deployment()
+        expected = {"mode": mode, "owner": owner}
     engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"), hide_parameters=True)
     try:
         with engine.connect() as connection:
@@ -159,6 +193,8 @@ def check_binding(url: str) -> None:
         raise RuntimeError("PostgreSQL deployment binding is unavailable") from None
     finally:
         engine.dispose()
+    if not field_key and isinstance(saved, dict):
+        saved = {name: saved.get(name) for name in expected}
     if saved != expected:
         raise ValueError("Database mode, owner or field key does not match its deployment")
 
@@ -193,7 +229,7 @@ def provision(url: str) -> None:
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
         )
-        for service in ("web", "ingest"):
+        for service in ("web", "ingest", "worker"):
             role = f"relance_{service}"
             elevated = connection.execute(
                 text(
@@ -237,13 +273,15 @@ def main(service: str) -> None:
     if service == "initialize":
         initialize()
         return
-    if service in {"web", "ingest", "migrate"}:
+    if service in {"web", "ingest", "worker", "migrate"}:
         os.environ["DATABASE_URL"] = database_url(service)
     if service == "migrate":
         provision(os.environ["DATABASE_URL"])
         return
     if service in {"web", "ingest"}:
         check_binding(os.environ["DATABASE_URL"])
+    if service == "worker":
+        check_binding(os.environ["DATABASE_URL"], field_key=False)
     os.execv(  # noqa: S606 - fixed application entrypoint; no shell
         sys.executable,
         [

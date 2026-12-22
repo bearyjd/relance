@@ -41,6 +41,16 @@ class ExtractionQueue:
                 raise RuntimeError("Extraction cursor is not initialized")
             return int(row[0])
 
+    def pending(self) -> int:
+        """Count the messages waiting for extraction, without reading what they are."""
+        with psycopg.connect(
+            self._url, connect_timeout=3, options="-c statement_timeout=5000"
+        ) as connection:
+            row = connection.execute("SELECT count(*) FROM core.extraction_pending").fetchone()
+            if row is None:
+                raise RuntimeError("Could not count pending extraction work")
+            return int(row[0])
+
     def consume(self, after: int, page: list[IngestEvent]) -> bool:
         """Commit a page only if it still follows the durable ingest cursor."""
         if type(after) is not int or not 0 <= after < 2**63 or len(page) > MAX_PAGE:

@@ -111,6 +111,19 @@ Run the owner-operated read-only contract check documented in
 The live overlay has not been tested with a linked account.
 [Signal CLI v0.14.11 manual](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
 
+## Background worker
+
+The `worker` service needs no setup. Set `RELANCE_CRM_ENABLED=false` or
+`RELANCE_KNOWLEDGE_ENABLED=false` in `.env` to stop that consumer's scheduled
+changes. Deletions still apply to both. Check it with:
+
+```sh
+podman compose exec worker python -c \
+  'import urllib.request as r; print(r.urlopen("http://127.0.0.1:8000/healthz").read().decode())'
+```
+
+It reports extraction dispatch as `disabled` and counts the messages waiting for it.
+
 ## Signal link alerts
 
 Set `RELANCE_NTFY_TOPIC_URL` to your HTTPS topic URL to enable alerts. Each
@@ -121,8 +134,8 @@ account can trigger a silence alert. Database downtime closes the ingest
 subscription and the follower reconnects after PostgreSQL recovers.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
-The Compose migration service keeps the database bootstrap credential. Web and
-ingest use separate generated database users. The first provisioning
+The Compose migration service keeps the database bootstrap credential. Web,
+ingest and the worker use separate generated database users. The first provisioning
 transaction binds the database to its deployment mode, owner ACI, and field
 key. Preserve the `field` volume together with the database backup. A database
 with a missing or different field key must recover its matching key before

@@ -54,7 +54,7 @@ flowchart LR
 | `signal-cli` | account keys | be reached over TCP |
 | `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
 | `ingest` | allowlist, messages, identity | send |
-| `worker` | extraction, items, knowledge, sinks, retention | reach signal-cli |
+| `worker` | event collection, source redactions, scheduled transitions; later extraction, sinks and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
 | `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
 | `web` | UI | reach signal-cli |
@@ -75,6 +75,28 @@ signal-cli acknowledges to Signal's server once it has cached an envelope, not o
 ### Splitting consumers
 
 The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes, expiry and purge are events too. Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
+
+### Worker
+
+`relance.worker` runs a short list of named jobs (`build_jobs`), each on its own schedule. A failing
+job retries after 5 seconds, doubling up to 5 minutes, and the others carry on. Every job commits or
+rolls back as a whole, so a restart resumes from the database.
+
+| Job | Every | Runs when |
+|---|---|---|
+| `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
+| `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
+| `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
+
+Both settings accept `true` (the default) or `false`. Erasures reach items and knowledge even when
+their consumer is off.
+
+Extraction dispatch is disabled in every deployment mode, with no setting to enable it. Collected
+work stays in `core.extraction_pending`. The worker's `/healthz`, reachable only on the internal
+database network, reports the disabled dispatch, the pending count and each job's failures and last
+success. The worker's database role cannot insert items, candidates or notes, and the process holds
+only its database password and the ingest read token.
 
 ## Q1. Signal access
 

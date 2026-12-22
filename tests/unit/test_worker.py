@@ -1,0 +1,203 @@
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+
+from relance.crm.items import Action, InvalidTransition, ItemStore
+from relance.extraction.queue import ExtractionQueue
+from relance.extraction.reader import IngestReader
+from relance.knowledge.candidates import CandidateStore
+from relance.worker import MAX_RETRY, Job, Worker, build_jobs, create_app, enabled, from_env
+
+NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
+
+
+def returning(*results: int | Exception) -> Callable[[datetime], Awaitable[int]]:
+    return AsyncMock(side_effect=results)
+
+
+def test_failures_back_off_to_a_cap_and_recover(caplog: pytest.LogCaptureFixture) -> None:
+    private = "synthetic row content"
+    job = Job("fixture", 30, returning(*[ValueError(private)] * 8, 100, 99), batch=100)
+    worker = Worker([job], clock=lambda: NOW)
+
+    async def run() -> list[float]:
+        return [await worker.step(job) for _ in range(10)]
+
+    with caplog.at_level(logging.WARNING):
+        delays = asyncio.run(run())
+    assert delays[:3] == [5, 10, 20] and max(delays) == delays[7] == MAX_RETRY
+    # A full batch runs again at once, a partial one waits for its schedule.
+    assert delays[8:] == [0, 30]
+    assert worker.states["fixture"].failures == 0
+    assert worker.states["fixture"].last_success == NOW
+    assert "ValueError" in caplog.text and private not in caplog.text
+
+
+def test_a_failing_or_stuck_job_does_not_stop_the_others() -> None:
+    finished = asyncio.Event()
+    runs = 0
+
+    async def healthy(_: datetime) -> int:
+        nonlocal runs
+        runs += 1
+        if runs == 3:
+            finished.set()
+        return 0
+
+    async def stuck(_: datetime) -> int:
+        await asyncio.Event().wait()
+        return 0
+
+    async def run() -> None:
+        jobs = [
+            Job("failing", 0, returning(RuntimeError(), RuntimeError())),
+            Job("stuck", 0, stuck),
+            Job("healthy", 0, healthy),
+        ]
+        worker = Worker(jobs)
+        task = asyncio.create_task(worker.run())
+        await asyncio.wait_for(finished.wait(), 2)
+        assert not task.done() and worker.states["failing"].failures == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+
+def test_registry_rejects_duplicates_and_follows_the_consumer_settings() -> None:
+    job = Job("fixture", 1, returning())
+    with pytest.raises(ValueError, match="unique"):
+        Worker([job, job])
+
+    def names(crm: bool, knowledge: bool) -> list[str]:
+        ingest = cast(IngestReader, MagicMock())
+        return [job.name for job in build_jobs("unused", ingest, crm=crm, knowledge=knowledge)]
+
+    crm, knowledge = ["wake_items", "age_out_items"], ["expire_candidates"]
+    assert names(True, True) == ["collect", *crm, *knowledge]
+    assert names(False, True) == ["collect", *knowledge]
+    assert names(True, False) == ["collect", *crm]
+    assert names(False, False) == ["collect"]
+
+
+def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.MonkeyPatch) -> None:
+    items, candidates, queue = MagicMock(), MagicMock(), MagicMock()
+    items.return_value.apply_due.return_value = 1
+    candidates.return_value.expire.return_value = 2
+    monkeypatch.setattr("relance.worker.ItemStore", items)
+    monkeypatch.setattr("relance.worker.CandidateStore", candidates)
+    monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
+    monkeypatch.setattr("relance.worker.collect_events", AsyncMock(return_value=3))
+    jobs = build_jobs("unused", cast(IngestReader, MagicMock()), crm=True, knowledge=True)
+
+    async def run() -> list[int]:
+        return [await job.run(NOW) for job in jobs]
+
+    assert asyncio.run(run()) == [3, 1, 1, 2]
+    calls = items.return_value.apply_due.call_args_list
+    assert [call.args[0] for call in calls] == [Action.WAKE, Action.AGED_OUT]
+    assert all(call.kwargs == {"now": NOW, "limit": 100} for call in calls)
+    candidates.return_value.expire.assert_called_once_with(now=NOW, limit=100)
+
+
+@pytest.mark.parametrize("mode", ["simulator", "live"])
+def test_health_reports_disabled_extraction_and_kept_work_in_every_mode(
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token"
+    token.write_text("synthetic\n")
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", mode)
+    monkeypatch.setenv("DATABASE_URL", "unused")
+    monkeypatch.setenv("RELANCE_INGEST_ORIGIN", "http://ingest:8000")
+    monkeypatch.setenv("RELANCE_INGEST_READ_TOKEN_FILE", str(token))
+    monkeypatch.setattr(
+        "relance.worker.build_jobs", lambda *_, **__: [Job("fixture", 60, returning(0))]
+    )
+    monkeypatch.setattr(ExtractionQueue, "pending", lambda _: 7)
+    with TestClient(from_env()) as client:
+        body = client.get("/healthz").json()
+    assert body["extraction"] == {"dispatch": "disabled", "pending": 7}
+
+
+def test_health_shows_failing_jobs_and_fails_without_a_database_or_runner() -> None:
+    queue, ingest = MagicMock(), AsyncMock()
+    queue.pending.return_value = 0
+    worker = Worker([Job("fixture", 60, returning(RuntimeError()))])
+    app = create_app(worker, queue, ingest)
+    # Without the lifespan nothing runs the jobs.
+    assert TestClient(app).get("/healthz").status_code == 503
+    with TestClient(app) as client:
+        worker.states["fixture"].failures = 1
+        body = client.get("/healthz").json()
+        assert body["status"] == "degraded" and body["jobs"]["fixture"]["failures"] == 1
+        queue.pending.side_effect = psycopg.OperationalError()
+        assert client.get("/healthz").status_code == 503
+    ingest.aclose.assert_awaited_once()
+
+
+def test_consumer_settings_reject_unknown_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELANCE_CRM_ENABLED", raising=False)
+    assert enabled("RELANCE_CRM_ENABLED")
+    monkeypatch.setenv("RELANCE_CRM_ENABLED", "false")
+    assert not enabled("RELANCE_CRM_ENABLED")
+    monkeypatch.setenv("RELANCE_CRM_ENABLED", "no")
+    with pytest.raises(ValueError, match="must be true or false"):
+        enabled("RELANCE_CRM_ENABLED")
+
+
+def test_scheduled_item_transitions_record_the_system_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = MagicMock()
+    connection = manager.__enter__.return_value
+    monkeypatch.setattr("relance.crm.items.psycopg.connect", MagicMock(return_value=manager))
+    item = uuid4()
+    connection.execute.return_value.fetchall.return_value = [
+        {
+            "id": item,
+            "status": "open",
+            "kind": "fyi",
+            "created_at": NOW - timedelta(days=7),
+            "snoozed_until": None,
+            "resolution": None,
+            "dismiss_reason": None,
+            "closed_at": None,
+        }
+    ]
+    assert ItemStore("unused").apply_due(Action.AGED_OUT, now=NOW) == 1
+    selected, updated, event = connection.execute.call_args_list
+    assert selected.args[1] == (NOW - timedelta(days=7), 100)
+    assert updated.args[1] == ("done", None, "aged_out", None, NOW, NOW, item)
+    assert event.args[1] == (item, "system", "aged_out", "open", "done", NOW)
+
+
+def test_scheduled_transitions_reject_owner_actions_and_naive_times() -> None:
+    store = ItemStore("unused")
+    for action in set(Action) - {Action.WAKE, Action.AGED_OUT}:
+        with pytest.raises(InvalidTransition, match="on a schedule"):
+            store.apply_due(action, now=NOW)
+    with pytest.raises(ValueError, match="aware time"):
+        store.apply_due(Action.WAKE, now=NOW.replace(tzinfo=None))
+    with pytest.raises(ValueError, match="aware time"):
+        CandidateStore("unused").expire(now=NOW.replace(tzinfo=None))
+
+
+def test_pending_work_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    connect = MagicMock()
+    result = connect.return_value.__enter__.return_value.execute.return_value
+    monkeypatch.setattr("relance.extraction.queue.psycopg.connect", connect)
+    result.fetchone.return_value = (4,)
+    assert ExtractionQueue("unused").pending() == 4
+    result.fetchone.return_value = None
+    with pytest.raises(RuntimeError, match="count pending"):
+        ExtractionQueue("unused").pending()

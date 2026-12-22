@@ -77,6 +77,24 @@ RULES = {
     Action.UNDO: Rule(frozenset({"done", "dismissed"}), "open", "user"),
 }
 
+FYI_LIFETIME = timedelta(days=7)
+# Owner snoozes win over ageing, and an item that was reopened, woken or otherwise changed gets
+# another full period. Rows held by an owner action are skipped and picked up on a later run.
+DUE = {
+    Action.WAKE: """
+        SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, closed_at
+          FROM crm.items
+         WHERE status = 'snoozed' AND snoozed_until <= %s
+         ORDER BY snoozed_until, id LIMIT %s FOR UPDATE SKIP LOCKED
+    """,
+    Action.AGED_OUT: """
+        SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, closed_at
+          FROM crm.items
+         WHERE status = 'open' AND kind = 'fyi' AND GREATEST(created_at, updated_at) <= %s
+         ORDER BY updated_at, id LIMIT %s FOR UPDATE SKIP LOCKED
+    """,
+}
+
 
 def rule_for(action: Action) -> Rule:
     if not isinstance(action, Action):
@@ -99,9 +117,7 @@ def plan_transition(
         raise InvalidTransition("Only snoozing takes an end time")
     if action == Action.WAKE and (state.snoozed_until is None or now < state.snoozed_until):
         raise InvalidTransition("The snooze window has not elapsed")
-    if action == Action.AGED_OUT and (
-        state.kind != "fyi" or now < state.created_at + timedelta(days=7)
-    ):
+    if action == Action.AGED_OUT and (state.kind != "fyi" or now < state.created_at + FYI_LIFETIME):
         raise InvalidTransition("Only an FYI at least seven days old can age out")
     return ItemState(
         status=rule.target,
@@ -199,23 +215,53 @@ class ItemStore:
             # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
             now = datetime.now(UTC)
             updated = plan_transition(state, action, now, until=until)
-            connection.execute(
-                "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
-                "dismiss_reason = %s, closed_at = %s, "
-                "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
-                (
-                    updated.status,
-                    updated.snoozed_until,
-                    updated.resolution,
-                    updated.dismiss_reason,
-                    updated.closed_at,
-                    now,
-                    item,
-                ),
-            )
-            connection.execute(
-                "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
-                (item, rule.actor, action.value, state.status, updated.status, now),
-            )
+            self._write(connection, item, action, state, updated, now)
             return updated
+
+    def apply_due(self, action: Action, *, now: datetime, limit: int = 100) -> int:
+        """Apply one time-based system transition to a batch of items that have reached it."""
+        if action not in DUE:
+            raise InvalidTransition("Only waking and ageing out run on a schedule")
+        if now.utcoffset() is None or type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("Scheduled transitions need an aware time and a bounded batch")
+        cutoff = now - FYI_LIFETIME if action == Action.AGED_OUT else now
+        with psycopg.connect(
+            self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
+        ) as connection:
+            rows = connection.execute(DUE[action], (cutoff, limit)).fetchall()
+            for row in rows:
+                item = row.pop("id")
+                state = ItemState(**row)
+                self._write(
+                    connection, item, action, state, plan_transition(state, action, now), now
+                )
+            return len(rows)
+
+    @staticmethod
+    def _write(
+        connection: psycopg.Connection[DictRow],
+        item: UUID,
+        action: Action,
+        state: ItemState,
+        updated: ItemState,
+        now: datetime,
+    ) -> None:
+        connection.execute(
+            "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
+            "dismiss_reason = %s, closed_at = %s, "
+            "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
+            (
+                updated.status,
+                updated.snoozed_until,
+                updated.resolution,
+                updated.dismiss_reason,
+                updated.closed_at,
+                now,
+                item,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (item, rule_for(action).actor, action.value, state.status, updated.status, now),
+        )
