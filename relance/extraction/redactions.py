@@ -6,6 +6,8 @@ from uuid import UUID
 
 import psycopg
 
+from relance.db.limits import LIMITS
+
 REDACTED = "Source deleted"
 RETRACTIONS = frozenset({"message.erased", "message.quote_erased"})
 
@@ -36,7 +38,7 @@ class DerivedRedactions:
         context = (
             nullcontext(connection)
             if connection is not None
-            else psycopg.connect(self._url, connect_timeout=3, options="-c statement_timeout=5000")
+            else psycopg.connect(self._url, **LIMITS)
         )
         with context as transaction:
             self._redact_crm(transaction, event.conversation_id, event.message_id)

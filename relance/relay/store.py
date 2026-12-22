@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 import psycopg
 
+from relance.db.limits import LIMITS
+
 Kind = Literal["item", "candidate"]
 
 
@@ -20,16 +22,7 @@ class Ref:
 
 
 def connect(database_url: str, **options: Any) -> psycopg.Connection[Any]:
-    return psycopg.connect(
-        database_url,
-        connect_timeout=3,
-        options="-c statement_timeout=5000",
-        tcp_user_timeout=5000,
-        keepalives_idle=5,
-        keepalives_interval=2,
-        keepalives_count=2,
-        **options,
-    )
+    return psycopg.connect(database_url, **LIMITS, **options)
 
 
 class RelayStore:

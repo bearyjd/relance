@@ -8,6 +8,7 @@ from uuid import UUID
 import psycopg
 
 from relance.crm.corrections import prune_stale_corrections
+from relance.db.limits import LIMITS
 
 from .reader import IngestReader
 from .redactions import RETRACTIONS, DerivedRedactions, SourceEvent
@@ -31,14 +32,20 @@ class ExtractionQueue:
         self._redactions = DerivedRedactions(url)
 
     def cursor(self) -> int:
-        with psycopg.connect(
-            self._url, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
+        with psycopg.connect(self._url, **LIMITS) as connection:
             row = connection.execute(
                 "SELECT seq FROM core.extraction_cursor WHERE singleton"
             ).fetchone()
             if row is None:
                 raise RuntimeError("Extraction cursor is not initialized")
+            return int(row[0])
+
+    def pending(self) -> int:
+        """Count the messages waiting for extraction, without reading what they are."""
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            row = connection.execute("SELECT count(*) FROM core.extraction_pending").fetchone()
+            if row is None:
+                raise RuntimeError("Could not count pending extraction work")
             return int(row[0])
 
     def consume(self, after: int, page: list[IngestEvent]) -> bool:
@@ -50,9 +57,7 @@ class ExtractionQueue:
             if type(event.seq) is not int or event.seq <= seq or event.seq >= 2**63:
                 raise ValueError("Ingest event sequence must advance")
             seq = event.seq
-        with psycopg.connect(
-            self._url, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
+        with psycopg.connect(self._url, **LIMITS) as connection:
             row = connection.execute(
                 "SELECT seq FROM core.extraction_cursor WHERE singleton FOR UPDATE"
             ).fetchone()
