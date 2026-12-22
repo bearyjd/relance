@@ -6,8 +6,6 @@ import logging
 import os
 import re
 import secrets
-import time
-from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -33,6 +31,7 @@ from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
 from relance.ingest.envelope import ConversationType, Json
+from relance.ingest.identity import ContactBook, ContactConflict
 from relance.ingest.store import IngestStore
 from relance.ingest.whatsapp_export import (
     MAX_BYTES,
@@ -58,7 +57,7 @@ from relance.knowledge.candidates import (
     InvalidDecision,
 )
 
-from .auth import LIFETIME, InactiveSession, Sessions
+from .auth import DEVICE_LIFETIME, LIFETIME, InactiveSession, Sessions
 from .contacts import Connection, Contacts, ContactUnavailable
 from .item_views import VIEWS, ItemViews
 from .knowledge_views import KnowledgeViews, candidate_cursor, note_cursor
@@ -77,12 +76,14 @@ from .labelling import (
     LabelUnavailable,
     SegmentChanged,
 )
+from .merges import Merges
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 from .uploads import Upload, Uploads, multipart
 
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
 LOGIN_CSRF = "__Host-relance-login"
+DEVICE = "__Host-relance-device"
 MAX_FORM = 8192
 UPLOAD_SECONDS = 300
 DATE_ORDERS: dict[str, DateOrder] = {"dmy": "dmy", "mdy": "mdy"}
@@ -102,8 +103,6 @@ CANDIDATE_REFUSALS = {
     "deleted": "A source of this candidate was deleted, so it can no longer be changed.",
     "state": "That action is not available for this candidate now.",
 }
-LOGIN_WINDOW = 60
-LOGIN_FAILURES = 5
 RECONCILE_SECONDS = 60
 
 
@@ -180,6 +179,7 @@ def create_app(
     candidates: CandidateStore | None = None,
     protector: FieldProtector | None = None,
     labelling: Labelling | None = None,
+    merges: Merges | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -210,8 +210,8 @@ def create_app(
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.mount("/assets", StaticFiles(directory=ROOT / "static"), name="assets")
     templates = Jinja2Templates(directory=ROOT / "templates")
-    login_lock = asyncio.Lock()
-    failures: deque[float] = deque()
+    # One password check at a time for each limit, so strangers cannot keep the owner waiting.
+    login_locks = {known: asyncio.Lock() for known in (False, True)}
     uploads = Uploads()
     upload_lock = asyncio.Lock()
 
@@ -245,6 +245,7 @@ def create_app(
                 "items_enabled": item_views is not None,
                 "search_enabled": search is not None,
                 "contacts_enabled": contacts is not None,
+                "merges_enabled": merges is not None,
                 "knowledge_enabled": knowledge_views is not None,
                 "labelling_enabled": labelling is not None,
                 **context,
@@ -304,18 +305,15 @@ def create_app(
         values = await form(request, {"csrf", "password"})
         if not equivalent(values["csrf"], request.cookies.get(LOGIN_CSRF, "")):
             raise HTTPException(status_code=403, detail="Invalid form token")
-        if login_lock.locked():
+        known = equivalent(request.cookies.get(DEVICE, ""), sessions.device_token())
+        if login_locks[known].locked():
             raise HTTPException(status_code=429, detail="Try again shortly")
-        async with login_lock:
-            now = time.monotonic()
-            while failures and failures[0] <= now - LOGIN_WINDOW:
-                failures.popleft()
-            if len(failures) >= LOGIN_FAILURES:
+        async with login_locks[known]:
+            if not await asyncio.to_thread(sessions.take_attempt, known_device=known):
                 raise HTTPException(status_code=429, detail="Try again shortly")
             if not await to_thread.run_sync(sessions.password_matches, values["password"]):
-                failures.append(now)
                 return login_page(request, denied=True)
-            failures.clear()
+            await asyncio.to_thread(sessions.clear_attempts, known_device=known)
             previous = await session(request)
             if previous:
                 await asyncio.to_thread(sessions.revoke, previous)
@@ -326,6 +324,14 @@ def create_app(
             SESSION,
             token,
             max_age=LIFETIME,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        response.set_cookie(
+            DEVICE,
+            sessions.device_token(),
+            max_age=DEVICE_LIFETIME,
             secure=True,
             httponly=True,
             samesite="lax",
@@ -592,6 +598,58 @@ def create_app(
             )
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None
+
+    def require_merges() -> Merges:
+        if merges is None:
+            raise HTTPException(status_code=404, detail="Merge suggestions unavailable")
+        return merges
+
+    # Declared before /contacts/{contact}, which would otherwise take the path.
+    @app.get("/contacts/suggestions")
+    async def merge_page(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        views = require_merges()
+
+        def render(tx: Connection) -> Response:
+            return display(
+                request,
+                "merges.html",
+                title="Merge suggestions",
+                csrf=sessions.csrf(token),
+                page=views.page(tx),
+            )
+
+        return await asyncio.to_thread(sessions.authorized_read, token, render)
+
+    async def change_merge(token: str, change: Callable[[Connection], None]) -> Response:
+        try:
+            await asyncio.to_thread(sessions.authorized_write, token, change)
+        except ContactConflict as refused:  # fixed messages: no names or message text
+            raise HTTPException(status_code=409, detail=str(refused)) from None
+        return RedirectResponse("/contacts/suggestions", 303)
+
+    @app.post("/contacts/suggestions/{decision}")
+    async def merge_decision(request: Request, decision: str) -> Response:
+        token, values = await authorized_form(request, {"whatsapp", "signal"})
+        views = require_merges()
+        decide = {"confirm": views.confirm, "dismiss": views.dismiss}.get(decision)
+        if decide is None:
+            raise HTTPException(status_code=404, detail="Unknown decision")
+        try:
+            whatsapp, signal = UUID(values["whatsapp"]), UUID(values["signal"])
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid contact") from None
+        return await change_merge(token, lambda tx: decide(tx, whatsapp, signal))
+
+    @app.post("/contacts/merges/{merge_id}/undo")
+    async def merge_undo(
+        request: Request, merge_id: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+    ) -> Response:
+        token, _ = await authorized_form(request, set())
+        views = require_merges()
+        return await change_merge(token, lambda tx: views.undo(tx, merge_id))
 
     @app.get("/contacts/by-item/{ref}")
     async def item_contact(request: Request, ref: int) -> Response:
@@ -1143,6 +1201,7 @@ def from_env() -> FastAPI:
         items=ItemStore(database),
         search=SearchStore(database, protector),
         contacts=Contacts(),
+        merges=Merges(ContactBook(database)),
         corrections=CorrectionStore(database, protector),
         knowledge_views=KnowledgeViews(),
         candidates=CandidateStore(database),

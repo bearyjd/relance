@@ -28,6 +28,7 @@ APPS = {
     "gateway": "relance.relay.gateway.app:from_env",
     "worker": "relance.worker:from_env",
     "relay": "relance.relay.app:from_env",
+    "vault": "relance.knowledge.vault:from_env",
 }
 
 
@@ -84,6 +85,7 @@ def initialize() -> None:
         "ingest-db",
         "worker-db",
         "relay-db",
+        "vault-db",
     ):
         install_secret(name, secrets.token_hex(32).encode())
     if not secret("web-password").exists() or web_hash:
@@ -94,9 +96,9 @@ def initialize() -> None:
         ):
             raise ValueError("Rotate the mounted web verifier before starting")
     # Named volumes are initially owned by container root on some Compose engines.
-    socket_parent = ROOT / "socket"
-    os.chown(socket_parent, UID, UID)
-    socket_parent.chmod(0o700)
+    for name in ("socket", "vault"):
+        os.chown(ROOT / name, UID, UID)
+        (ROOT / name).chmod(0o700)
 
 
 GRANTS = (
@@ -104,6 +106,8 @@ GRANTS = (
     "GRANT USAGE ON SCHEMA core TO relance_ingest, relance_web",
     "GRANT SELECT ON core.compose_deployment TO relance_ingest, relance_web",
     "GRANT SELECT, INSERT, UPDATE ON core.web_sessions TO relance_web",
+    # The rate limit rows come from the migration, so neither role can add or remove one.
+    "GRANT SELECT, UPDATE (attempts) ON core.login_attempts TO relance_web",
     "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
     "GRANT SELECT ON ingest.messages TO relance_web",
     "GRANT USAGE ON SCHEMA crm TO relance_web",
@@ -120,6 +124,12 @@ GRANTS = (
     "GRANT SELECT ON crm.item_classification_sources TO relance_web",
     "GRANT SELECT ON crm.contact_prefs TO relance_web",
     "GRANT EXECUTE ON FUNCTION ingest.web_lock_contacts(uuid[]) TO relance_web",
+    # Owner-confirmed merges and their undo move identities. PostgreSQL asks for update rights
+    # on one column to lock a row: created_at is read by nothing.
+    "GRANT SELECT (channel, first_seen), UPDATE (contact_id) ON ingest.identities TO relance_web",
+    "GRANT UPDATE (created_at) ON ingest.contacts TO relance_web",
+    "GRANT SELECT, INSERT, UPDATE (undone_at) ON ingest.merge_log TO relance_web",
+    "GRANT SELECT, INSERT ON ingest.merge_dismissals TO relance_web",
     "GRANT EXECUTE ON FUNCTION crm.web_set_vip(uuid, boolean) TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.web_add_contact_note(uuid, uuid, text, text) "
     "TO relance_web",
@@ -187,9 +197,16 @@ GRANTS = (
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",
     "GRANT SELECT, INSERT (received_ts_ms, verb, outcome), UPDATE (outcome) "
     "ON relay.commands TO relance_relay",
+    "GRANT SELECT, UPDATE (attempts, told_at) ON relay.command_rate TO relance_relay",
     "GRANT SELECT, INSERT, DELETE ON relay.highlights TO relance_relay",
     "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz, timestamptz), "
     "relay.pending_candidates(timestamptz) TO relance_relay",
+    # The vault reads a note only through a claim that rechecks consent and erasure.
+    "GRANT USAGE ON SCHEMA core, knowledge TO relance_vault",
+    "GRANT SELECT ON core.compose_deployment TO relance_vault",
+    "GRANT SELECT (sink, status, attempts) ON knowledge.sink_deliveries TO relance_vault",
+    "GRANT EXECUTE ON FUNCTION knowledge.claim_vault_delivery(timestamptz, boolean), "
+    "knowledge.finish_vault_delivery(bigint, timestamptz, text) TO relance_vault",
 )
 
 
@@ -259,7 +276,7 @@ def provision(url: str) -> None:
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
         )
-        for service in ("web", "ingest", "worker", "relay"):
+        for service in ("web", "ingest", "worker", "relay", "vault"):
             role = f"relance_{service}"
             elevated = connection.execute(
                 text(
@@ -303,12 +320,12 @@ def main(service: str) -> None:
     if service == "initialize":
         initialize()
         return
-    if service in {"web", "ingest", "worker", "relay", "migrate"}:
+    if service in {"web", "ingest", "worker", "relay", "vault", "migrate"}:
         os.environ["DATABASE_URL"] = database_url(service)
     if service == "migrate":
         provision(os.environ["DATABASE_URL"])
         return
-    if service in {"web", "ingest", "worker", "relay"}:
+    if service in {"web", "ingest", "worker", "relay", "vault"}:
         check_binding(os.environ["DATABASE_URL"], keyed=service in {"web", "ingest"})
     os.execv(  # noqa: S606 - fixed application entrypoint; no shell
         sys.executable,

@@ -23,7 +23,6 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Signal protocol | Note to Self messages; delivery receipts; sync and retry requests | gateway allowlist (receipts are signal-cli's own, see DESIGN R1) |
 | Anthropic, and OpenAI when the fallback runs | enabled-conversation text, including disappearing messages, redacted | your consumer privacy settings; `ollama` to keep it local |
 | ntfy | a fixed phrase | no content, by test |
-| Webhook | approved notes | off by default, env-only URL |
 | Image pulls, CI | code and synthetic fixtures | no real data in git |
 
 ## Threats and controls
@@ -38,9 +37,9 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T6 | Non-enabled conversation persisted | Filter before any write or log; no raw-envelope logging; signal-cli verbosity pinned off; request-body logging off | Ciphertext cache (DESIGN R2) |
 | T7 | Work content enters | Default-deny; enabling is explicit per conversation | A colleague writing in an enabled personal chat |
 | T8 | Wrong identity merge leaks notes | No automatic merges across ACI or channel; undoable | Your own mistake, until undone |
-| T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights already sent; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
+| T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights already sent; vault copies stripped of their ID or synced elsewhere; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
 | T10 | Web: stolen session, CSRF, XSS, DNS rebinding, IDOR | Single user, Argon2, CSRF tokens, autoescape, CSP, Host allowlist, loopback bind | Anyone on your tailnet can reach the login page |
-| T11 | Markdown or HTML injection into the vault (Obsidian plugins can execute code) | Escaping, blockquoting, no code fences or embeds from source text | A plugin that evaluates plain text |
+| T11 | Markdown or HTML injection into the vault (Obsidian plugins can execute code) | Active characters become numeric entities, blockquoting, no code fences or embeds from source text | A plugin that evaluates plain text |
 | T12 | SSRF through webhook or LLM base URL | Env-only, not editable in UI | Whoever edits `.env` |
 | T13 | Real data committed to a public repo | gitleaks, no-real-data check, fixtures use reserved fictional ranges only (`+1 555-01xx`) | Free-text names; review |
 | T14 | Container escape or lateral movement | Rootless, non-root, read-only root, `cap_drop: all`, no published ports but the UI, split networks | Compose cannot pin egress to one host; use a host firewall |
