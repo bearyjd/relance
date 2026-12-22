@@ -66,6 +66,13 @@ separate 90-second budget counted from the handoff. A later response is rejected
 generation and source revisions before storing output, so turning knowledge off and on
 invalidates earlier snapshots.
 
+Reading the response starts only after the lock is released, and every handle is closed.
+
+Known limit: a PostgreSQL lock cannot be made atomic with a write to an external process. The
+session check reads client-side state, so a lock lost just before the write may not be seen,
+and a process paused between the check and the write is not detected. Production dispatch
+stays unwired while this is open.
+
 The handoff point is the permitted write: withdrawing consent afterwards cannot recall a
 prompt already sent. A transport's write must not block. The subscription transports do not
 implement this boundary yet, so they cannot be used for knowledge extraction.

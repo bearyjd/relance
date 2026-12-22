@@ -2,7 +2,6 @@
 
 import asyncio
 import select
-from collections.abc import Awaitable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,10 +17,10 @@ from relance.extraction.reader import IngestReader
 from relance.extraction.window import build_window
 from relance.knowledge.dispatch import (
     KnowledgeTransport,
+    PendingResponse,
     SubmissionPermit,
     SubmissionRefused,
     abandon,
-    discard,
     settle,
 )
 
@@ -80,8 +79,8 @@ async def propose(
     }
     by_id = {source.id: source for source in versions.values()}
     clock = asyncio.get_running_loop().time
-    submission: asyncio.Future[Awaitable[object]] | None = None
-    pending: Awaitable[object] | None = None
+    submission: asyncio.Future[PendingResponse] | None = None
+    pending: PendingResponse | None = None
     response: asyncio.Future[object] | None = None
     permit: SubmissionPermit | None = None
     try:
@@ -104,17 +103,17 @@ async def propose(
             submission = asyncio.ensure_future(transport.submit(deepcopy(window.request), permit))
             pending = await _acknowledged(submission, permit)
         # The response starts after the lock is released, on a deadline fixed at handoff.
-        response, pending = asyncio.ensure_future(pending), None
+        response = asyncio.ensure_future(pending.receive())
         output = await _receive(response, permit.sent_at + RESPONSE_SECONDS)
     finally:
         if permit is not None:
             permit.close()
-        if pending is not None:
-            discard(pending)
-        elif response is None and submission is not None:
+        if pending is None and submission is not None:
             abandon(submission)
         if response is not None and not response.done():
             await settle(response)
+        if pending is not None:
+            pending.close()
     proposals = validate_output(output, window.request, crm_enabled=False).knowledge
     if not proposals:
         return 0
@@ -133,8 +132,8 @@ def _session_held(connection: "psycopg.AsyncConnection[DictRow]") -> bool:
 
 
 async def _acknowledged(
-    submission: "asyncio.Future[Awaitable[object]]", permit: SubmissionPermit
-) -> Awaitable[object]:
+    submission: "asyncio.Future[PendingResponse]", permit: SubmissionPermit
+) -> PendingResponse:
     """Return once the handoff is acknowledged, or revoke the permit at its deadline.
 
     This never waits for cancellation, so the caller can release the lock on time.
@@ -146,7 +145,7 @@ async def _acknowledged(
             raise TimeoutError("The knowledge prompt was not acknowledged in time")
         pending = submission.result()
         if not permit.used:
-            discard(pending)
+            pending.close()
             raise SubmissionRefused("The transport did not send through its permit")
         return pending
     finally:
@@ -240,6 +239,8 @@ def _stage(
         """,
         (conversation, proposal.kind, subject, body, subject, body, subject, body, ids),
     ).fetchone()
+    if _lapsed(connection, conversation, proposal.kind, sources):
+        return False
     if existing is not None:
         if existing["status"] != "pending":
             return False
@@ -250,8 +251,6 @@ def _stage(
         ).fetchone()
         if freshness is not None and freshness["current"]:
             return _refresh(connection, existing["id"], sources, dependencies)
-    if _lapsed(connection, conversation, proposal.kind, sources):
-        return False
     created = connection.execute(
         """
         INSERT INTO knowledge.candidates

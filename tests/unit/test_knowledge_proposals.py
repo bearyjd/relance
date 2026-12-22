@@ -1,7 +1,7 @@
 import asyncio
-from collections.abc import Awaitable
 from contextlib import suppress
 from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -13,7 +13,13 @@ from relance.extraction.output import validate_output
 from relance.extraction.provider import ExtractionInput
 from relance.extraction.reader import ConversationPolicy, IngestReader, Message, Snapshot
 from relance.knowledge import dispatch, proposals
-from relance.knowledge.dispatch import KnowledgeTransport, SubmissionPermit, SubmissionRefused
+from relance.knowledge.dispatch import (
+    Deferred,
+    KnowledgeTransport,
+    PendingResponse,
+    SubmissionPermit,
+    SubmissionRefused,
+)
 from relance.knowledge.proposals import SourceRevision, StaleKnowledgeSources
 
 
@@ -116,6 +122,7 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
         fetch_one({"knowledge_generation": 1}),
         fetch_all([row]),
         fetch_one({"id": candidate, "status": "pending"}),
+        fetch_one(None),
         fetch_one({"current": True}),
     ]
     connection.execute.side_effect = [
@@ -139,6 +146,12 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
     ]
     assert proposals._commit("fixture", scope, 1, versions, candidates) == 1
     connection.cursor.assert_called_once()
+
+    connection.reset_mock()
+    connection.execute.side_effect = [*opening[:4], fetch_one({"?column?": 1})]
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 0
+    assert connection.execute.call_count == 5
+    connection.cursor.assert_not_called()
 
 
 def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
@@ -181,9 +194,9 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
         request["new"][0]["text"] = "Synthetic provider mutation"
         return output
 
-    async def mutate(request: ExtractionInput, permit: SubmissionPermit) -> object:
+    async def mutate(request: ExtractionInput, permit: SubmissionPermit) -> Deferred:
         permit.send(lambda: None)
-        return respond(request)
+        return Deferred(partial(respond, request))
 
     provider.submit.side_effect = mutate
     reader.snapshot.return_value = None
@@ -263,17 +276,16 @@ def test_permit_sends_once_and_never_after_closing_or_its_deadline() -> None:
             lost.send(lambda: sent.append("late"))
         assert sent == ["first"] and permit.sent_at > 0
 
-        late: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        late = Deferred(partial(asyncio.sleep, 0))
 
-        async def answer() -> Awaitable[object]:
+        async def answer() -> PendingResponse:
             return late
 
-        dispatch.abandon(asyncio.ensure_future(answer()))
         finished = asyncio.ensure_future(answer())
         await finished
         dispatch.abandon(finished)
         await asyncio.sleep(0)
-        assert late.cancelled()
+        assert late.closed and not dispatch._retained
 
     asyncio.run(exercise())
 
@@ -285,7 +297,7 @@ def test_a_transport_that_ignores_cancellation_cannot_send_after_its_deadline() 
         sent: list[str] = []
         refused: list[bool] = []
 
-        async def stubborn(permit: SubmissionPermit) -> Awaitable[object]:
+        async def stubborn(permit: SubmissionPermit) -> PendingResponse:
             while not release.is_set():
                 with suppress(asyncio.CancelledError):
                     await release.wait()
@@ -293,7 +305,7 @@ def test_a_transport_that_ignores_cancellation_cannot_send_after_its_deadline() 
                 permit.send(lambda: sent.append("late"))
             except SubmissionRefused:
                 refused.append(True)
-            return asyncio.sleep(0)
+            return Deferred(partial(asyncio.sleep, 0))
 
         permit = SubmissionPermit(clock() + 0.05)
         task = asyncio.ensure_future(stubborn(permit))
@@ -302,7 +314,7 @@ def test_a_transport_that_ignores_cancellation_cannot_send_after_its_deadline() 
             await proposals._acknowledged(task, permit)
         assert clock() - started < 1 and not task.done()
         release.set()
-        await (await task)
+        await task
         assert sent == [] and refused == [True]
 
     asyncio.run(exercise())
@@ -313,15 +325,15 @@ def test_submission_without_the_permit_and_late_responses_are_rejected(
 ) -> None:
     async def exercise() -> None:
         clock = asyncio.get_running_loop().time
-        pending: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        unused = Deferred(partial(asyncio.sleep, 0))
 
-        async def bypass() -> Awaitable[object]:
-            return pending
+        async def bypass() -> PendingResponse:
+            return unused
 
         permit = SubmissionPermit(clock() + 60)
         with pytest.raises(SubmissionRefused):
             await proposals._acknowledged(asyncio.ensure_future(bypass()), permit)
-        assert pending.cancelled()
+        assert unused.closed
 
         monkeypatch.setattr(dispatch, "CANCEL_GRACE_SECONDS", 0.01)
         slow: asyncio.Future[object] = asyncio.get_running_loop().create_future()

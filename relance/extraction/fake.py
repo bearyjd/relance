@@ -1,10 +1,10 @@
 """Deterministic, offline stand-in for the extraction provider."""
 
-from collections.abc import Awaitable
 from datetime import date, datetime, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
-from relance.knowledge.dispatch import SubmissionPermit
+from relance.knowledge.dispatch import Deferred, PendingResponse, SubmissionPermit
 
 from .provider import ExtractionInput, Message, OpenItem
 
@@ -79,9 +79,9 @@ def resolution_for(message: Message, item: OpenItem) -> dict[str, object] | None
 class FakeLLM:
     """Only interprets a small set of ordinary phrases and has no external side effects."""
 
-    async def submit(self, request: ExtractionInput, permit: SubmissionPermit) -> Awaitable[object]:
+    async def submit(self, request: ExtractionInput, permit: SubmissionPermit) -> PendingResponse:
         permit.send(lambda: None)
-        return self.extract(request)
+        return Deferred(partial(self.extract, request))
 
     async def extract(self, request: ExtractionInput) -> object:
         now = datetime.fromisoformat(request["now"])

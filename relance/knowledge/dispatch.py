@@ -1,7 +1,6 @@
 """Deadline-bound handoff of a knowledge prompt to a transport."""
 
 import asyncio
-import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
@@ -39,40 +38,72 @@ class SubmissionPermit:
         self._closed = True
 
 
+class PendingResponse(Protocol):
+    """A response that has not started to be read."""
+
+    def receive(self) -> Awaitable[object]:
+        """Start reading. Called at most once, after the lock is released."""
+
+    def close(self) -> None:
+        """Release the transport's resources. Must be idempotent and must not block."""
+
+
+class Deferred:
+    """A pending response backed by a call that starts nothing until received."""
+
+    def __init__(self, receive: Callable[[], Awaitable[object]]) -> None:
+        self._receive = receive
+        self.closed = False
+
+    def receive(self) -> Awaitable[object]:
+        return self._receive()
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class KnowledgeTransport(Protocol):
     async def submit(
         self, request: ExtractionInput, permit: SubmissionPermit, /
-    ) -> Awaitable[object]:
-        """Send through the permit, then return the pending response."""
+    ) -> PendingResponse:
+        """Send through the permit, then return without starting to read the response."""
 
 
 async def settle(task: "asyncio.Future[Any]") -> None:
     """Cancel an unfinished response without trusting it to stop."""
     task.cancel()
     done, _ = await asyncio.wait({task}, timeout=CANCEL_GRACE_SECONDS)
-    if done and not task.cancelled():
+    if done:
+        _consume(task)
+    else:
+        _retain(task, _consume)
+
+
+_retained: set["asyncio.Future[Any]"] = set()
+
+
+def _consume(task: "asyncio.Future[Any]") -> None:
+    if not task.cancelled():
         task.exception()
 
 
-def discard(pending: Awaitable[object]) -> None:
-    """Dispose of a response that nobody will read."""
-    if inspect.iscoroutine(pending):
-        pending.close()
-    elif isinstance(pending, asyncio.Future):
-        pending.cancel()
+def _retain(task: "asyncio.Future[Any]", finished: Callable[["asyncio.Future[Any]"], None]) -> None:
+    """Keep a reference to cancelled work until its outcome has been consumed."""
+
+    def done(completed: "asyncio.Future[Any]") -> None:
+        _retained.discard(completed)
+        finished(completed)
+
+    _retained.add(task)
+    task.add_done_callback(done)
 
 
-_abandoned: set["asyncio.Future[Awaitable[object]]"] = set()
+def abandon(submission: "asyncio.Future[PendingResponse]") -> None:
+    """Cancel a submission without waiting, and close anything it returns later."""
 
-
-def abandon(submission: "asyncio.Future[Awaitable[object]]") -> None:
-    """Cancel a submission without waiting, and dispose of anything it returns later."""
-
-    def finished(task: "asyncio.Future[Awaitable[object]]") -> None:
-        _abandoned.discard(task)
+    def finished(task: "asyncio.Future[Any]") -> None:
         if not task.cancelled() and task.exception() is None:
-            discard(task.result())
+            task.result().close()
 
-    _abandoned.add(submission)
-    submission.add_done_callback(finished)
+    _retain(submission, finished)
     submission.cancel()

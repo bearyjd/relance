@@ -1,8 +1,8 @@
 import asyncio
 import os
 import secrets
-from collections.abc import Awaitable
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -27,7 +27,12 @@ from relance.knowledge.candidates import (
     CandidateText,
     InvalidDecision,
 )
-from relance.knowledge.dispatch import SubmissionPermit, SubmissionRefused
+from relance.knowledge.dispatch import (
+    Deferred,
+    PendingResponse,
+    SubmissionPermit,
+    SubmissionRefused,
+)
 from relance.knowledge.proposals import StaleKnowledgeSources, propose
 
 
@@ -71,13 +76,13 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
     class LockCheckingProvider:
         async def submit(
             self, request: ExtractionInput, permit: SubmissionPermit
-        ) -> Awaitable[object]:
+        ) -> PendingResponse:
             with psycopg.connect(url) as competing, pytest.raises(psycopg.errors.LockNotAvailable):
                 competing.execute(
                     "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE NOWAIT", (scope,)
                 )
             permit.send(lambda: None)
-            return self.respond(request)
+            return Deferred(partial(self.respond, request))
 
         async def respond(self, request: ExtractionInput) -> object:
             assert request["context"][0]["text"] == "Changed fixture"
@@ -91,20 +96,20 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
     class NeverDispatch:
         async def submit(
             self, request: ExtractionInput, permit: SubmissionPermit
-        ) -> Awaitable[object]:
+        ) -> PendingResponse:
             raise AssertionError("A stale prompt was dispatched")
 
     class StalledProvider:
         async def submit(
             self, request: ExtractionInput, permit: SubmissionPermit
-        ) -> Awaitable[object]:
+        ) -> PendingResponse:
             await asyncio.Event().wait()
             raise AssertionError("Expected the provider call to time out")
 
     class SessionLosingProvider:
         async def submit(
             self, request: ExtractionInput, permit: SubmissionPermit
-        ) -> Awaitable[object]:
+        ) -> PendingResponse:
             with psycopg.connect(url) as operator:
                 operator.execute(
                     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
