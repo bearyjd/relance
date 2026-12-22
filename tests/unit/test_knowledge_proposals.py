@@ -200,6 +200,13 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
         "INSERT INTO knowledge.candidates" not in call.args[0]
         for call in connection.execute.call_args_list
     )
+    calls = connection.execute.call_args_list
+    assert calls[9].args[1] == (live,)
+    assert all(
+        call.args[1] == (live,)
+        for call in calls[9:]
+        if "UPDATE knowledge.candidates SET revision" in call.args[0]
+    )
 
     # A rejection that aged out during the wait no longer suppresses the proposal.
     connection.reset_mock()

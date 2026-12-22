@@ -26,6 +26,24 @@ The owner knowledge review page (`/knowledge`, with saved notes at `/notes`) off
 Reject, Undo and Edit for each candidate, with its sources and confidence. It renders under the
 conversations' consent locks and runs as the restricted web role.
 
+### Remaining Phase 2 work
+
+- **Owner decision before live extraction.** Knowledge dispatch cannot guarantee consent at the
+  external handoff (above). Accept the risk, or require an enforceable consent boundary first.
+- **Extraction proposal writer.** The CRM writer on the unmerged `feat/p2-proposal-writes`
+  branch was never opened as a PR. It stays dormant until extraction is wired, and needs the
+  same consent and provenance checks at dispatch and commit.
+- **End-to-end extraction smoke (P2-15)** depends on the writer and on wired extraction.
+- **Knowledge review page follow-ups** from the review of #55: pagination past 100 rejected
+  candidates and saved notes, refusing edits while an erased source awaits redaction, and
+  separate refusal messages for edited and erased sources.
+- **Eval PR comments (P2-10) already work.** The eval workflow posts the report on each push
+  and fails on a drop below the baseline. It adds a new comment on every push instead of
+  updating one. Workflow files are gate files, so only the owner can change that.
+
+The superseded branches `feat/p2-correction-examples`, `feat/p2-dedupe-policy` and
+`feat/p2-queue-policy` are on `main` in a later form and need no PR.
+
 The sections below record the overnight run as it stood at the time.
 
 ## Overnight handoff
@@ -67,7 +85,7 @@ production writer still needs current-consent checks, verified input provenance 
 atomic acknowledgement with its derivative writes. Further review rounds on the blocked PRs need
 the owner's authorization before they continue. End-to-end extraction smoke, automatic resolution
 and correction use in subsequent prompts depend on that work. The eval check publishes an artifact.
-Automated PR comments for eval are still pending. The remaining Phase 2 work has dependency and review blockers. The heartbeat remains scheduled through the eight-hour deadline.
+The remaining Phase 2 work has dependency and review blockers. The heartbeat remains scheduled through the eight-hour deadline.
 
 
 The merge rule remains in force. Merge only when defensive review passes and all GitHub-required
