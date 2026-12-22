@@ -40,6 +40,24 @@ class ExtractionQueue:
                 raise RuntimeError("Extraction cursor is not initialized")
             return int(row[0])
 
+    def position(self) -> tuple[int, int]:
+        """The cursor with the number of purge steps so far. A page is only valid for both."""
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            row = connection.execute(
+                "SELECT seq, purges FROM core.extraction_cursor WHERE singleton"
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Extraction cursor is not initialized")
+            return int(row[0]), int(row[1])
+
+    def advance_purge(self, *, limit: int = 100) -> bool:
+        """Commit one step of the oldest unfinished purge. True means another step is ready."""
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            row = connection.execute("SELECT core.advance_purge(%s)", (limit,)).fetchone()
+            if row is None:
+                raise RuntimeError("The purge step returned no result")
+            return bool(row[0])
+
     def pending(self) -> int:
         """Count the messages waiting for extraction, without reading what they are."""
         with psycopg.connect(self._url, **LIMITS) as connection:
@@ -48,8 +66,12 @@ class ExtractionQueue:
                 raise RuntimeError("Could not count pending extraction work")
             return int(row[0])
 
-    def consume(self, after: int, page: list[IngestEvent]) -> bool:
-        """Commit a page only if it still follows the durable ingest cursor."""
+    def consume(self, after: int, page: list[IngestEvent], *, purges: int | None = None) -> bool:
+        """Commit a page only if it still follows the durable ingest cursor.
+
+        With `purges`, a page read before a later purge step is refused too. It could name a
+        message that is gone by now.
+        """
         if type(after) is not int or not 0 <= after < 2**63 or len(page) > MAX_PAGE:
             raise ValueError("Invalid ingest event page")
         seq = after
@@ -59,11 +81,11 @@ class ExtractionQueue:
             seq = event.seq
         with psycopg.connect(self._url, **LIMITS) as connection:
             row = connection.execute(
-                "SELECT seq FROM core.extraction_cursor WHERE singleton FOR UPDATE"
+                "SELECT seq, purges FROM core.extraction_cursor WHERE singleton FOR UPDATE"
             ).fetchone()
             if row is None:
                 raise RuntimeError("Extraction cursor is not initialized")
-            if row[0] != after:
+            if row[0] != after or purges not in (None, row[1]):
                 return False
             for event in page:
                 self._record(connection, event)
@@ -137,7 +159,7 @@ class ExtractionQueue:
 
 async def collect_events(queue: ExtractionQueue, ingest: IngestReader, *, limit: int = 100) -> int:
     """Collect one trusted page. A concurrent collector can safely commit it first."""
-    after = await asyncio.to_thread(queue.cursor)
+    after, purges = await asyncio.to_thread(queue.position)
     rows = await ingest.events(after, limit)
     if not rows:
         return 0
@@ -145,4 +167,5 @@ async def collect_events(queue: ExtractionQueue, ingest: IngestReader, *, limit:
         IngestEvent(row.seq, row.type, row.conversation_id, row.message_id, row.created_at)
         for row in rows
     ]
-    return len(page) if await asyncio.to_thread(queue.consume, after, page) else 0
+    committed = await asyncio.to_thread(queue.consume, after, page, purges=purges)
+    return len(page) if committed else 0

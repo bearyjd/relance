@@ -20,6 +20,7 @@ from relance.knowledge.candidates import CandidateStore
 
 logger = logging.getLogger(__name__)
 BATCH = 100
+PURGE_STEPS = 20
 FIRST_RETRY = 5.0
 MAX_RETRY = 300.0
 # No deployment mode dispatches extraction yet, so no setting turns it on.
@@ -98,11 +99,25 @@ class Worker:
 
 
 def build_jobs(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) -> list[Job]:
-    """List the jobs to run. Collection also applies erasures, so no setting turns it off."""
+    """List the jobs to run. Collection also applies erasures and purges, so it is always on."""
     queue, items, candidates = ExtractionQueue(url), ItemStore(url), CandidateStore(url)
 
     async def collect(_: datetime) -> int:
-        return await collect_events(queue, ingest, limit=BATCH)
+        # Neither may hold up the other: a purge needs no ingest service, and a purge that
+        # fails must not delay erasures. Its error is still reported and retried.
+        failure = None
+        more = False
+        try:
+            for _step in range(PURGE_STEPS):
+                more = await asyncio.to_thread(queue.advance_purge, limit=BATCH)
+                if not more:
+                    break
+        except psycopg.Error as error:
+            failure = error
+        collected = await collect_events(queue, ingest, limit=BATCH)
+        if failure is not None:
+            raise failure
+        return BATCH if more else collected
 
     async def wake(now: datetime) -> int:
         return await asyncio.to_thread(items.apply_due, Action.WAKE, now=now, limit=BATCH)

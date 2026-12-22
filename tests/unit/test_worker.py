@@ -15,7 +15,16 @@ from relance.crm.items import Action, InvalidTransition, ItemStore
 from relance.extraction.queue import ExtractionQueue
 from relance.extraction.reader import IngestReader
 from relance.knowledge.candidates import CandidateStore
-from relance.worker import MAX_RETRY, Job, Worker, build_jobs, create_app, enabled, from_env
+from relance.worker import (
+    MAX_RETRY,
+    PURGE_STEPS,
+    Job,
+    Worker,
+    build_jobs,
+    create_app,
+    enabled,
+    from_env,
+)
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 
@@ -94,6 +103,7 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     items, candidates, queue = MagicMock(), MagicMock(), MagicMock()
     items.return_value.apply_due.return_value = 1
     candidates.return_value.expire.return_value = 2
+    queue.return_value.advance_purge.return_value = False
     monkeypatch.setattr("relance.worker.ItemStore", items)
     monkeypatch.setattr("relance.worker.CandidateStore", candidates)
     monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
@@ -108,6 +118,34 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     assert [call.args[0] for call in calls] == [Action.WAKE, Action.AGED_OUT]
     assert all(call.kwargs == {"now": NOW, "limit": 100} for call in calls)
     candidates.return_value.expire.assert_called_once_with(now=NOW, limit=100)
+
+
+def test_purge_steps_and_collection_do_not_hold_each_other_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue, collected = MagicMock(), AsyncMock(return_value=3)
+    monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
+    monkeypatch.setattr("relance.worker.collect_events", collected)
+    step = queue.return_value.advance_purge
+    job = build_jobs("unused", cast(IngestReader, MagicMock()), crm=False, knowledge=False)[0]
+
+    async def run() -> int:
+        return await job.run(NOW)
+
+    step.side_effect = [True, True, False]
+    assert asyncio.run(run()) == 3
+    assert step.call_count == 3
+    # More steps are waiting than one run takes, so the job runs again at once.
+    step.reset_mock(side_effect=True)
+    step.return_value = True
+    assert asyncio.run(run()) == job.batch
+    assert step.call_count == PURGE_STEPS
+    # A failing purge is reported only after the erasures in the feed were applied.
+    collected.reset_mock()
+    step.side_effect = psycopg.OperationalError("synthetic")
+    with pytest.raises(psycopg.OperationalError):
+        asyncio.run(run())
+    collected.assert_awaited_once()
 
 
 @pytest.mark.parametrize("mode", ["simulator", "live"])

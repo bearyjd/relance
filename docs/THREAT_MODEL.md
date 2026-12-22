@@ -51,7 +51,9 @@ One user, one homelab. The assets are other people's messages, your account, and
 
 ## Purge
 
-`purge contact` and `purge conversation` publish an event; each module deletes its rows and acknowledges; the purge is complete only when all have. Sinks retract. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted), the vault and the fake webhook. New tables are covered without editing the test. Backups expire within 14 days; the purge screen says so.
+The web role records a purge and the worker removes the rows in committed steps, both through database functions ([design](DESIGN.md#purge)). The purge is complete only when the vault has removed its files. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. A new table fails the test until it is seeded or excused.
+
+Out of reach: Signal on your phone, signal-cli's own contact store, highlights already sent, and copies you made. Backups expire within 14 days. Deleted rows stay in PostgreSQL's files until vacuum and log recycling, protected by disk encryption alone. Notes sent with the `note` command name nobody by ID, so they stay.
 
 ## Not defended
 

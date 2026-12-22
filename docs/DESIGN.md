@@ -76,7 +76,7 @@ signal-cli acknowledges to Signal's server once it has cached an envelope, not o
 
 ### Splitting consumers
 
-The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes, expiry and purge are events too. Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
+The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes and expiry are events too. A purge is not: see [Purge](#purge). Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
 
 ### Worker
 
@@ -86,7 +86,7 @@ rolls back as a whole, so a restart resumes from the database.
 
 | Job | Every | Runs when |
 |---|---|---|
-| `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `collect`: up to 20 committed purge steps, then ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
 | `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
@@ -166,7 +166,7 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   from the current cursor and does not replay history skipped while disabled. A remote erasure removes
   pending work without leaving a second message or conversation identifier in the queue. Ingest's
   existing event order and tombstones prevent later edits of a remotely erased message.
-  Any future contact or conversation purge must clear remaining pending jobs and derived rows.
+  A [purge](#purge) clears the pending work and derived rows of what it removes.
   Leases carry only message identifiers and sequence numbers, scoped to the current allowlist
   row version in PostgreSQL. A disabled or re-enabled conversation cannot defer an earlier
   lease. Claimed source sequences describe the consumed feed. Any future dispatch decision must
@@ -268,6 +268,30 @@ disabled ones refuse. The web role has no write access to messages: two database
   KiB and indicates the limit in the results. Candidate-origin notes require recorded source links.
   No embeddings in v1.
 - **Retention:** bodies 90 days; items and notes until purged.
+
+### Purge
+
+The owner opens `/purge/contact/<id>` or `/purge/conversation/<id>` from Contacts or Settings. The page
+shows what goes, lists messages elsewhere that match the name (reading R4), and needs a confirmation of
+exactly the scope it showed. A scope that changed meanwhile is refused.
+
+- **A contact** includes the contacts merged into it. Its one-to-one conversations go whole, with your
+  own messages, unless someone else wrote there too. In groups only its messages and reactions go.
+- **A conversation** goes whole, with the people who appear nowhere else.
+- **Derived rows** go with any message that was used to make them, even as context: items, candidates,
+  their notes, events and corrections. This is the rule remote erasure follows. Other people's replies
+  stay and lose the reference to the message they quoted.
+
+`core.web_request_purge` records the purge and detaches its target in one commit, after waiting for
+writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
+being purged. The worker's `collect` job calls `core.advance_purge`, which commits up to 100 messages at a
+time with everything derived from them, and picks its rows by what is left. An interrupted purge therefore
+resumes at the next run. Each step also invalidates a page of events the collector has already read.
+When the database is clean the purge forgets its IDs. Its row goes once the vault has removed every file.
+Neither role can delete a message itself: both only execute these functions.
+
+`tests/integration/test_purge_db.py` reads tables and columns from the catalogue. A new column that is
+neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge.
 
 ## LLM providers and redaction
 

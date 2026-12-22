@@ -146,6 +146,13 @@ files there: a file the service cannot read keeps removals retrying.
 Check it like the worker, with `vault` as the service name. `pending` counts notes waiting for consent
 or for a retry. While `retrying` is above zero, look for `Vault delivery` in the service's log.
 
+## Purge a contact or conversation
+
+Use the Purge link on a contact's page or in Settings. The worker does the removing, and Settings shows
+the purge until the vault has finished too. If one stays there, check the `worker` and `vault` services
+as described above. If you made a labelled evaluation set and the labelling page is off, delete
+`data/eval/labelled.jsonl` or turn the page on until the segments are gone.
+
 ## Label your evaluation set
 
 The labelling page is off by default. It lets you turn stored messages from

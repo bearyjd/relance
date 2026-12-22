@@ -147,6 +147,10 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION ingest.web_import_senders(uuid, text, text[]) TO relance_web",
     "GRANT EXECUTE ON FUNCTION ingest.web_import_messages(uuid, text, text, text, integer, "
     "uuid[], uuid[], bigint[], integer[], text[], bytea[], integer, uuid[]) TO relance_web",
+    # The owner confirms a purge through one function. The page shows only that one is running.
+    "GRANT EXECUTE ON FUNCTION core.web_purge_scope(text, uuid), "
+    "core.web_request_purge(text, uuid, text) TO relance_web",
+    "GRANT SELECT (id, kind, requested_at, cleared_at) ON core.purges TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",
@@ -182,6 +186,8 @@ GRANTS = (
     "GRANT SELECT (id, candidate_id, conversation_id, origin, source_redacted), "
     "UPDATE (subject, body, source_redacted, updated_at) ON knowledge.notes TO relance_worker",
     "GRANT SELECT, INSERT, DELETE ON knowledge.sink_deliveries TO relance_worker",
+    # Works through purges the owner has confirmed. The worker cannot start one or choose rows.
+    "GRANT EXECUTE ON FUNCTION core.advance_purge(integer) TO relance_worker",
     # The relay reads and writes only its own tables. Commands go through functions that check
     # consent, return names and summaries, and can finish, snooze, decide, note and ignore.
     # Highlights are written from two more, which return names and summaries only.
