@@ -120,6 +120,12 @@ GRANTS = (
     "GRANT SELECT ON crm.item_classification_sources TO relance_web",
     "GRANT SELECT ON crm.contact_prefs TO relance_web",
     "GRANT EXECUTE ON FUNCTION ingest.web_lock_contacts(uuid[]) TO relance_web",
+    # Owner-confirmed merges and their undo move identities. PostgreSQL asks for update rights
+    # on one column to lock a row: created_at is read by nothing.
+    "GRANT SELECT (channel, first_seen), UPDATE (contact_id) ON ingest.identities TO relance_web",
+    "GRANT UPDATE (created_at) ON ingest.contacts TO relance_web",
+    "GRANT SELECT, INSERT, UPDATE (undone_at) ON ingest.merge_log TO relance_web",
+    "GRANT SELECT, INSERT ON ingest.merge_dismissals TO relance_web",
     "GRANT EXECUTE ON FUNCTION crm.web_set_vip(uuid, boolean) TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.web_add_contact_note(uuid, uuid, text, text) "
     "TO relance_web",
