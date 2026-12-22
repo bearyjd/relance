@@ -2,7 +2,6 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import timedelta
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
@@ -24,6 +23,10 @@ class Action(StrEnum):
 
 class InvalidDecision(ValueError):
     """The candidate action or text is invalid."""
+
+    def __init__(self, message: str, *, code: str = "invalid") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class CandidateNotFound(LookupError):
@@ -93,85 +96,27 @@ class CandidateStore:
                 options="-c statement_timeout=5000",
             )
         )
+        content = text.normalized() if text is not None else None
         with context as connection, connection.transaction():
-            isolation = connection.execute("SHOW transaction_isolation").fetchone()
-            if isolation is None or isolation["transaction_isolation"] != "read committed":
-                raise InvalidDecision("Candidate decisions require read committed isolation")
-            # Every ingest mutation takes this conversation row FOR UPDATE before touching
-            # messages. Keep the approval and source version check inside this lock, which
-            # also serializes decisions so a rejection cannot race a duplicate's approval.
-            policy = connection.execute(
-                "SELECT 1 FROM ingest.conversations WHERE id = %s "
-                "AND enabled AND knowledge_enabled FOR NO KEY UPDATE",
-                (conversation,),
-            ).fetchone()
-            if policy is None:
-                raise CandidateNotFound("No candidate matches this conversation and reference")
             row = connection.execute(
-                "SELECT id, subject, body, status, source_redacted, "
-                "updated_at, decided_at, revision "
-                "FROM knowledge.candidates "
-                "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
-                (conversation, ref),
-            ).fetchone()
-            if row is None:
-                raise CandidateNotFound("No candidate matches this conversation and reference")
-            if row["source_redacted"]:
-                raise InvalidDecision("The candidate source has been deleted")
-            previous = row["status"]
-            if row["revision"] != expected_revision:
-                raise InvalidDecision("The candidate changed since its review")
-            stamp = connection.execute("SELECT clock_timestamp() AS checked_at").fetchone()
-            if stamp is None:
-                raise RuntimeError("Could not read the knowledge review clock")
-            cutoff = stamp["checked_at"] - timedelta(days=30)
-            if previous == "pending" and row["updated_at"] <= cutoff:
-                raise InvalidDecision("The candidate has expired")
-            if previous == "rejected" and (
-                row["decided_at"] is None or row["decided_at"] <= cutoff
-            ):
-                raise InvalidDecision("The rejected candidate is outside its review window")
-            status = target_status(previous, action)
-            content = (
-                text.normalized()
-                if text is not None
-                else CandidateText(row["subject"], row["body"])
-            )
-            candidate = row["id"]
-            connection.execute(
-                "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
-                "updated_at = %s, revision = revision + 1, "
-                "decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN %s ELSE NULL END "
-                "WHERE id = %s",
+                "SELECT status, note_id, code, refusal "
+                "FROM knowledge.decide_candidate(%s, %s, %s, %s, %s, %s)",
                 (
-                    content.subject,
-                    content.body,
-                    status,
-                    stamp["checked_at"],
-                    status,
-                    stamp["checked_at"],
-                    candidate,
+                    conversation,
+                    ref,
+                    action.value,
+                    expected_revision,
+                    content.subject if content is not None else None,
+                    content.body if content is not None else None,
                 ),
-            )
-            connection.execute(
-                "INSERT INTO knowledge.candidate_events "
-                "(candidate_id, actor, event, from_status, to_status) "
-                "VALUES (%s, 'user', %s, %s, %s)",
-                (candidate, action.value, previous, status),
-            )
-            note = None
-            if status == "approved":
-                # The note and its vault delivery are created only by this function, which
-                # repeats the consent, rejection and source checks under the same locks.
-                recorded = connection.execute(
-                    "SELECT note_id, refusal FROM knowledge.web_record_approval(%s)",
-                    (candidate,),
-                ).fetchone()
-                if recorded is None or recorded["note_id"] is None:
-                    refusal = recorded["refusal"] if recorded is not None else None
-                    raise InvalidDecision(refusal or "The candidate could not be approved")
-                note = recorded["note_id"]
-            return Decision(status, note)
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("The candidate decision returned no result")
+        if row["code"] == "not_found":
+            raise CandidateNotFound(row["refusal"])
+        if row["code"] is not None:
+            raise InvalidDecision(row["refusal"], code=row["code"])
+        return Decision(row["status"], row["note_id"])
 
     def expire(self, *, limit: int = 100) -> int:
         if type(limit) is not int or not 1 <= limit <= 500:

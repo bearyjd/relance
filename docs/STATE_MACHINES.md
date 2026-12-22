@@ -39,10 +39,12 @@ stateDiagram-v2
   rejected --> pending: undo (user)
 ```
 
-- `approved` creates one note and queues one vault `upsert`. Only
-  `knowledge.web_record_approval` creates that note and delivery. It repeats the consent,
-  active-rejection and source checks, so a status written directly by the browser role cannot
-  reach the vault on its own. Approval checks the candidate
+- `approved` creates one note and queues one vault `upsert`. Every owner decision runs in
+  `knowledge.decide_candidate`, which checks the revision, transition, review window, consent,
+  active rejections and sources, then writes the candidate, its event, the note and the
+  delivery together. The browser role has no direct write access to any of these. A
+  dependency row without a recorded revision is history kept for erasure after a refresh; it
+  blocks approval only if its message was erased. Approval checks the candidate
   revision the owner saw and the exact revisions of its linked messages. The transaction holds
   the conversation row through this check and the write. Ingest mutations take the same row
   exclusively, including remote erasures and edits. Future retention and purge writers must use

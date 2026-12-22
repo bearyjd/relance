@@ -90,8 +90,11 @@ def test_knowledge_pages_are_owner_only_and_decide_in_the_session_transaction() 
         candidates.decide.assert_called_with(
             conversation, 1, Action.APPROVE, expected_revision=2, text=None, transaction=txn
         )
-        candidates.decide.side_effect = InvalidDecision("Synthetic refusal")
-        assert web.post(decision, data=approve).status_code == 409
+        candidates.decide.side_effect = InvalidDecision("Synthetic", code="rejected_match")
+        refused = web.post(decision, data=approve)
+        assert refused.status_code == 409 and "Undo that rejection" in refused.text
+        candidates.decide.side_effect = InvalidDecision("Synthetic", code="unknown")
+        assert "Reload" in web.post(decision, data=approve).text
         candidates.decide.side_effect = CandidateNotFound
         assert web.post(decision, data={**approve, "action": "reject"}).status_code == 404
 

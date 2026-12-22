@@ -53,6 +53,14 @@ CORRECTIONS: dict[Action, tuple[Feedback, str]] = {
     Action.NOT_A_TASK: ("not_a_task", "Not a task"),
     Action.WRONG: ("wrong", "Incorrect extraction"),
 }
+CANDIDATE_REFUSALS = {
+    "changed": "This candidate changed since you opened the page. Reload it.",
+    "expired": "This candidate is past its 30-day review window.",
+    "rejected_match": "Matching text was rejected. Undo that rejection first.",
+    "sources": "A source changed or was deleted. Wait for the next extraction.",
+    "deleted": "A source of this candidate was deleted.",
+    "state": "That action is not available for this candidate now.",
+}
 LOGIN_WINDOW = 60
 LOGIN_FAILURES = 5
 
@@ -609,8 +617,11 @@ def create_app(
             )
         except CandidateNotFound:
             raise HTTPException(status_code=404, detail="Candidate unavailable") from None
-        except InvalidDecision:
-            raise HTTPException(status_code=409, detail="Candidate state changed") from None
+        except InvalidDecision as refused:
+            raise HTTPException(
+                status_code=409,
+                detail=CANDIDATE_REFUSALS.get(refused.code, "This candidate changed. Reload."),
+            ) from None
         return RedirectResponse("/knowledge", 303)
 
     @app.post("/knowledge/{conversation}/{ref}/decision")

@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -34,64 +33,35 @@ def test_candidate_edits_normalize_and_limit_text() -> None:
         CandidateText("Fixture", "a\x00b").normalized()
 
 
-def test_candidate_writes_fail_closed_before_creating_a_note() -> None:
+def decided(row: dict[str, object]) -> MagicMock:
+    cursor = MagicMock()
+    cursor.fetchone.return_value = row
+    return cursor
+
+
+def test_candidate_decisions_map_database_refusals() -> None:
     store = CandidateStore("unused")
     transaction = MagicMock()
     conversation = uuid4()
-    now = datetime.now(UTC)
 
-    def decision() -> None:
-        store.decide(conversation, 1, Action.APPROVE, expected_revision=1, transaction=transaction)
+    def decision() -> object:
+        return store.decide(
+            conversation, 1, Action.APPROVE, expected_revision=1, transaction=transaction
+        )
 
-    read_committed = MagicMock()
-    read_committed.fetchone.return_value = {"transaction_isolation": "read committed"}
-    no_scope = MagicMock()
-    no_scope.fetchone.return_value = None
-    transaction.execute.side_effect = [read_committed, no_scope]
+    refusal = {"status": None, "note_id": None}
+    transaction.execute.return_value = decided(
+        {**refusal, "code": "not_found", "refusal": "No candidate matches"}
+    )
     with pytest.raises(CandidateNotFound):
         decision()
-    assert transaction.execute.call_count == 2
-
-    consent = MagicMock()
-    consent.fetchone.return_value = {"?column?": 1}
-    candidate = MagicMock()
-    candidate.fetchone.return_value = {
-        "id": uuid4(),
-        "status": "pending",
-        "source_redacted": True,
-        "subject": "Synthetic subject",
-        "body": "Synthetic body",
-        "updated_at": now,
-        "revision": 1,
-    }
-    transaction.reset_mock()
-    transaction.execute.side_effect = [read_committed, consent, candidate]
-    with pytest.raises(InvalidDecision, match="source has been deleted"):
+    transaction.execute.return_value = decided(
+        {**refusal, "code": "sources", "refusal": "The candidate has unavailable sources"}
+    )
+    with pytest.raises(InvalidDecision, match="unavailable sources") as refused:
         decision()
-    assert transaction.execute.call_count == 3
-
-    stamp = MagicMock()
-    stamp.fetchone.return_value = {"checked_at": now}
-    refused = MagicMock()
-    refused.fetchone.return_value = {
-        "note_id": None,
-        "refusal": "The candidate has unavailable sources",
-    }
-    candidate.fetchone.return_value["source_redacted"] = False
-    transaction.reset_mock()
-    transaction.execute.side_effect = [
-        read_committed,
-        consent,
-        candidate,
-        stamp,
-        MagicMock(),
-        MagicMock(),
-        refused,
-    ]
-    with pytest.raises(InvalidDecision, match="unavailable sources"):
-        decision()
-    assert transaction.execute.call_count == 7
-    assert "web_record_approval" in transaction.execute.call_args.args[0]
+    assert refused.value.code == "sources"
+    assert transaction.execute.call_args.args[1] == (conversation, 1, "approve", 1, None, None)
 
 
 def test_user_edit_and_expiry_inputs_are_bounded() -> None:
@@ -102,42 +72,47 @@ def test_user_edit_and_expiry_inputs_are_bounded() -> None:
         store.expire(limit=501)
 
 
-def test_candidate_approval_checks_dependencies_before_enqueuing_vault_write() -> None:
+def test_candidate_approval_is_one_database_decision() -> None:
     store = CandidateStore("unused")
     transaction = MagicMock()
-    candidate, note, conversation = uuid4(), uuid4(), uuid4()
-    now = datetime.now(UTC)
-
-    def cursor(*, one: object = None, many: list[object] | None = None) -> MagicMock:
-        result = MagicMock()
-        result.fetchone.return_value = one
-        result.fetchall.return_value = many or []
-        return result
-
-    transaction.execute.side_effect = [
-        cursor(one={"transaction_isolation": "read committed"}),
-        cursor(one={"enabled": True}),
-        cursor(
-            one={
-                "id": candidate,
-                "status": "pending",
-                "source_redacted": False,
-                "subject": "Synthetic subject",
-                "body": "Synthetic fixture",
-                "updated_at": now,
-                "revision": 1,
-            }
-        ),
-        cursor(one={"checked_at": now}),
-        cursor(),
-        cursor(),
-        cursor(one={"note_id": note, "refusal": None}),
-    ]
-    decision = store.decide(
+    conversation, note = uuid4(), uuid4()
+    transaction.execute.return_value = decided(
+        {"status": "approved", "note_id": note, "code": None, "refusal": None}
+    )
+    result = store.decide(
         conversation, 1, Action.APPROVE, expected_revision=1, transaction=transaction
     )
-    assert decision.note == note and decision.status == "approved"
-    calls = transaction.execute.call_args_list
-    assert calls[4].args[1][3:6] == (now, "approved", now)
-    assert "web_record_approval" in calls[-1].args[0]
-    assert calls[-1].args[1] == (candidate,)
+    assert result.status == "approved" and result.note == note
+    transaction.execute.assert_called_once()
+    assert "knowledge.decide_candidate" in transaction.execute.call_args.args[0]
+
+    transaction.reset_mock()
+    transaction.execute.return_value = decided(
+        {"status": "pending", "note_id": None, "code": None, "refusal": None}
+    )
+    store.decide(
+        conversation,
+        1,
+        Action.EDIT,
+        expected_revision=2,
+        text=CandidateText(" Fixture ", " Synthetic "),
+        transaction=transaction,
+    )
+    assert transaction.execute.call_args.args[1] == (
+        conversation,
+        1,
+        "edit",
+        2,
+        "Fixture",
+        "Synthetic",
+    )
+    with pytest.raises(InvalidDecision, match="size limit"):
+        store.decide(
+            conversation,
+            1,
+            Action.EDIT,
+            expected_revision=2,
+            text=CandidateText("", "Synthetic"),
+            transaction=transaction,
+        )
+    transaction.execute.assert_called_once()

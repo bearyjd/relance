@@ -120,11 +120,9 @@ GRANTS = (
     "TO relance_web",
     "GRANT SELECT ON knowledge.candidates, knowledge.candidate_sources, "
     "knowledge.candidate_dependencies TO relance_web",
-    "GRANT UPDATE (subject, body, status, updated_at, revision, decided_at) "
-    "ON knowledge.candidates TO relance_web",
-    "GRANT INSERT ON knowledge.candidate_events TO relance_web",
-    "GRANT USAGE ON SEQUENCE knowledge.candidate_events_id_seq TO relance_web",
-    "GRANT EXECUTE ON FUNCTION knowledge.web_record_approval(uuid) TO relance_web",
+    "GRANT EXECUTE ON FUNCTION knowledge.candidate_source_problem(uuid, uuid) TO relance_web",
+    "GRANT EXECUTE ON FUNCTION "
+    "knowledge.decide_candidate(uuid, bigint, text, bigint, text, text) TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",
