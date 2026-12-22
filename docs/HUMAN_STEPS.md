@@ -126,6 +126,53 @@ It reports extraction dispatch as `disabled` and counts the messages waiting for
 The status is `degraded` while a job is failing or overdue. If a job stays overdue
 with no failures, it is hanging: restart the `worker` service.
 
+## Label your evaluation set
+
+The labelling page is off by default. It lets you turn stored messages from
+enabled conversations into the eval set described in [EVAL.md](EVAL.md). It
+writes only `data/eval/labelled.jsonl` in this checkout, which git ignores.
+
+For a host-side web process, set `RELANCE_LABELLING=true` and restart it. For
+rootless Podman, create the directory, hand it to the container user, and add the
+overlay to the command you already use to start the stack:
+
+```sh
+mkdir -p data/eval && podman unshare chown -R 10001:10001 data/eval
+podman compose -p relance-live -f compose.yaml -f compose.signal.yaml \
+  -f compose.labelling.yaml up -d
+```
+
+Open `/label`, pick a conversation, mark the first and last message of a segment,
+and fill in what extraction should produce. When you are done, restart without the
+overlay, take the files back with `podman unshare chown -R 0:0 data/eval`, and
+score the set. The overlay has not been tested with rootful Docker.
+
+```sh
+uv run python scripts/eval.py --baseline eval/baseline.json \
+  --corpus data/eval/labelled.jsonl --report data/eval/report.json
+```
+
+The scorer only runs the offline `FakeLLM`. Exit status 1 is expected, because
+the committed thresholds describe the synthetic corpus. Exit status 2 means the
+set was refused. It needs at least one `ask`, one `commitment`, one due date, one
+knowledge label and one resolution before it can be scored.
+
+The file holds real message text in the clear. While the page is turned on, a
+segment is removed within about a minute of one of its messages being deleted,
+edited or erased by retention. While it is off nothing re-checks the file, so
+delete it when you no longer need it, along with any copy you made. Editing message
+text in the file by hand removes that segment at the next check.
+
+Keep one JSON object per line. A line that is not one cannot be traced to its
+messages, so it is never checked or removed, even if it holds text you have since
+deleted. The other lines are still checked, but `/label` answers "Relance storage
+unavailable", saving is refused and the web log repeats "Could not re-check the
+labelled set". Repair or delete the line.
+
+Disabling a conversation does not remove segments you already labelled. Starting
+the page against a different or restored database removes segments it cannot
+match, including any whose stored message can no longer be decrypted.
+
 ## Signal link alerts
 
 Set `RELANCE_NTFY_TOPIC_URL` to your HTTPS topic URL to enable alerts. Each
@@ -149,6 +196,18 @@ the alert timing and topic even though the message is fixed. A publishing
 failure is recorded as a generic service warning. The health timer observes
 the active receive stream, so it measures event silence only while ingest is
 connected. An ntfy alert does not interrupt that receive stream.
+
+## Import a WhatsApp export
+
+This is optional. The parser has not been checked against a real export, so try a short chat first.
+
+1. In WhatsApp, export the chat without media. Unzip it if you get a zip file.
+2. In Settings, create a WhatsApp conversation for that chat and choose the text file.
+3. Check the dates, choose the participant who is you, and import.
+
+Later exports of the same chat go into the same conversation and add only new messages. If you
+answered wrongly the first time, disable that conversation and create a new one. Delete the
+export from your computer yourself: Relance only drops its own copy.
 
 ## Isolated subscription CLI worker
 

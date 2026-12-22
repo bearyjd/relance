@@ -132,6 +132,11 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION knowledge.candidate_source_problem(uuid, uuid) TO relance_web",
     "GRANT EXECUTE ON FUNCTION "
     "knowledge.decide_candidate(uuid, bigint, text, bigint, text, text) TO relance_web",
+    # Imports write only through these functions, and only to enabled WhatsApp conversations.
+    "GRANT SELECT ON ingest.import_runs TO relance_web",
+    "GRANT EXECUTE ON FUNCTION ingest.web_import_senders(uuid, text, text[]) TO relance_web",
+    "GRANT EXECUTE ON FUNCTION ingest.web_import_messages(uuid, text, text, text, integer, "
+    "uuid[], uuid[], bigint[], integer[], text[], bytea[], integer, uuid[]) TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",

@@ -1,4 +1,4 @@
-"""Transactional default-deny storage for enabled Signal conversations."""
+"""Transactional default-deny storage for enabled conversations."""
 
 import asyncio
 from contextlib import nullcontext
@@ -160,13 +160,48 @@ class IngestStore:
                 raise ValueError("Conversation type conflicts with existing setting")
             return UUID(str(row["id"]))
 
+    def create_whatsapp(
+        self,
+        kind: ConversationType,
+        title: str,
+        *,
+        knowledge: bool,
+        transaction: psycopg.Connection[DictRow],
+    ) -> UUID:
+        """Create and enable a conversation for exports, which name no chat identifier."""
+        title = title.replace("\x00", "").strip()
+        if kind not in ("direct", "group") or not 1 <= len(title) <= 200:
+            raise ValueError("Invalid conversation")
+        identifier = uuid4()
+        transaction.execute(
+            "INSERT INTO ingest.conversations (id, channel, external_id, type, title, enabled, "
+            "knowledge_enabled, enabled_at) VALUES (%s, 'whatsapp', %s, %s, %s, true, %s, now())",
+            (identifier, str(identifier), kind, title, knowledge),
+        )
+        return identifier
+
+    def enable_whatsapp(
+        self,
+        conversation: UUID,
+        *,
+        knowledge: bool,
+        transaction: psycopg.Connection[DictRow],
+    ) -> bool:
+        row = transaction.execute(
+            "UPDATE ingest.conversations SET enabled = true, knowledge_enabled = %s, "
+            "enabled_at = now(), disabled_at = NULL "
+            "WHERE channel = 'whatsapp' AND id = %s AND NOT enabled RETURNING id",
+            (knowledge, conversation),
+        ).fetchone()
+        return row is not None
+
     def disable(
         self, conversation: UUID, *, transaction: psycopg.Connection[DictRow] | None = None
     ) -> bool:
         with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "UPDATE ingest.conversations SET enabled = false, disabled_at = now() "
-                "WHERE channel = 'signal' AND id = %s AND enabled RETURNING id",
+                "WHERE id = %s AND enabled RETURNING id",
                 (conversation,),
             ).fetchone()
             return row is not None
@@ -511,7 +546,7 @@ class IngestStore:
         with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "UPDATE ingest.conversations SET knowledge_enabled = %s "
-                "WHERE channel = 'signal' AND id = %s AND enabled RETURNING id",
+                "WHERE id = %s AND enabled RETURNING id",
                 (enabled, conversation),
             ).fetchone()
             return row is not None
@@ -519,8 +554,8 @@ class IngestStore:
     def configured_conversations(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
             return connection.execute(
-                "SELECT id, external_id, type, title, enabled, knowledge_enabled "
-                "FROM ingest.conversations WHERE channel = 'signal' ORDER BY title, id"
+                "SELECT id, channel, external_id, type, title, enabled, knowledge_enabled "
+                "FROM ingest.conversations ORDER BY title, id"
             ).fetchall()
 
     def conversation_policy(self, conversation: UUID) -> dict[str, Any] | None:
