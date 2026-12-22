@@ -10,6 +10,8 @@ from functools import partial
 import httpx2
 import psycopg
 
+from relance.logs import log_event
+
 from .highlights import Composer, Rules
 from .service import MAX_MESSAGE, TAG, NotSent, Relay, RelayUnavailable, utc_now
 from .store import Highlight, RelayStore
@@ -76,12 +78,12 @@ class Scheduler:
             try:
                 await self._relay.transmit(outbound, draft.text)
             except NotSent:
-                logger.warning("A highlight was not sent and will be tried again")
+                log_event(logger, logging.WARNING, "highlight_not_sent")
                 await asyncio.to_thread(self._store.release_highlight, outbound)
                 return
             except (httpx2.HTTPError, RelayUnavailable, psycopg.Error) as error:
                 # It may have been delivered, so it stays claimed.
-                logger.warning("A highlight was not confirmed: %s", type(error).__name__)
+                log_event(logger, logging.WARNING, "highlight_not_confirmed", error=type(error))
             else:
                 confirmed.append(kind)
 
@@ -90,7 +92,7 @@ class Scheduler:
             try:
                 await self.tick()
             except Exception as error:  # One bad tick must not end the schedule.
-                logger.error("The highlights scheduler failed: %s", type(error).__name__)
+                log_event(logger, logging.ERROR, "highlights_scheduler_failed", error=type(error))
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._stopping.wait(), TICK)
 

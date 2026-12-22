@@ -11,8 +11,10 @@ from uuid import UUID
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.metrics import Sample, exposition
 
 from .pull import follow, stop_follower
 from .store import IngestStore
@@ -30,16 +32,19 @@ def create_app(
     if (gateway_origin is None) != (gateway_token is None):
         raise ValueError("Configure the gateway origin and ingest token together")
 
+    follower: asyncio.Task[None] | None = None
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if gateway_origin is None or gateway_token is None:
             yield
             return
-        task = asyncio.create_task(follow(store, gateway_origin, gateway_token))
+        nonlocal follower
+        follower = asyncio.create_task(follow(store, gateway_origin, gateway_token))
         try:
             yield
         finally:
-            await stop_follower(task)
+            await stop_follower(follower)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -52,6 +57,18 @@ def create_app(
         if not store.ready():
             raise HTTPException(status_code=503, detail="Ingest database unavailable")
         return {"status": "ok"}
+
+    @app.get("/metrics")
+    def metrics() -> PlainTextResponse:
+        try:
+            age = store.last_event_age()
+        except psycopg.Error:
+            raise HTTPException(status_code=503, detail="Ingest database unavailable") from None
+        samples = [] if age is None else [Sample("ingest_last_event_age_seconds", age)]
+        if gateway_origin is not None:
+            running = follower is not None and not follower.done()
+            samples.append(Sample("task_running", running, {"task": "gateway_follower"}))
+        return exposition(samples)
 
     @app.get("/v1/events")
     def events(

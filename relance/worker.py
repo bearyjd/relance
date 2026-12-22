@@ -12,11 +12,14 @@ from typing import Any
 
 import psycopg
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import PlainTextResponse
 
 from relance.crm.items import Action, ItemStore
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
 from relance.knowledge.candidates import CandidateStore
+from relance.logs import log_event
+from relance.metrics import Sample, exposition
 
 logger = logging.getLogger(__name__)
 BATCH = 100
@@ -67,11 +70,13 @@ class Worker:
             state.failures += 1
             delay = min(MAX_RETRY, FIRST_RETRY * 2.0 ** min(state.failures - 1, 10))
             # Driver and HTTP messages can quote rows or URLs, so log only the error class.
-            logger.warning(
-                "Worker job %s failed (%s), next attempt in %.0f seconds",
-                job.name,
-                type(error).__name__,
-                delay,
+            log_event(
+                logger,
+                logging.WARNING,
+                "worker_job_failed",
+                job=job.name,
+                error=type(error),
+                delay_seconds=delay,
             )
             return delay
         state.failures, state.last_success = 0, now
@@ -86,6 +91,19 @@ class Worker:
             if now - (self.states[job.name].last_success or self._started)
             > timedelta(seconds=job.every + MAX_RETRY)
         }
+
+    def samples(self) -> list[Sample]:
+        """Each job's failures, whether it is overdue and how long ago it last succeeded."""
+        now, overdue = self._clock(), self.overdue()
+        samples = []
+        for name, state in self.states.items():
+            label = {"job": name}
+            samples.append(Sample("job_failures", state.failures, label))
+            samples.append(Sample("job_overdue", name in overdue, label))
+            if state.last_success is not None:
+                age = max(0.0, (now - state.last_success).total_seconds())
+                samples.append(Sample("job_last_success_age_seconds", age, label))
+        return samples
 
     async def _repeat(self, job: Job) -> None:
         while True:
@@ -126,6 +144,7 @@ def job_app(
     report: Callable[[], tuple[bool, dict[str, Any]]],
     *,
     close: Callable[[], Awaitable[None]] | None = None,
+    measure: Callable[[], list[Sample]] = list,
 ) -> FastAPI:
     """Run the jobs and serve their health, with the service's own (healthy, details) report."""
     tasks: list[asyncio.Task[None]] = []
@@ -168,16 +187,35 @@ def job_app(
             },
         }
 
+    @app.get("/metrics")
+    def metrics() -> PlainTextResponse:
+        try:
+            samples = measure()
+        except psycopg.Error:
+            raise HTTPException(status_code=503, detail="Worker database unavailable") from None
+        return exposition([*samples, *worker.samples()])
+
     return app
 
 
 def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> FastAPI:
-    logger.warning("Extraction dispatch is disabled. Pending work is kept.")
+    log_event(logger, logging.WARNING, "extraction_dispatch_disabled")
 
     def report() -> tuple[bool, dict[str, Any]]:
         return True, {"extraction": {"dispatch": EXTRACTION, "pending": queue.pending()}}
 
-    return job_app(worker, report, close=ingest.aclose)
+    def measure() -> list[Sample]:
+        backlog = queue.backlog()
+        messages = sum(row.messages for row in backlog)
+        failed = [row for row in backlog if row.failed]
+        return [
+            Sample("extraction_queue_messages", messages),
+            Sample("extraction_failed_messages", sum(row.failed for row in failed)),
+            Sample("extraction_segments", len(backlog) - len(failed), {"state": "queued"}),
+            Sample("extraction_segments", len(failed), {"state": "failed"}),
+        ]
+
+    return job_app(worker, report, close=ingest.aclose, measure=measure)
 
 
 def enabled(name: str) -> bool:
