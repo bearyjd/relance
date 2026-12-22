@@ -44,6 +44,38 @@ done
 status="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$RELANCE_PORT/metrics")"
 [[ "$status" == 404 ]] || { echo "the web service answered /metrics" >&2; exit 1; }
 
+# Settings shows the extraction queue, read by the web service under its own database role.
+"${stack[@]}" exec -T web python - <<'PY'
+import re
+
+import httpx2
+
+BASE = "http://127.0.0.1:8000"
+CSRF = r'name="csrf" value="([^"]+)"'
+cookies: dict[str, str] = {}
+
+
+def call(method: str, path: str, **options):
+    # The session cookie is Secure, so it is carried by hand over loopback HTTP.
+    header = "; ".join(f"{key}={value}" for key, value in cookies.items())
+    response = httpx2.request(
+        method, BASE + path, headers={"Cookie": header}, trust_env=False, timeout=20, **options
+    )
+    for entry in response.headers.get_list("set-cookie"):
+        key, _, value = entry.partition(";")[0].partition("=")
+        cookies[key] = value
+    return response
+
+
+token = re.search(CSRF, call("GET", "/login").text)
+assert token is not None
+login = {"csrf": token[1], "password": "relance-simulator"}
+assert call("POST", "/login", data=login).status_code == 303
+settings = call("GET", "/settings")
+assert settings.status_code == 200, settings.status_code
+assert "Waiting for extraction" in settings.text, "Settings does not show the queue"
+PY
+
 logs="$(mktemp -d)"
 trap 'rm -rf "$logs"' EXIT
 for service in initialize migrate gateway ingest worker relay vault web postgres; do

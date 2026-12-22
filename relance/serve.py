@@ -19,6 +19,8 @@ def main(service: str, application: str, host: str) -> None:
         lifespan="on",
         host=host,
         port=8000,
+        # A spawned worker would not run configure(), so WEB_CONCURRENCY must not apply.
+        workers=1,
         log_config=None,
         access_log=False,
         server_header=False,

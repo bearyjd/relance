@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -22,6 +22,7 @@ from relance.metrics import Sample, exposition
 from relance.relay.app import create_app as relay_app
 from relance.relay.gateway.app import create_app as gateway_app
 from relance.relay.gateway.signal import SignalAdapter, SignalNotReached
+from relance.web import browser
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION
 from relance.web.browser import create_app as web_app
@@ -215,6 +216,33 @@ def test_settings_shows_queued_and_failed_segments_of_enabled_conversations() ->
     queue.backlog.return_value = []
     assert "Nothing is queued." in page(queue)
     assert "Waiting for extraction" not in page(None)
+
+
+def test_the_deployed_web_service_is_given_the_extraction_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, secret = tmp_path / "field.key", tmp_path / "secret"
+    key.write_bytes(bytes(range(32)))
+    key.chmod(0o600)
+    secret.write_text("fixture")
+    for name, value in {
+        "DATABASE_URL": "unused",
+        "RELANCE_FIELD_KEY_FILE": str(key),
+        "RELANCE_SIGNAL_OWNER_ACI": str(UUID(int=1)),
+        "RELANCE_WEB_PASSWORD_FILE": str(secret),
+        "RELANCE_GATEWAY_ORIGIN": "http://gateway.invalid",
+        "RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE": str(secret),
+        "RELANCE_WEB_HOSTS": "testserver",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("RELANCE_LABELLING", raising=False)
+    monkeypatch.setattr(browser, "Sessions", MagicMock())
+    built = MagicMock()
+    monkeypatch.setattr(browser, "create_app", built)
+
+    browser.from_env()
+
+    assert isinstance(built.call_args.kwargs["queue"], ExtractionQueue)
 
 
 def test_an_unverified_owner_is_logged_without_the_reason(

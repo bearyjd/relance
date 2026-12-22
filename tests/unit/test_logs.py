@@ -177,6 +177,15 @@ def test_a_served_process_writes_no_exception_text(tmp_path: Path, factory: str)
         assert {"py.warnings", "psycopg"} <= {r["logger"] for r in records}
 
 
+def test_a_worker_count_from_the_environment_starts_no_unfiltered_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    result = served(tmp_path, "noisy")
+    assert "Zanzibar" not in result.stdout + result.stderr
+    assert result.returncode == 0 and parsed(result.stderr)[0]["event"] == "service_started"
+
+
 def test_configure_replaces_every_handler_and_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     root, ours = logging.getLogger(), logging.getLogger("relance")
     saved = (root.handlers[:], root.level, ours.level, logging.raiseExceptions)
@@ -212,6 +221,7 @@ def test_serve_binds_the_fixed_port_without_access_logs(monkeypatch: pytest.Monk
     options = run.call_args.kwargs
     assert options["log_config"] is None and options["access_log"] is False
     assert (options["port"], options["factory"], options["lifespan"]) == (8000, True, "on")
+    assert options["workers"] == 1
 
 
 def test_every_publish_failure_has_an_event_of_its_own() -> None:
