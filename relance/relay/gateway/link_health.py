@@ -13,6 +13,11 @@ logger = logging.getLogger(__name__)
 ALERT = "Relance: check Signal link"
 PING = "Relance: new highlight"
 PUBLISH_WITHIN = 3.0
+# The structured log writes the event, not the message.
+FAILURES = {
+    "Signal link alert delivery failed": "link_alert_failed",
+    "Highlight ping delivery failed": "highlight_ping_failed",
+}
 
 # httpx2 logs every request URL at INFO.
 for name in ("httpx2", "httpcore2"):
@@ -30,7 +35,8 @@ async def publish(endpoint: str, text: str, failed: str) -> None:
             response = await client.post(endpoint, content=text.encode())
             response.raise_for_status()
     except Exception:  # Some errors are not HTTPError, and their text may hold the URL.
-        logger.warning(failed)
+        event = FAILURES.get(failed, "ntfy_publish_failed")
+        logger.warning(failed, extra={"event": event})
 
 
 class LinkHealth:

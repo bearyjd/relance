@@ -1,6 +1,7 @@
 """Persist gateway events only while PostgreSQL is available."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from uuid import UUID
@@ -10,10 +11,12 @@ import psycopg
 
 from relance.db.fields import InvalidProtectedField
 from relance.json_wire import decode_wire
+from relance.logs import log_event
 
 from .envelope import Json
 from .store import IngestStore
 
+logger = logging.getLogger(__name__)
 MAX_FRAME = 2 * 1024 * 1024
 PROBE_INTERVAL = 2.0
 
@@ -58,6 +61,7 @@ async def pull_once(client: httpx2.AsyncClient, store: IngestStore, token: str) 
                     await asyncio.shield(write)
                 except InvalidProtectedField:
                     # A malformed record must not interrupt ingestion of later records.
+                    log_event(logger, logging.WARNING, "ingest_record_rejected")
                     continue
     finally:
         # The HTTP subscription closes before waiting for any write still
@@ -90,7 +94,15 @@ async def follow(store: IngestStore, origin: str, token: str) -> None:
                         task.cancel()
                     results = await asyncio.gather(*active, return_exceptions=True)
                 for result in results:
-                    if isinstance(result, Exception) and not isinstance(
+                    if not isinstance(result, Exception):
+                        continue
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "gateway_stream_interrupted",
+                        error=type(result),
+                    )
+                    if not isinstance(
                         result,
                         (IngestUnavailable, httpx2.HTTPError, psycopg.Error),
                     ):

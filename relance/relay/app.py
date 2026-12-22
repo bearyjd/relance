@@ -1,6 +1,6 @@
 """Process entry point for the relay: the self stream and the highlights scheduler.
 
-Its only route is a health check.
+Its only routes are a health check and task states.
 """
 
 import asyncio
@@ -12,8 +12,10 @@ from uuid import UUID
 
 import httpx2
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import PlainTextResponse
 
 from relance.ingest.pull import stop_follower
+from relance.metrics import Sample, exposition
 
 from .actions import CommandRunner
 from .highlights import Rules, web_origin
@@ -61,6 +63,14 @@ def create_app(
         if any(task is None or task.done() for task in (follower, scheduled)) or not store.ready():
             raise HTTPException(status_code=503, detail="Relay unavailable")
         return {"status": "ok"}
+
+    @app.get("/metrics")
+    def metrics() -> PlainTextResponse:
+        tasks = {"self_stream": follower, "scheduler": scheduled}
+        return exposition(
+            Sample("task_running", task is not None and not task.done(), {"task": name})
+            for name, task in tasks.items()
+        )
 
     return app
 

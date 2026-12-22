@@ -20,6 +20,8 @@ from fastapi import FastAPI
 from psycopg.rows import dict_row
 
 from relance.db.limits import LIMITS
+from relance.logs import log_event
+from relance.metrics import Sample
 from relance.worker import BATCH, Job, Worker, enabled, job_app
 
 logger = logging.getLogger(__name__)
@@ -184,7 +186,13 @@ class VaultSink:
             except Exception as error:
                 # The message holds the file name, which comes from the note's title.
                 failure = type(error).__name__
-                logger.warning("Vault delivery %s failed (%s)", row["delivery"], failure)
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "vault_delivery_failed",
+                    delivery=row["delivery"],
+                    error=type(error),
+                )
             cursor.execute(
                 "SELECT knowledge.finish_vault_delivery(%s, %s, %s)",
                 (row["delivery"], now, failure),
@@ -201,6 +209,10 @@ class VaultSink:
             raise RuntimeError("Could not count pending deliveries")
         return row[1] == 0, {"vault": {"pending": row[0], "retrying": row[1]}}
 
+    def samples(self) -> list[Sample]:
+        counts = self.report()[1]["vault"]
+        return [Sample("vault_deliveries", counts[state], {"state": state}) for state in counts]
+
 
 def from_env() -> FastAPI:
     sink = VaultSink(
@@ -212,4 +224,4 @@ def from_env() -> FastAPI:
     async def deliver(now: datetime) -> int:
         return await asyncio.to_thread(sink.deliver, now=now, limit=BATCH)
 
-    return job_app(Worker([Job("deliver_vault", 5, deliver)]), sink.report)
+    return job_app(Worker([Job("deliver_vault", 5, deliver)]), sink.report, measure=sink.samples)

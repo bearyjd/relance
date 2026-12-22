@@ -20,6 +20,7 @@ from relance.ingest.envelope import Json
 from relance.ingest.pull import IngestUnavailable, stream_frames
 from relance.ingest.store import timestamp
 from relance.json_wire import decode_wire
+from relance.logs import log_event
 
 from .commands import Command, Quoted, parse
 from .gateway.signal import NOT_SENT
@@ -142,7 +143,7 @@ class Relay:
                 response = await self._client.post("/ping", headers=self._headers)
             response.raise_for_status()
         except Exception as error:  # The highlight is already out.
-            logger.warning("A highlight ping was not requested: %s", type(error).__name__)
+            log_event(logger, logging.WARNING, "highlight_ping_not_requested", error=type(error))
 
     async def handle(self, frame: Json) -> None:
         """Run the command in one self-stream frame, at most once ever."""
@@ -185,7 +186,7 @@ class Relay:
             reply = await self._dispatch(command, refs or ())
             outcome = "done"
         except Exception as error:  # One failing command must not stop the next one.
-            logger.error("A command failed: %s", type(error).__name__)
+            log_event(logger, logging.ERROR, "command_failed", error=type(error))
             outcome = "failed"
             reply = Message("ack", FAILED)
         await asyncio.to_thread(self._store.finish, message.sent_ts_ms, outcome)
@@ -196,7 +197,7 @@ class Relay:
         try:
             await self.post(reply)
         except (httpx2.HTTPError, RelayUnavailable, psycopg.Error, ValueError) as error:
-            logger.warning("An acknowledgement was not confirmed: %s", type(error).__name__)
+            log_event(logger, logging.WARNING, "acknowledgement_not_confirmed", error=type(error))
 
 
 async def deliver(relay: Relay, frame: Json) -> None:
@@ -208,7 +209,7 @@ async def deliver(relay: Relay, frame: Json) -> None:
         try:
             return await relay.handle(frame)
         except psycopg.Error as error:
-            logger.warning("A self message is waiting for PostgreSQL: %s", type(error).__name__)
+            log_event(logger, logging.WARNING, "self_message_waiting", error=type(error))
         await asyncio.sleep(RETRY_INTERVAL)
 
 
@@ -227,5 +228,5 @@ async def follow(relay: Relay, store: RelayStore, client: httpx2.AsyncClient, to
                     async for frame in stream_frames(response):
                         await deliver(relay, frame)
             except (httpx2.HTTPError, IngestUnavailable) as error:
-                logger.warning("The self stream was interrupted: %s", type(error).__name__)
+                log_event(logger, logging.WARNING, "self_stream_interrupted", error=type(error))
         await asyncio.sleep(RETRY_INTERVAL)
