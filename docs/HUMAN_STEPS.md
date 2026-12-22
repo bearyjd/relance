@@ -296,6 +296,9 @@ the bridge yourself, keep them private, and post nothing in those rooms.
 4. In `.env`, set `RELANCE_MATRIX_ORIGIN` (`https://`, or `http://` to a single-label host name),
    `RELANCE_MATRIX_TOKEN_PATH` (that file) and `RELANCE_MATRIX_SELF`: every Matrix user ID that is
    you, separated by commas, including your own WhatsApp ghost user if the bridge uses one for you.
+   Set `RELANCE_MATRIX_BOTS` to the bridge's bot user (mautrix-whatsapp's default is
+   `@whatsappbot:your.server`). A wrong value here erases disappearing messages when their timer
+   runs out, instead of keeping them.
 5. Add `-f compose.yaml -f compose.bridge.yaml` to your usual `up -d` command. Connect the
    homeserver to the `matrix` network, or use an address the ingest container can reach.
 6. In Settings, enter each room's ID and enable it. Messages from before that moment are not stored.
@@ -303,7 +306,12 @@ the bridge yourself, keep them private, and post nothing in those rooms.
 Look for `bridge_read_failed`, `bridge_failed` and `bridge_history_cut_short` in the ingest log: the
 health check does not report this adapter.
 To turn it off, recreate the stack without the override file. Deletions made on WhatsApp while it is
-off are applied when you turn it on again, up to 10,000 events per room.
+off are applied when you turn it on again. Messages are caught up to 10,000 events per room.
+
+Disappearing messages are kept, as for Signal: the bridge bot's "Message disappeared" redaction is
+ignored. One whose timer ran out before the adapter read it cannot be stored. Bridged messages carry
+no timer badge. A message you "delete for me" on your phone may be erased here too, because the
+bridge redacts it like any other deletion.
 
 ## Isolated subscription CLI worker
 

@@ -12,6 +12,7 @@ import httpx2
 
 ORIGIN = "http://simulator"
 OWNER_USER = "@owner:example.test"
+BOT = "@whatsappbot:example.test"
 DANA = "@whatsapp_dana:example.test"
 ROBIN = "@whatsapp_robin:example.test"
 API = "/_matrix/client/v3"
@@ -56,14 +57,17 @@ class Homeserver:
             },
         )
 
-    def redact(self, room: str, target: str, stamp: int) -> str:
+    def redact(
+        self, room: str, target: str, stamp: int, sender: str = DANA, reason: str | None = None
+    ) -> str:
+        content = {"redacts": target} | ({} if reason is None else {"reason": reason})
         return self.add(
             room,
             {
                 "type": "m.room.redaction",
-                "sender": DANA,
+                "sender": sender,
                 "origin_server_ts": stamp,
-                "content": {"redacts": target},
+                "content": content,
             },
         )
 
@@ -112,10 +116,11 @@ class Homeserver:
     def _history(self, room: str, params: dict[str, str]) -> dict[str, Any]:
         newest = int(params["from"][1:])
         oldest = int(params.get("to", "s0")[1:])
+        types = json.loads(params["filter"])["types"]
         found = [
             (position, event)
             for position, name, event in reversed(self.events)
-            if name == room and oldest < position <= newest
+            if name == room and oldest < position <= newest and event["type"] in types
         ]
         page = found[: self.page_size]
         answer: dict[str, Any] = {"chunk": [event for _, event in page]}

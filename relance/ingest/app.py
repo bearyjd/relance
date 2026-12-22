@@ -16,7 +16,7 @@ from fastapi.responses import PlainTextResponse
 from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.metrics import Sample, exposition
 
-from .matrix import MatrixReader, follow_rooms, own_users
+from .matrix import MatrixReader, follow_rooms, user_ids
 from .matrix_store import MatrixStore
 from .pull import follow, stop_follower
 from .store import IngestStore
@@ -148,7 +148,13 @@ def bridge_from_env(
         os.environ["RELANCE_MATRIX_ORIGIN"],
         Path(os.environ["RELANCE_MATRIX_TOKEN_FILE"]).read_text().strip(),
     )
-    bridged = MatrixStore(database, protector, owner, own_users(os.environ["RELANCE_MATRIX_SELF"]))
+    bridged = MatrixStore(
+        database,
+        protector,
+        owner,
+        user_ids(os.environ["RELANCE_MATRIX_SELF"]),
+        user_ids(os.environ["RELANCE_MATRIX_BOTS"]),
+    )
     return lambda: follow_rooms(reader, bridged)
 
 

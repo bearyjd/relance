@@ -31,6 +31,7 @@ class Recorder(MatrixStore):
 
     def __init__(self) -> None:
         self.own = frozenset({OWNER_USER})
+        self.bots: frozenset[str] = frozenset()
         self.since: str | None = None
         self.applied: list[tuple[str, list[Event]]] = []
 

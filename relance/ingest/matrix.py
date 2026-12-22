@@ -43,8 +43,10 @@ SYNC_FILTER = json.dumps(
     }
 )
 HISTORY_FILTER = json.dumps({"types": TYPES})
+REDACTION_FILTER = json.dumps({"types": ["m.room.redaction"]})
 WAIT_MS = 10_000
-MAX_PAGES = 100
+MAX_PAGES = 100  # pages of messages kept from one gap
+MAX_REDACTION_PAGES = 10_000  # only a homeserver that never ends its history reaches this
 MAX_RESPONSE = 32 * 1024 * 1024
 RETRY_SECONDS = 5.0
 PAUSE_SECONDS = 1.0
@@ -129,9 +131,12 @@ class MatrixReader:
             raise BridgeUnavailable("A sync response had no token")
         return mapping(mapping(answer.get("rooms")).get("join")), next_batch
 
-    async def history(self, room: str, start: str, stop: str | None) -> tuple[list[object], str]:
+    async def history(
+        self, room: str, start: str, stop: str | None, *, deletions_only: bool = False
+    ) -> tuple[list[object], str]:
         """One page of older events, newest first, and the token for the page before it."""
-        params = {"dir": "b", "from": start, "limit": "100", "filter": HISTORY_FILTER}
+        wanted = REDACTION_FILTER if deletions_only else HISTORY_FILTER
+        params = {"dir": "b", "from": start, "limit": "100", "filter": wanted}
         if stop is not None:
             params["to"] = stop
         path = f"{API}/rooms/{quote(room, safe='')}/messages"
@@ -161,11 +166,19 @@ async def _timeline(
     if timeline.get("limited") is not True or (since is None and not room.enabled):
         return events
     older: list[object] = []
-    for _ in range(MAX_PAGES):
-        if not isinstance(start, str) or not start:
-            break
+    pages = 0
+    while isinstance(start, str) and start:
+        if pages == MAX_PAGES:
+            # Too far behind to keep every message. Deletions are still read to the end, because
+            # the cursor moves past this gap.
+            log_event(LOGGER, logging.WARNING, "bridge_history_cut_short")
+        elif pages == MAX_PAGES + MAX_REDACTION_PAGES:
+            raise BridgeUnavailable("A room's history did not end")
         previous = start
-        chunk, start = await reader.history(room_id, previous, since)
+        chunk, start = await reader.history(
+            room_id, previous, since, deletions_only=pages >= MAX_PAGES
+        )
+        pages += 1
         older += chunk
         # A page can be empty and still lead further back. Only a repeated token cannot.
         if start == previous:
@@ -173,8 +186,6 @@ async def _timeline(
         stamp = mapping(chunk[-1] if chunk else None).get("origin_server_ts")
         if since is None and type(stamp) is int and stamp < room.since_ms:
             break
-    else:
-        log_event(LOGGER, logging.WARNING, "bridge_history_cut_short")
     return older[::-1] + events
 
 
@@ -190,7 +201,7 @@ async def sync_once(reader: MatrixReader, store: MatrixStore) -> None:
         parsed: list[Event] = [
             event
             for value in await _timeline(reader, room_id, room, content, since)
-            if (event := parse(value, store.own)) is not None
+            if (event := parse(value, store.own, store.bots)) is not None
         ]
         if not parsed:
             continue
@@ -221,8 +232,8 @@ async def follow_rooms(reader: MatrixReader, store: MatrixStore) -> None:
         await reader.close()
 
 
-def own_users(value: str) -> Set[str]:
+def user_ids(value: str) -> Set[str]:
     users = {user.strip() for user in value.split(",") if user.strip()}
     if not users or any(identifier(user, USER_ID) is None for user in users):
-        raise ValueError("List your own Matrix user IDs, separated by commas")
+        raise ValueError("List Matrix user IDs, separated by commas")
     return users

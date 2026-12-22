@@ -6,6 +6,7 @@ services:
       RELANCE_MATRIX_BRIDGE: "true"
       RELANCE_MATRIX_ORIGIN: ${RELANCE_MATRIX_ORIGIN:?set the homeserver origin}
       RELANCE_MATRIX_SELF: ${RELANCE_MATRIX_SELF:?list your own Matrix user IDs}
+      RELANCE_MATRIX_BOTS: ${RELANCE_MATRIX_BOTS:?list the bridge bot user IDs}
       RELANCE_MATRIX_TOKEN_FILE: /run/relance/matrix-token
     volumes:
       - ${RELANCE_MATRIX_TOKEN_PATH:?provide the access token file}:/run/relance/matrix-token:ro,Z

@@ -1,6 +1,7 @@
 """The Matrix bridge adapter on PostgreSQL, with the grants the ingest and web roles really get."""
 
 import asyncio
+import hashlib
 import logging
 import os
 import secrets
@@ -22,12 +23,13 @@ from psycopg.conninfo import make_conninfo
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
+from relance.ingest import matrix
 from relance.ingest.matrix import MatrixReader, sync_once
 from relance.ingest.matrix_store import BATCH, MatrixStore
 from relance.ingest.store import IngestStore
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
-from scripts.matrix_simulator import DANA, ORIGIN, OWNER_USER, ROBIN, Homeserver
+from scripts.matrix_simulator import BOT, DANA, ORIGIN, OWNER_USER, ROBIN, Homeserver
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
 HOST = "relance.example.test"
@@ -57,7 +59,7 @@ class Deployment:
                     for role, login in ROLES.items():
                         grant = grant.replace(role, login)
                     admin.execute(grant.encode())
-        self.store = MatrixStore(urls["relance_ingest"], self.protector, OWNER, {OWNER_USER})
+        self.store = MatrixStore(urls["relance_ingest"], self.protector, OWNER, {OWNER_USER}, {BOT})
         self.web = IngestStore(urls["relance_web"], self.protector, OWNER)
         self.sessions = Sessions(
             urls["relance_web"], PasswordHasher().hash(secrets.token_urlsafe(32))
@@ -344,3 +346,49 @@ def test_web_route_and_export_import(deployment: Deployment) -> None:
     assert "Bridged room, untested against the live service. The bridge adapter is off" in page
     assert f"/conversations/{conversation}/import" not in page
     assert on.get(f"/conversations/{conversation}/import").status_code == 404
+
+
+def test_a_disappearing_message_is_kept_and_a_real_deletion_is_not(
+    deployment: Deployment,
+) -> None:
+    server, now = deployment.server, now_ms()
+    conversation = deployment.enable()
+    timed = server.message(ROOM, DANA, "timed", now)
+    forged = server.message(ROOM, DANA, "forged", now + 1)
+    deployment.read()
+    server.redact(ROOM, timed, now + 2, sender=BOT, reason="Message disappeared")
+    server.redact(ROOM, forged, now + 3, reason="Message disappeared")
+    deployment.read()
+    assert deployment.texts(conversation) == ["timed", None]
+    # Delete for everyone still reaches a message whose timer had already run out.
+    server.redact(ROOM, timed, now + 4)
+    deployment.read()
+    assert deployment.texts(conversation) == [None, None]
+
+
+def test_a_deletion_behind_the_message_limit_still_erases(
+    deployment: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(matrix, "MAX_PAGES", 2)
+    server, now = deployment.server, now_ms()
+    server.timeline_limit = server.page_size = 2
+    conversation = deployment.enable()
+    first = server.message(ROOM, DANA, "deleted later", now)
+    deployment.read()
+    server.redact(ROOM, first, now + 1)
+    for index in range(8):
+        server.message(ROOM, DANA, f"line {index}", now + 2 + index)
+    deployment.read()
+    assert deployment.texts(conversation) == [None] + [f"line {index}" for index in range(2, 8)]
+
+
+def test_a_bridge_user_is_not_recoverable_from_the_stored_identity(
+    deployment: Deployment,
+) -> None:
+    user = "@whatsapp_12025550147:example.test"
+    deployment.enable()
+    deployment.server.message(ROOM, user, "hello", now_ms())
+    deployment.read()
+    [(value,)] = deployment.rows("SELECT value FROM ingest.identities WHERE kind = 'wa_jid'")
+    assert value == deployment.protector.digest("bridge_user", user)
+    assert value != hashlib.sha256(user.encode()).hexdigest()

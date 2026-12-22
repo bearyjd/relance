@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,10 @@ from relance.ingest.store import IngestStore
 from relance.web import browser
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
-from scripts.matrix_simulator import DANA, ORIGIN, OWNER_USER, Homeserver
+from scripts.matrix_simulator import BOT, DANA, ORIGIN, OWNER_USER, Homeserver
 
 OWN = {OWNER_USER}
+BOTS = {BOT}
 ROOM = "!enabled:example.test"
 
 
@@ -57,14 +59,16 @@ def event(content: dict[str, Any], **fields: Any) -> dict[str, Any]:
     ],
 )
 def test_message_content(content: dict[str, Any], kind: str, body: str) -> None:
-    found = parse(event(content), OWN)
+    found = parse(event(content), OWN, BOTS)
     assert isinstance(found, Message) and (found.kind, found.body) == (kind, body)
 
 
 def test_other_event_shapes() -> None:
     text = {"msgtype": "m.text", "body": "hello", "m.mentions": {"user_ids": [OWNER_USER]}}
-    assert parse(event(text), OWN) == Message("$one", DANA, 1000, "text", "hello", mentions_me=True)
-    assert parse(event({}, type="m.sticker"), OWN) == Message(
+    assert parse(event(text), OWN, BOTS) == Message(
+        "$one", DANA, 1000, "text", "hello", mentions_me=True
+    )
+    assert parse(event({}, type="m.sticker"), OWN, BOTS) == Message(
         "$one", DANA, 1000, "sticker", "[sticker]"
     )
     edit = {
@@ -73,11 +77,13 @@ def test_other_event_shapes() -> None:
         "m.new_content": {"msgtype": "m.text", "body": "new"},
         "m.relates_to": {"rel_type": "m.replace", "event_id": "$zero"},
     }
-    assert parse(event(edit), OWN) == Edit("$one", DANA, 1000, "$zero", "text", "new")
-    assert parse(event({"redacts": "$zero"}, type="m.room.redaction"), OWN) == Redaction("$zero")
-    assert parse({"type": "m.room.redaction", "redacts": "$zero"}, OWN) == Redaction("$zero")
+    assert parse(event(edit), OWN, BOTS) == Edit("$one", DANA, 1000, "$zero", "text", "new")
+    assert parse(event({"redacts": "$zero"}, type="m.room.redaction"), OWN, BOTS) == Redaction(
+        "$zero"
+    )
+    assert parse({"type": "m.room.redaction", "redacts": "$zero"}, OWN, BOTS) == Redaction("$zero")
     emptied = event({}, unsigned={"redacted_because": {}})
-    assert parse(emptied, OWN) == Redaction("$one")
+    assert parse(emptied, OWN, BOTS) == Redaction("$one")
 
 
 @pytest.mark.parametrize(
@@ -99,7 +105,7 @@ def test_other_event_shapes() -> None:
     ],
 )
 def test_ignored_events(value: object) -> None:
-    assert parse(value, OWN) is None
+    assert parse(value, OWN, BOTS) is None
 
 
 def test_origin_and_own_user_settings() -> None:
@@ -118,10 +124,10 @@ def test_origin_and_own_user_settings() -> None:
             matrix.checked_origin(origin)
     with pytest.raises(ValueError):
         matrix.MatrixReader(ORIGIN, "")
-    assert matrix.own_users(f" {OWNER_USER}, {DANA} ,") == {OWNER_USER, DANA}
+    assert matrix.user_ids(f" {OWNER_USER}, {DANA} ,") == {OWNER_USER, DANA}
     for value in ("", "owner", f"{OWNER_USER},nobody"):
         with pytest.raises(ValueError):
-            matrix.own_users(value)
+            matrix.user_ids(value)
 
 
 def answering(response: httpx2.Response) -> matrix.MatrixReader:
@@ -158,6 +164,7 @@ def test_large_answers_and_names(monkeypatch: pytest.MonkeyPatch) -> None:
 class FakeStore(MatrixStore):
     def __init__(self, enabled: bool, since: str | None, since_ms: int = 0) -> None:
         self.own = frozenset(OWN)
+        self.bots = frozenset(BOTS)
         self.since = since
         self.room = Room(uuid4(), enabled, since_ms)
         self.applied: list[Any] = []
@@ -272,6 +279,7 @@ def test_the_flag_starts_the_adapter_with_ingest(
     monkeypatch.setenv("RELANCE_MATRIX_ORIGIN", ORIGIN)
     monkeypatch.setenv("RELANCE_MATRIX_TOKEN_FILE", str(token))
     monkeypatch.setenv("RELANCE_MATRIX_SELF", OWNER_USER)
+    monkeypatch.setenv("RELANCE_MATRIX_BOTS", BOT)
     bridge = ingest_app.bridge_from_env("unused", FieldProtector(bytes(32)), uuid4())
     assert bridge is not None
     with TestClient(ingest_app.create_app(MagicMock(spec=IngestStore), "read", bridge=bridge)):
@@ -328,7 +336,7 @@ class Database:
 
 
 def store_on(database: Database, monkeypatch: pytest.MonkeyPatch) -> MatrixStore:
-    store = MatrixStore("unused", FieldProtector(bytes(32)), uuid4(), OWN)
+    store = MatrixStore("unused", FieldProtector(bytes(32)), uuid4(), OWN, BOTS)
     monkeypatch.setattr(store, "_connect", lambda: database)
     monkeypatch.setattr(matrix_store, "append_event", MagicMock())
     return store
@@ -384,7 +392,7 @@ def test_writes_follow_consent_and_authorship(monkeypatch: pytest.MonkeyPatch) -
         "sent_ts_ms": 1000,
         "kind": "text",
         "erased_at": None,
-        "value": author_value(DANA),
+        "value": author_value(FieldProtector(bytes(32)), DANA),
     }
     database = Database(
         room=configured(),
@@ -509,6 +517,7 @@ def deployed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None) 
         "RELANCE_MATRIX_ORIGIN": ORIGIN,
         "RELANCE_MATRIX_TOKEN_FILE": str(secret),
         "RELANCE_MATRIX_SELF": OWNER_USER,
+        "RELANCE_MATRIX_BOTS": BOT,
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("RELANCE_LABELLING", raising=False)
@@ -559,3 +568,64 @@ def test_a_bridged_room_is_validated(room: str, kind: Any, title: str) -> None:
     transaction.execute.return_value.fetchone.return_value = None
     with pytest.raises(ValueError, match="conflicts"):
         store.enable_bridged(ROOM, "direct", "t", knowledge=False, transaction=transaction)
+
+
+@pytest.mark.parametrize(
+    "sender,reason,kept",
+    [
+        (BOT, "Message disappeared", True),
+        (DANA, "Message disappeared", False),
+        (BOT, "", False),
+        (BOT, None, False),
+    ],
+)
+def test_only_the_bots_timer_redaction_is_ignored(
+    sender: str, reason: str | None, kept: bool
+) -> None:
+    redaction = event(
+        {"redacts": "$zero", "reason": reason}, type="m.room.redaction", sender=sender
+    )
+    assert parse(redaction, OWN, BOTS) == (None if kept else Redaction("$zero"))
+    redacted = event({}, type="m.sticker", unsigned={"redacted_because": redaction})
+    assert parse(redacted, OWN, BOTS) == (None if kept else Redaction("$one"))
+
+
+def test_deletions_are_read_past_the_message_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(matrix, "MAX_PAGES", 2)
+    server = filled(1)
+    store = FakeStore(True, "s1")
+    server.redact(ROOM, "$event1", 2000)
+    for index in range(8):
+        server.message(ROOM, DANA, f"later {index}", 3000 + index)
+    read(server, store)
+    assert store.applied[0] == Redaction("$event1")
+    assert [item.body for item in store.applied[1:]] == [f"later {index}" for index in range(2, 8)]
+    assert "bridge_history_cut_short" in [record.getMessage() for record in caplog.records]
+    assert store.since == "s10"
+
+
+def test_history_that_never_ends_does_not_move_the_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(matrix, "MAX_PAGES", 1)
+    monkeypatch.setattr(matrix, "MAX_REDACTION_PAGES", 2)
+    pages = iter(range(100))
+    monkeypatch.setattr(
+        matrix.MatrixReader,
+        "history",
+        AsyncMock(side_effect=lambda *a, **k: ([], f"t{next(pages)}")),
+    )
+    store = FakeStore(True, "s0")
+    with pytest.raises(matrix.BridgeUnavailable):
+        read(filled(6), store)
+    assert store.since == "s0" and store.applied == []
+
+
+def test_a_bridge_user_digest_needs_the_field_key() -> None:
+    first, second = FieldProtector(bytes(32)), FieldProtector(bytes(range(32)))
+    user = "@whatsapp_12025550147:example.test"
+    assert author_value(first, user) == author_value(FieldProtector(bytes(32)), user)
+    assert author_value(first, user) != author_value(second, user)
+    assert author_value(first, user) != hashlib.sha256(user.encode()).hexdigest()

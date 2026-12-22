@@ -1,6 +1,5 @@
 """Default-deny storage for bridged rooms, under the same locks as Signal ingest."""
 
-import hashlib
 from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import timedelta
@@ -26,9 +25,9 @@ class Room:
     since_ms: int  # nothing written before the conversation was last enabled is stored
 
 
-def author_value(sender: str) -> str:
-    """A bridge user ID holds a phone number, so only its digest is stored."""
-    return hashlib.sha256(sender.encode()).hexdigest()
+def author_value(protector: FieldProtector, sender: str) -> str:
+    """A bridge user ID holds a phone number, so only a keyed digest of it is stored."""
+    return protector.digest("bridge_user", sender)
 
 
 def _room(row: DictRow) -> Room:
@@ -39,10 +38,16 @@ def _room(row: DictRow) -> Room:
 
 class MatrixStore(IngestStore):
     def __init__(
-        self, database_url: str, protector: FieldProtector, owner: UUID, own: Set[str]
+        self,
+        database_url: str,
+        protector: FieldProtector,
+        owner: UUID,
+        own: Set[str],
+        bots: Set[str],
     ) -> None:
         super().__init__(database_url, protector, owner)
         self.own = frozenset(own)
+        self.bots = frozenset(bots)
 
     def cursor(self) -> str | None:
         with self._connect() as connection:
@@ -86,7 +91,7 @@ class MatrixStore(IngestStore):
                 if connection.execute(
                     "SELECT 1 FROM ingest.identities "
                     "WHERE channel = 'whatsapp' AND kind = 'wa_jid' AND value = %s",
-                    (author_value(sender),),
+                    (author_value(self._protector, sender),),
                 ).fetchone()
                 is None
             )
@@ -180,7 +185,7 @@ class MatrixStore(IngestStore):
         if message["from_me"]:
             written_by_sender = event.sender in self.own
         else:
-            written_by_sender = message["value"] == author_value(event.sender)
+            written_by_sender = message["value"] == author_value(self._protector, event.sender)
         if written_by_sender and self._replace_body(
             connection, conversation, message["id"], event.stamp, event.body
         ):
@@ -189,7 +194,7 @@ class MatrixStore(IngestStore):
     def _identity(
         self, connection: psycopg.Connection[DictRow], sender: str, name: str | None
     ) -> UUID:
-        value = author_value(sender)
+        value = author_value(self._protector, sender)
         row = connection.execute(
             "UPDATE ingest.identities SET last_seen = now() "
             "WHERE channel = 'whatsapp' AND kind = 'wa_jid' AND value = %s RETURNING id",

@@ -13,6 +13,9 @@ MAX_TS = 253402300799999
 MAX_ID = 255
 EVENT_ID = re.compile(r"\$[!-~]+\Z")
 USER_ID = re.compile(r"@[!-9;-~]*:[!-~]+\Z")
+# The reason mautrix bridges give when their bot redacts a message whose timer ran out. Read from
+# the source of mautrix/go (bridgev2), not observed on a live bridge.
+TIMER_REASON = "Message disappeared"
 # The quote that older clients put above a reply. It may repeat a message that was since deleted.
 REPLY_FALLBACK = re.compile(r"> (\* )?<@")
 
@@ -86,16 +89,26 @@ def _content(content: Json) -> tuple[MessageKind, str] | None:
     return None
 
 
-def parse(value: object, own: Set[str]) -> Event | None:
-    """Read one timeline event. `own` holds the Matrix user IDs that are the owner."""
+def _timer(redaction: Json, bots: Set[str]) -> bool:
+    """Disappearing messages are kept (invariant 5). Only a bridge bot can say a timer ran out."""
+    sender = identifier(redaction.get("sender"), USER_ID)
+    return sender in bots and mapping(redaction.get("content")).get("reason") == TIMER_REASON
+
+
+def parse(value: object, own: Set[str], bots: Set[str]) -> Event | None:
+    """Read one timeline event. `own` holds the owner's Matrix user IDs, `bots` the bridge's."""
     event = mapping(value)
     event_id = identifier(event.get("event_id"), EVENT_ID)
     content = mapping(event.get("content"))
-    # A redacted event arrives emptied. Whatever was stored for it has to go.
-    if mapping(event.get("unsigned")).get("redacted_because") is not None:
-        return None if event_id is None else Redaction(event_id)
+    # A redacted event arrives emptied. Unless a timer did it, whatever was stored has to go.
+    because = mapping(event.get("unsigned")).get("redacted_because")
+    if because is not None:
+        timer = _timer(mapping(because), bots)
+        return None if event_id is None or timer else Redaction(event_id)
     kind = event.get("type")
     if kind == "m.room.redaction":
+        if _timer(event, bots):
+            return None
         target = identifier(content.get("redacts", event.get("redacts")), EVENT_ID)
         return None if target is None else Redaction(target)
     sender = identifier(event.get("sender"), USER_ID)
