@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
+from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
 
 ROOT = Path("/run/relance")
@@ -185,7 +186,11 @@ def check_binding(url: str, *, field_key: bool = True) -> None:
     else:
         mode, owner = deployment()
         expected = {"mode": mode, "owner": owner}
-    engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"), hide_parameters=True)
+    engine = create_engine(
+        make_url(url).set(drivername="postgresql+psycopg"),
+        hide_parameters=True,
+        connect_args=dict(LIMITS),
+    )
     try:
         with engine.connect() as connection:
             saved = connection.exec_driver_sql("SELECT value FROM core.compose_deployment").scalar()

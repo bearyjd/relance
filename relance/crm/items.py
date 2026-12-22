@@ -12,6 +12,8 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
+from relance.db.limits import LIMITS
+
 Status = Literal["open", "snoozed", "done", "dismissed"]
 Actor = Literal["user", "pipeline", "system"]
 Resolution = Literal["user", "auto", "withdrawn", "aged_out"]
@@ -175,12 +177,7 @@ class ItemStore:
         context = (
             nullcontext(transaction)
             if transaction is not None
-            else psycopg.connect(
-                self._url,
-                row_factory=dict_row,
-                connect_timeout=3,
-                options="-c statement_timeout=5000",
-            )
+            else psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         )
         with context as connection:
             if expected_sources is not None:
@@ -225,9 +222,7 @@ class ItemStore:
         if now.utcoffset() is None or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("Scheduled transitions need an aware time and a bounded batch")
         cutoff = now - FYI_LIFETIME if action == Action.AGED_OUT else now
-        with psycopg.connect(
-            self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
+        with psycopg.connect(self._url, row_factory=dict_row, **LIMITS) as connection:
             rows = connection.execute(DUE[action], (cutoff, limit)).fetchall()
             for row in rows:
                 item = row.pop("id")

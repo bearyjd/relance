@@ -10,6 +10,8 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
+from relance.db.limits import LIMITS
+
 Status = Literal["pending", "approved", "rejected", "expired", "retracted"]
 MAX_SUBJECT = 200
 MAX_BODY = 4000
@@ -90,12 +92,7 @@ class CandidateStore:
         context = (
             nullcontext(transaction)
             if transaction is not None
-            else psycopg.connect(
-                self._url,
-                row_factory=dict_row,
-                connect_timeout=3,
-                options="-c statement_timeout=5000",
-            )
+            else psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         )
         content = text.normalized() if text is not None else None
         with context as connection, connection.transaction():
@@ -124,9 +121,7 @@ class CandidateStore:
             raise ValueError("Invalid candidate expiry batch size")
         if now is not None and now.utcoffset() is None:
             raise ValueError("Candidate expiry needs an aware time")
-        with psycopg.connect(
-            self._url, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as txn:
+        with psycopg.connect(self._url, **LIMITS) as txn:
             return txn.execute(
                 """
                 WITH due AS (

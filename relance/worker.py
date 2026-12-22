@@ -6,7 +6,7 @@ import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,7 @@ class Worker:
     def __init__(self, jobs: Sequence[Job], *, clock: Callable[[], datetime] = utc_now) -> None:
         self._jobs = tuple(jobs)
         self._clock = clock
+        self._started = clock()
         self.states = {job.name: JobState() for job in self._jobs}
         if len(self.states) != len(self._jobs):
             raise ValueError("Worker job names must be unique")
@@ -75,6 +76,16 @@ class Worker:
             return delay
         state.failures, state.last_success = 0, now
         return 0 if handled >= job.batch else job.every
+
+    def overdue(self) -> set[str]:
+        """Name the jobs without a recent success, including one that hangs without failing."""
+        now = self._clock()
+        return {
+            job.name
+            for job in self._jobs
+            if now - (self.states[job.name].last_success or self._started)
+            > timedelta(seconds=job.every + MAX_RETRY)
+        }
 
     async def _repeat(self, job: Job) -> None:
         while True:
@@ -136,12 +147,17 @@ def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> 
             pending = queue.pending()
         except psycopg.Error:
             raise HTTPException(status_code=503, detail="Worker database unavailable") from None
-        failing = any(state.failures for state in worker.states.values())
+        overdue = worker.overdue()
+        failing = overdue or any(state.failures for state in worker.states.values())
         return {
             "status": "degraded" if failing else "ok",
             "extraction": {"dispatch": EXTRACTION, "pending": pending},
             "jobs": {
-                name: {"failures": state.failures, "last_success": state.last_success}
+                name: {
+                    "failures": state.failures,
+                    "last_success": state.last_success,
+                    "overdue": name in overdue,
+                }
                 for name, state in worker.states.items()
             },
         }

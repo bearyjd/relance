@@ -123,6 +123,8 @@ podman compose exec worker python -c \
 ```
 
 It reports extraction dispatch as `disabled` and counts the messages waiting for it.
+The status is `degraded` while a job is failing or overdue. If a job stays overdue
+with no failures, it is hanging: restart the `worker` service.
 
 ## Signal link alerts
 

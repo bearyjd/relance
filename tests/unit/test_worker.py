@@ -129,6 +129,69 @@ def test_health_reports_disabled_extraction_and_kept_work_in_every_mode(
     assert body["extraction"] == {"dispatch": "disabled", "pending": 7}
 
 
+@pytest.mark.parametrize(
+    "off,expected",
+    [
+        ("RELANCE_CRM_ENABLED", {"crm": False, "knowledge": True}),
+        ("RELANCE_KNOWLEDGE_ENABLED", {"crm": True, "knowledge": False}),
+    ],
+)
+def test_each_consumer_setting_reaches_only_its_own_jobs(
+    off: str, expected: dict[str, bool], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tmp_path / "token"
+    token.write_text("synthetic\n")
+    for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(off, "false")
+    monkeypatch.setenv("DATABASE_URL", "unused")
+    monkeypatch.setenv("RELANCE_INGEST_ORIGIN", "http://ingest:8000")
+    monkeypatch.setenv("RELANCE_INGEST_READ_TOKEN_FILE", str(token))
+    build = MagicMock(return_value=[])
+    monkeypatch.setattr("relance.worker.build_jobs", build)
+    from_env()
+    assert build.call_args.kwargs == expected
+
+
+def test_compose_passes_both_consumer_settings_to_the_worker() -> None:
+    compose = (Path(__file__).parents[2] / "compose.yaml").read_text()
+    service = compose.split("\n  worker:\n")[1].split("\n\n")[0]
+    for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED"):
+        assert f"      {name}: ${{{name}:-true}}\n" in service
+
+
+def test_health_reports_a_job_that_hangs_without_failing() -> None:
+    now = NOW
+    queue = MagicMock()
+    queue.pending.return_value = 0
+    hangs = False
+
+    async def run(_: datetime) -> int:
+        if hangs:
+            await asyncio.Event().wait()
+        return 0
+
+    job = Job("fixture", 60, run)
+    worker = Worker([job], clock=lambda: now)
+    limit = timedelta(seconds=60 + MAX_RETRY)
+
+    # A job that has never succeeded counts from the worker's start.
+    now = NOW + limit
+    assert worker.overdue() == set()
+    now += timedelta(microseconds=1)
+    assert worker.overdue() == {"fixture"}
+    asyncio.run(worker.step(job))
+    assert worker.overdue() == set()
+
+    hangs = True
+    with TestClient(create_app(worker, queue, AsyncMock())) as client:
+        assert client.get("/healthz").json()["status"] == "ok"
+        now += limit + timedelta(microseconds=1)
+        body = client.get("/healthz").json()
+    assert body["status"] == "degraded"
+    assert body["jobs"]["fixture"]["overdue"] and body["jobs"]["fixture"]["failures"] == 0
+
+
 def test_health_shows_failing_jobs_and_fails_without_a_database_or_runner() -> None:
     queue, ingest = MagicMock(), AsyncMock()
     queue.pending.return_value = 0

@@ -8,6 +8,7 @@ from argon2 import PasswordHasher
 from sqlalchemy.engine import Connection
 
 from relance import deploy
+from relance.db.limits import LIMITS
 
 
 def test_initialize_persists_separate_secrets(
@@ -132,7 +133,8 @@ def test_runtime_rejects_unmatched_binding(monkeypatch: pytest.MonkeyPatch) -> N
     expected = {"mode": "simulator"}
     monkeypatch.setattr(deploy, "deployment_binding", lambda: expected)
     engine = MagicMock()
-    monkeypatch.setattr(deploy, "create_engine", Mock(return_value=engine))
+    create = Mock(return_value=engine)
+    monkeypatch.setattr(deploy, "create_engine", create)
     connection = engine.connect.return_value.__enter__.return_value
     binding = connection.exec_driver_sql.return_value.scalar
     binding.return_value = {"mode": "live"}
@@ -140,6 +142,7 @@ def test_runtime_rejects_unmatched_binding(monkeypatch: pytest.MonkeyPatch) -> N
         deploy.check_binding("postgresql://postgres/relance")
     binding.return_value = expected
     deploy.check_binding("postgresql://postgres/relance")
+    assert create.call_args.kwargs["connect_args"] == LIMITS
     assert engine.dispose.call_count == 2
 
 

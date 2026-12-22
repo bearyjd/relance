@@ -95,7 +95,8 @@ their consumer is off.
 Extraction dispatch is disabled in every deployment mode, with no setting to enable it. Collected
 work stays in `core.extraction_pending`. The worker's `/healthz`, reachable only on the internal
 database network, reports the disabled dispatch, the pending count and each job's failures and last
-success. The worker's database role cannot insert items, candidates or notes, and the process holds
+success. Its status is `degraded` while a job is failing, or when a job has had no success for its
+interval plus 5 minutes, which also covers one that hangs. The worker's database role cannot insert items, candidates or notes, and the process holds
 only its database password and the ingest read token.
 
 ## Q1. Signal access

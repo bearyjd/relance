@@ -20,9 +20,12 @@ from sqlalchemy.engine import make_url
 from relance.crm import items as items_module
 from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
+from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
+from relance.extraction.queue import ExtractionQueue
 from relance.extraction.reader import IngestReader
+from relance.extraction.redactions import DerivedRedactions, SourceEvent
 from relance.ingest.app import create_app
 from relance.ingest.store import IngestStore
 from relance.knowledge import candidates as knowledge
@@ -145,6 +148,37 @@ def stack() -> Iterator[Stack]:
         finally:
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def test_every_worker_connection_bounds_a_vanished_database(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sender, scope = stack.conversation()
+    erased = say(stack, sender, 0, "Erased fixture")
+    settings: list[dict[str, str]] = []
+    connect = psycopg.connect
+
+    def record(url: str, **options: Any) -> Any:
+        connection = connect(url, **options)
+        if url == stack.worker:
+            settings.append(connection.info.get_parameters())
+        return connection
+
+    monkeypatch.setattr(psycopg, "connect", record)
+    assert set(stack.run(datetime.now(UTC))) == {
+        "collect",
+        "wake_items",
+        "age_out_items",
+        "expire_candidates",
+    }
+    assert ExtractionQueue(stack.worker).pending() == 1
+    DerivedRedactions(stack.worker).apply(SourceEvent("message.erased", scope, erased))
+    # Two for collection, one for each transition, one for health and one for a redaction.
+    assert len(settings) == 7
+    for used in settings:
+        assert {name: used.get(name) for name in LIMITS} == {
+            name: str(value) for name, value in LIMITS.items()
+        }
 
 
 def say(stack: Stack, sender: str, offset: int, text: str) -> UUID:
