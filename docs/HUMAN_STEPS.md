@@ -27,7 +27,7 @@ Mount the verifier at the path in `RELANCE_WEB_PASSWORD_FILE`. Set
 configured UI runs with one worker. For a host-side process, use:
 
 ```sh
-uv run uvicorn relance.web.browser:from_env --factory --host 127.0.0.1 --workers 1 --no-access-log
+uv run python -m relance.serve web relance.web.browser:from_env 127.0.0.1
 ```
 
 Serve that loopback port over HTTPS with Tailscale Serve and restrict access to
@@ -144,7 +144,27 @@ top, since a renamed file is found by it when its source is deleted. Do not put 
 files there: a file the service cannot read keeps removals retrying.
 
 Check it like the worker, with `vault` as the service name. `pending` counts notes waiting for consent
-or for a retry. While `retrying` is above zero, look for `Vault delivery` in the service's log.
+or for a retry. While `retrying` is above zero, look for `vault_delivery_failed` in the service's log.
+
+## Logs, health and metrics
+
+Each service writes one JSON object per line: a fixed event name, and for a failure the error class
+and the line of Relance code that raised it (`at`). Error messages are never written, because they
+can quote a message, a name or a number. To learn why a service did not start, read the code at
+`at`. A record from a library shows as `external_log`, with its logger. PostgreSQL's log keeps only
+fatal errors and its own operating notices, without details or statements. signal-cli writes its own
+logs, which Relance does not filter: treat them as private.
+
+The ingest, gateway, worker, relay and vault services answer `/metrics` with counts and states, on
+their internal networks only. Read one with:
+
+```sh
+podman compose exec -T worker python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())"
+```
+
+The gateway's `/healthz` shows the link as `up`, `down` or `unknown` (nothing is asking to receive).
+Settings lists the conversations with queued or failed extraction work.
 
 ## Label your evaluation set
 
@@ -186,8 +206,7 @@ text in the file by hand removes that segment at the next check.
 Keep one JSON object per line. A line that is not one cannot be traced to its
 messages, so it is never checked or removed, even if it holds text you have since
 deleted. The other lines are still checked, but `/label` answers "Relance storage
-unavailable", saving is refused and the web log repeats "Could not re-check the
-labelled set". Repair or delete the line.
+unavailable", saving is refused and the web log repeats `label_recheck_failed`. Repair or delete the line.
 
 Disabling a conversation does not remove segments you already labelled. Starting
 the page against a different or restored database removes segments it cannot

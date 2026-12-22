@@ -14,15 +14,18 @@ from uuid import UUID
 
 from anyio import create_task_group, move_on_after
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
 from relance.json_wire import decode_wire
+from relance.logs import log_event
+from relance.metrics import Sample, exposition
 
 from .link_health import PING, LinkHealth, publish
 from .signal import (
+    LINK_STATES,
     MAX_TEXT,
     NOT_SENT,
     TIMEOUT,
@@ -147,9 +150,22 @@ def create_app(
     def hold(frame: bytes) -> None:
         if len(self_held) == MAX_HELD:
             self_held.popleft()
-            logger.warning("A Note to Self message was dropped: the relay is not reading them")
+            log_event(logger, logging.WARNING, "self_message_dropped")
         self_held.append(frame)
         self_wake.set()
+
+    # States only, so neither route takes a token. Neither is published outside the stack.
+    @app.get("/healthz")
+    async def health() -> dict[str, str]:
+        state = adapter.link
+        return {"status": "ok" if state == "up" else "degraded", "link": state}
+
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        state = adapter.link
+        return exposition(
+            Sample("signal_link", name == state, {"state": name}) for name in LINK_STATES
+        )
 
     @app.post("/self-message")
     async def send_self(request: Request) -> dict[str, int]:
@@ -217,7 +233,8 @@ def create_app(
                         yield frame
                     else:
                         hold(frame)
-        except (SignalUnavailable, TimeoutError):
+        except (SignalUnavailable, TimeoutError) as error:
+            log_event(logger, logging.INFO, "signal_stream_ended", error=type(error))
             if link_health is not None:
                 await link_health.unavailable()
             return

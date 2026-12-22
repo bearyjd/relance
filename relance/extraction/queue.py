@@ -26,6 +26,15 @@ class IngestEvent:
     created_at: datetime
 
 
+@dataclass(frozen=True)
+class Backlog:
+    """One conversation's waiting work, counted without reading what it is."""
+
+    conversation_id: UUID
+    messages: int
+    failed: int  # Messages a provider attempt has failed for; they wait for a retry.
+
+
 class ExtractionQueue:
     def __init__(self, url: str) -> None:
         self._url = url
@@ -47,6 +56,14 @@ class ExtractionQueue:
             if row is None:
                 raise RuntimeError("Could not count pending extraction work")
             return int(row[0])
+
+    def backlog(self) -> list[Backlog]:
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            rows = connection.execute(
+                "SELECT conversation_id, count(*), count(*) FILTER (WHERE attempts > 0) "
+                "FROM core.extraction_pending GROUP BY conversation_id"
+            ).fetchall()
+        return [Backlog(row[0], row[1], row[2]) for row in rows]
 
     def consume(self, after: int, page: list[IngestEvent]) -> bool:
         """Commit a page only if it still follows the durable ingest cursor."""

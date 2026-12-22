@@ -84,6 +84,15 @@ class IngestStore:
             return False
         return True
 
+    def last_event_age(self) -> float | None:
+        """Seconds since ingest last recorded a change, or None before the first one."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT GREATEST(0, extract(epoch FROM clock_timestamp() - created_at))::float8 "
+                "AS age FROM ingest.events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        return None if row is None else float(row["age"])
+
     async def writer_ready(self) -> bool:
         try:
             async with asyncio.timeout(4):

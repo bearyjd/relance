@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
+from relance.logs import configure
 
 ROOT = Path("/run/relance")
 UID = 10001
@@ -111,6 +112,8 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
     "GRANT SELECT ON ingest.messages TO relance_web",
     "GRANT USAGE ON SCHEMA crm TO relance_web",
+    # Settings counts the waiting extraction work of each conversation, and reads nothing else.
+    "GRANT SELECT (conversation_id, attempts) ON core.extraction_pending TO relance_web",
     "GRANT SELECT ON crm.items, crm.item_sources, crm.item_source_privacy TO relance_web",
     "GRANT UPDATE (status, snoozed_until, resolution, dismiss_reason, closed_at, updated_at) "
     "ON crm.items TO relance_web",
@@ -332,22 +335,14 @@ def main(service: str) -> None:
         [
             sys.executable,
             "-m",
-            "uvicorn",
+            "relance.serve",
+            service,
             APPS[service],
-            "--factory",
-            "--lifespan",
-            "on",
-            "--host",
             os.environ["RELANCE_BIND_HOST"],
-            "--port",
-            "8000",
-            "--no-access-log",
-            "--no-server-header",
-            "--timeout-graceful-shutdown",
-            "5",
         ],
     )
 
 
 if __name__ == "__main__":
+    configure(sys.argv[1])
     main(sys.argv[1])
