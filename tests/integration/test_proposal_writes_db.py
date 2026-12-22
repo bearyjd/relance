@@ -1,0 +1,715 @@
+import asyncio
+import os
+import secrets
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx2
+import psycopg
+import pytest
+from psycopg import sql
+from psycopg.rows import dict_row
+from sqlalchemy.engine import make_url
+
+from relance.crm.corrections import CorrectionStore
+from relance.crm.items import Action, ItemStore
+from relance.db.fields import FieldProtector
+from relance.db.migrate import migrate
+from relance.extraction.fake import FakeLLM
+from relance.extraction.leases import Lease, Leases, LostLease
+from relance.extraction.materialize import ProposalWriter, Written
+from relance.extraction.output import InvalidProviderOutput
+from relance.extraction.pipeline import ExtractionPipeline
+from relance.extraction.queue import ExtractionQueue, collect_events
+from relance.extraction.reader import IngestReader
+from relance.extraction.window import OpenReference, Window, build_window
+from relance.ingest.app import create_app
+from relance.ingest.store import IngestStore
+from relance.ingest.versions import StaleSources
+from relance.knowledge.proposals import stage_proposals
+
+OWNER = UUID("00000000-0000-4000-8000-000000000001")
+DERIVED = (
+    "crm.items",
+    "crm.item_sources",
+    "crm.item_dependencies",
+    "crm.item_classification_sources",
+    "crm.item_events",
+    "crm.corrections",
+    "knowledge.candidates",
+    "knowledge.candidate_sources",
+    "knowledge.candidate_dependencies",
+    "knowledge.candidate_offers",
+    "knowledge.candidate_events",
+    "knowledge.notes",
+    "knowledge.sink_deliveries",
+)
+
+
+@pytest.fixture(scope="module")
+def migrated() -> Iterator[str]:
+    """A migrated database that each test copies, because the extraction cursor is global."""
+    name = f"relance_writes_{uuid4().hex}"
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            migrate(database(name))
+            yield name
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def database_url(migrated: str) -> Iterator[str]:
+    name = f"relance_writes_{uuid4().hex}"
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("CREATE DATABASE {} TEMPLATE {}").format(
+                sql.Identifier(name), sql.Identifier(migrated)
+            )
+        )
+        try:
+            yield database(name)
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def database(name: str) -> str:
+    url = make_url(os.environ["DATABASE_URL"]).set(database=name)
+    return url.render_as_string(hide_password=False)
+
+
+def entry(kind: str, who: str, summary: str, *sources: str, **changes: object) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "who": who,
+        "summary": summary,
+        "sources": list(sources),
+        "confidence": 0.9,
+        "directed_at_me": True,
+        "due_date": None,
+        "due_hint": None,
+        "same_as": None,
+        **changes,
+    }
+
+
+def settled(ref: int, *sources: str, outcome: str = "done", confidence: float = 0.9) -> object:
+    return {"ref": ref, "outcome": outcome, "sources": list(sources), "confidence": confidence}
+
+
+def answer(items: object = (), resolutions: object = (), knowledge: object = ()) -> object:
+    return {
+        "items": list(items),  # type: ignore[call-overload]
+        "resolutions": list(resolutions),  # type: ignore[call-overload]
+        "knowledge": list(knowledge),  # type: ignore[call-overload]
+    }
+
+
+@dataclass(frozen=True)
+class Pass:
+    lease: Lease
+    window: Window
+
+
+class Chat:
+    """One synthetic conversation driven through the real ingest, queue and lease code."""
+
+    def __init__(self, url: str, *, group: bool = False, knowledge: bool = True) -> None:
+        self.url = url
+        self.protector = FieldProtector(secrets.token_bytes(32))
+        self.ingest = IngestStore(url, self.protector, OWNER)
+        self.queue = ExtractionQueue(url)
+        self.leases = Leases(url)
+        self.writer = ProposalWriter(url)
+        self.contact, self.stranger = str(uuid4()), str(uuid4())
+        self.group = group
+        self.external = "synthetic-group" if group else self.contact
+        self.knowledge = knowledge
+        self.scope = self.enable()
+        self.clock = int(datetime.now(UTC).timestamp() * 1000) - 600_000
+
+    def enable(self) -> UUID:
+        return self.ingest.enable(
+            self.external,
+            "group" if self.group else "direct",
+            "Synthetic writes",
+            knowledge=self.knowledge,
+        )
+
+    def _payload(self, body: dict[str, object]) -> dict[str, object]:
+        if self.group:
+            body["groupInfo"] = {"groupId": self.external, "type": "DELIVER"}
+        return body
+
+    def _envelope(self, author: str, part: dict[str, object]) -> dict[str, object]:
+        if author != str(OWNER):
+            return {"sourceUuid": author, **part}
+        body = part.get("dataMessage")
+        sent = dict(body) if isinstance(body, dict) else dict(part)
+        if not self.group:
+            sent["destinationUuid"] = self.contact
+        return {"sourceUuid": author, "syncMessage": {"sentMessage": sent}}
+
+    def say(self, author: str, text: str, *, quote: tuple[str, int] | None = None) -> int:
+        self.clock += 1000
+        body = self._payload({"timestamp": self.clock, "message": text})
+        if quote is not None:
+            body["quote"] = {"authorUuid": quote[0], "id": quote[1]}
+        assert self.ingest.ingest(self._envelope(author, {"dataMessage": body})) is not None
+        return self.clock
+
+    def them(self, text: str) -> int:
+        return self.say(self.contact, text)
+
+    def me(self, text: str, *, quote: tuple[str, int] | None = None) -> int:
+        return self.say(str(OWNER), text, quote=quote)
+
+    def edit(self, target: int, text: str) -> None:
+        self.clock += 1000
+        body = self._payload({"timestamp": self.clock, "message": text})
+        envelope = {
+            "sourceUuid": self.contact,
+            "editMessage": {"targetSentTimestamp": target, "dataMessage": body},
+        }
+        assert self.ingest.ingest(envelope) is not None
+
+    def erase(self, target: int) -> None:
+        self.clock += 1000
+        body = self._payload(
+            {
+                "timestamp": self.clock,
+                "remoteDelete": {"targetTimestamp": target, "timestamp": self.clock},
+            }
+        )
+        envelope = {"sourceUuid": self.contact, "dataMessage": body}
+        assert self.ingest.ingest(envelope) is not None
+
+    def message(self, sent: int) -> UUID:
+        return UUID(
+            str(self.rows("SELECT id FROM ingest.messages WHERE sent_ts_ms = %s", sent)[0]["id"])
+        )
+
+    def rows(self, query: str, *values: object) -> list[dict[str, Any]]:
+        with psycopg.connect(self.url, row_factory=dict_row) as connection:
+            return connection.execute(query.encode(), values).fetchall()
+
+    def run(self, query: str, *values: object) -> None:
+        with psycopg.connect(self.url) as connection:
+            connection.execute(query.encode(), values)
+
+    def items(self) -> list[dict[str, Any]]:
+        return self.rows("SELECT * FROM crm.items ORDER BY ref")
+
+    def events(self, ref: int) -> list[tuple[str, str]]:
+        return [
+            (row["actor"], row["event"])
+            for row in self.rows(
+                "SELECT event.actor, event.event FROM crm.item_events event "
+                "JOIN crm.items item ON item.id = event.item_id WHERE item.ref = %s "
+                "ORDER BY event.id",
+                ref,
+            )
+        ]
+
+    def derived(self) -> dict[str, list[str]]:
+        return {
+            table: [row["value"] for row in self.rows(f"SELECT t::text AS value FROM {table} t")]  # noqa: S608
+            for table in DERIVED
+        }
+
+    def pending(self) -> set[UUID]:
+        return {row["message_id"] for row in self.rows("SELECT * FROM core.extraction_pending")}
+
+    def _read(self, call: Callable[[IngestReader], Any]) -> Any:
+        async def respond() -> Any:
+            token = secrets.token_hex(24)
+            transport = httpx2.ASGITransport(app=create_app(self.ingest, token))
+            reader = IngestReader("http://ingest", token, transport=transport)
+            try:
+                return await call(reader)
+            finally:
+                await reader.aclose()
+
+        return asyncio.run(respond())
+
+    def collect(self) -> None:
+        self._read(lambda reader: collect_events(self.queue, reader))
+        self.run(
+            "UPDATE core.extraction_pending SET last_activity_at = now() - interval '1 hour' "
+            "WHERE last_activity_at IS NOT NULL"
+        )
+
+    def prepare(self) -> Pass:
+        self.collect()
+        lease = self.leases.claim(self.scope)
+        assert lease is not None
+        fresh = {job.message_id for job in lease.jobs}
+        snapshot = self._read(lambda reader: reader.snapshot(self.scope, fresh))
+        prompted = [
+            OpenReference(self.scope, row["ref"], row["kind"], row["identity_id"], row["summary"])
+            for row in self.items()
+            if row["status"] in {"open", "snoozed"} and not row["source_redacted"]
+        ]
+        return Pass(lease, build_window(snapshot, fresh, prompted, timezone="UTC"))
+
+    def commit(self, prepared: Pass, output: object, **flags: bool) -> Written:
+        return self.writer.commit(prepared.lease, prepared.window, output, **flags)
+
+    def write(self, output: object) -> Written:
+        return self.commit(self.prepare(), output)
+
+    def extract(self) -> Written:
+        prepared = self.prepare()
+        output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+        return self.commit(prepared, output.model_dump())
+
+    def requeue(self, *sent: int) -> None:
+        """Put acknowledged messages back, as a re-run of their segment."""
+        for value in sent:
+            self.run(
+                "INSERT INTO core.extraction_pending "
+                "(message_id, conversation_id, event_seq, last_activity_at) VALUES (%s, %s, "
+                "(SELECT COALESCE(max(event_seq), 1000000) + 1 FROM core.extraction_pending), "
+                "now() - interval '1 hour')",
+                self.message(value),
+                self.scope,
+            )
+
+
+def test_fake_extraction_commits_derivatives_with_provenance_and_acknowledges_once(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    greeting = chat.them("Good morning")
+    ask = chat.them("Could you send the pretend survey by tomorrow")
+    decision = chat.them("We decided to use the synthetic fixture")
+    prepared = chat.prepare()
+    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+    assert chat.commit(prepared, output.model_dump()) == Written(1, 0, 1)
+
+    [item] = chat.items()
+    assert (item["kind"], item["status"], item["channel"]) == ("ask", "open", "signal")
+    assert item["summary"] == "Could you send the pretend survey by tomorrow"
+    assert item["due_at"] is not None and item["identity_id"] is not None
+    assert chat.events(item["ref"]) == [("pipeline", "extract")]
+    everything = {chat.message(sent) for sent in (greeting, ask, decision)}
+    for table in ("crm.item_sources", "knowledge.candidate_sources"):
+        expected = ask if table.startswith("crm") else decision
+        assert [row["message_id"] for row in chat.rows(f"SELECT * FROM {table}")] == [  # noqa: S608
+            chat.message(expected)
+        ]
+    for table in (
+        "crm.item_dependencies",
+        "crm.item_classification_sources",
+        "knowledge.candidate_dependencies",
+    ):
+        assert {row["message_id"] for row in chat.rows(f"SELECT * FROM {table}")} == everything  # noqa: S608
+    assert chat.pending() == set()
+    # The acknowledged lease cannot be used twice.
+    before = chat.derived()
+    with pytest.raises(LostLease):
+        chat.commit(prepared, output.model_dump())
+    assert chat.derived() == before
+
+    # The recorded revisions are complete enough for owner feedback.
+    with psycopg.connect(database_url, row_factory=dict_row) as connection:
+        assert CorrectionStore(database_url, chat.protector).record(
+            connection, chat.scope, item["ref"], "wrong", "not a task"
+        )
+
+    # Erasing an uncited message still redacts everything the model derived beside it.
+    chat.erase(greeting)
+    chat.collect()
+    assert chat.items()[0]["source_redacted"]
+    assert chat.rows("SELECT status FROM knowledge.candidates") == [{"status": "retracted"}]
+
+
+def test_rerunning_a_segment_adds_nothing_and_never_revives_a_closed_item(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    ask = chat.them("Could you send the pretend survey")
+    note = chat.them("We decided to use the synthetic fixture")
+    assert chat.extract() == Written(1, 0, 1)
+    before = chat.derived()
+    chat.requeue(ask, note)
+    assert chat.extract() == Written(0, 0, 0)
+    assert chat.derived() == before and chat.pending() == set()
+
+    ref = chat.items()[0]["ref"]
+    for action in (Action.NOT_A_TASK, Action.DONE):
+        ItemStore(database_url).apply_owner_action(chat.scope, ref, action)
+        closed = chat.derived()
+        chat.requeue(ask, note)
+        assert chat.extract() == Written(0, 0, 0)
+        # A model may word, classify or cite the same evidence differently on a second pass.
+        chat.requeue(ask, note)
+        reworded = [
+            entry("ask", "p1", "Send over the survey", "m1"),
+            entry("question", "p1", "Where is the survey?", "m1", "m2"),
+        ]
+        assert chat.write(answer(reworded)) == Written(0, 0, 0)
+        assert chat.derived() == closed
+        ItemStore(database_url).apply_owner_action(chat.scope, ref, Action.UNDO)
+
+    # New evidence is not a re-run.
+    ItemStore(database_url).apply_owner_action(chat.scope, ref, Action.WRONG)
+    chat.them("Could you send the pretend survey")
+    assert chat.extract() == Written(1, 0, 0)
+    assert [row["status"] for row in chat.items()] == ["dismissed", "open"]
+
+
+def test_one_message_can_carry_several_obligations(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Please send the survey and book the pretend room")
+    both = [
+        entry("ask", "p1", "Send the survey", "m1"),
+        entry("ask", "p1", "Book the pretend room", "m1"),
+        entry("ask", "p1", " send  the SURVEY ", "m1"),
+    ]
+    assert chat.write(answer(both)) == Written(2, 0, 0)
+    first, second = chat.items()
+    ItemStore(database_url).apply_owner_action(chat.scope, first["ref"], Action.WRONG)
+    chat.requeue(sent)
+    assert chat.write(answer(both)) == Written(0, 0, 0)
+
+    # An explicit reference attaches new evidence. Overlap with other text stays separate.
+    follow = chat.them("The room is for Tuesday. Please also bring the fake badge")
+    output = answer(
+        [
+            entry("ask", "p1", "Book the room for Tuesday", "m2", same_as=1),
+            entry("ask", "p1", "Bring the fake badge", "m1", "m2"),
+        ]
+    )
+    assert chat.write(output) == Written(2, 0, 0)
+    assert [row["summary"] for row in chat.items()] == [
+        "Send the survey",
+        "Book the pretend room",
+        "Bring the fake badge",
+    ]
+    assert chat.events(second["ref"]) == [("pipeline", "extract"), ("pipeline", "merge_sources")]
+    assert {
+        row["message_id"]
+        for row in chat.rows("SELECT * FROM crm.item_sources WHERE item_id = %s", second["id"])
+    } == {chat.message(sent), chat.message(follow)}
+
+
+def test_an_edit_updates_the_open_item_it_produced(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the pretend survey by tomorrow")
+    assert chat.extract() == Written(1, 0, 0)
+    ref = chat.items()[0]["ref"]
+    chat.edit(sent, "Could you send the pretend invoice")
+    assert chat.extract() == Written(1, 0, 0)
+    [item] = chat.items()
+    assert (item["ref"], item["summary"]) == (ref, "Could you send the pretend invoice")
+    assert item["due_at"] is None and item["due_hint"] is None
+    assert chat.events(ref) == [("pipeline", "extract"), ("pipeline", "refresh")]
+    before = chat.derived()
+    chat.requeue(sent)
+    assert chat.extract() == Written(0, 0, 0)
+    assert chat.derived() == before
+
+
+def toggle_conversation(chat: Chat, _: Pass, __: int) -> None:
+    assert chat.ingest.disable(chat.scope)
+    assert chat.enable() == chat.scope
+
+
+def toggle_knowledge(chat: Chat, _: Pass, __: int) -> None:
+    assert chat.ingest.set_knowledge(chat.scope, False)
+    assert chat.ingest.set_knowledge(chat.scope, True)
+
+
+def reclaim(chat: Chat, prepared: Pass, _: int) -> None:
+    assert chat.leases.release(prepared.lease)
+    assert chat.leases.claim(chat.scope) is not None
+
+
+def edit_and_collect(chat: Chat, _: Pass, sent: int) -> None:
+    chat.edit(sent, "Could you send the revised survey")
+    chat.collect()
+
+
+def expire(chat: Chat, _: Pass, __: int) -> None:
+    chat.run("UPDATE core.extraction_pending SET lease_until = now() - interval '1 second'")
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (lambda chat, _, sent: chat.edit(sent, "Could you send the new survey"), StaleSources),
+        (edit_and_collect, LostLease),
+        (lambda chat, _, sent: chat.erase(sent), StaleSources),
+        (lambda chat, _, sent: chat.erase(sent - 1000), StaleSources),
+        (lambda chat, _, __: chat.ingest.disable(chat.scope), LostLease),
+        (toggle_conversation, LostLease),
+        (toggle_knowledge, LostLease),
+        (expire, LostLease),
+        (reclaim, LostLease),
+        (lambda chat, prepared, _: chat.leases.defer(prepared.lease), LostLease),
+    ],
+    ids=[
+        "edited",
+        "edit-collected",
+        "erased",
+        "uncited-erased",
+        "disabled",
+        "re-enabled",
+        "knowledge-toggled",
+        "expired",
+        "reclaimed",
+        "deferred",
+    ],
+)
+def test_stale_input_or_a_lost_lease_commits_nothing(
+    database_url: str,
+    change: Callable[[Chat, Pass, int], object],
+    error: type[Exception],
+) -> None:
+    chat = Chat(database_url)
+    chat.them("We decided to use the synthetic fixture")
+    sent = chat.them("Could you send the pretend survey")
+    prepared = chat.prepare()
+    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+    change(chat, prepared, sent)
+    before, queued = chat.derived(), chat.pending()
+    assert queued == {job.message_id for job in prepared.lease.jobs}
+    with pytest.raises(error):
+        chat.commit(prepared, output.model_dump())
+    assert chat.derived() == before and not any(before.values())
+    assert chat.pending() == queued
+
+
+def test_a_snapshot_from_before_a_consent_change_is_refused_under_a_new_lease(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the pretend survey")
+    old = chat.prepare()
+    toggle_conversation(chat, old, 0)
+    lease = chat.leases.claim(chat.scope)
+    assert lease is not None and lease.jobs == old.lease.jobs
+    output = answer([entry("ask", "p1", "Send the survey", "m1")])
+    with pytest.raises(StaleSources, match="settings changed"):
+        chat.writer.commit(lease, old.window, output)
+    assert not any(chat.derived().values())
+
+
+def test_a_late_failure_rolls_back_items_candidates_and_the_acknowledgement(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the pretend survey")
+    chat.them("We decided to use the synthetic fixture")
+    prepared = chat.prepare()
+    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+
+    def fail(*args: Any) -> int:
+        assert stage_proposals(*args) == 1
+        raise RuntimeError("Synthetic failure")
+
+    with monkeypatch.context() as change:
+        change.setattr("relance.extraction.materialize.stage_proposals", fail)
+        with pytest.raises(RuntimeError, match="Synthetic failure"):
+            chat.commit(prepared, output.model_dump())
+    assert not any(chat.derived().values())
+    assert len(chat.pending()) == 2
+    # The lease survives the rollback, so the same result can still be committed.
+    assert chat.commit(prepared, output.model_dump()) == Written(1, 0, 1)
+
+
+def test_an_erasure_waits_for_the_commit_and_then_redacts_it(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the pretend survey")
+    prepared = chat.prepare()
+    output = answer([entry("ask", "p1", "Send the survey", "m1")])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def race(*args: Any) -> int:
+            erasing.append(pool.submit(chat.erase, sent))
+            with pytest.raises(TimeoutError):
+                erasing[0].result(timeout=0.5)
+            return stage_proposals(*args)
+
+        erasing: list[Any] = []
+        monkeypatch.setattr("relance.extraction.materialize.stage_proposals", race)
+        assert chat.commit(prepared, output) == Written(1, 0, 0)
+        erasing[0].result(timeout=5)
+    chat.collect()
+    assert chat.items()[0]["source_redacted"]
+
+
+def test_invalid_output_and_disabled_consumers_write_only_what_is_allowed(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the pretend survey")
+    good = entry("ask", "p1", "Send the survey", "m1")
+    fact = {
+        "kind": "decision",
+        "subject": "Fixture",
+        "text": "Use the fixture",
+        "sources": ["m1"],
+        "confidence": 0.9,
+    }
+    prepared = chat.prepare()
+    for broken in (
+        {"items": [good], "knowledge": [], "resolutions": [], "send": "anything"},
+        answer([{**good, "recipient": "anyone"}]),
+        answer([good, entry("ask", "p1", "Send it", "m9")]),
+        answer([good, entry("ask", "p1", "Send it", "m1", same_as=7)]),
+        answer([good], [settled(7, "m1")]),
+        ["not", "an", "object"],
+    ):
+        with pytest.raises(InvalidProviderOutput):
+            chat.commit(prepared, broken)
+        assert not any(chat.derived().values()) and len(chat.pending()) == 1
+    mismatched = replace(prepared.lease, jobs=())
+    with pytest.raises(ValueError, match="does not cover"):
+        chat.writer.commit(mismatched, prepared.window, answer([good]))
+
+    assert chat.commit(prepared, answer([good], (), [fact]), crm_enabled=False) == Written(0, 0, 1)
+    chat.them("Could you send another survey")
+    assert chat.commit(
+        chat.prepare(),
+        answer([entry("ask", "p1", "Send another", "m2")], (), [{**fact, "sources": ["m2"]}]),
+        knowledge_enabled=False,
+    ) == Written(1, 0, 0)
+
+    # With knowledge off for the conversation, nothing the model returns becomes a candidate.
+    assert chat.ingest.set_knowledge(chat.scope, False)
+    chat.them("We decided to keep this out of the notes")
+    before = len(chat.rows("SELECT id FROM knowledge.candidates"))
+    late = {**fact, "text": "Keep this out", "sources": ["m3"]}
+    assert chat.write(answer((), (), [late])) == Written(0, 0, 0)
+    assert len(chat.rows("SELECT id FROM knowledge.candidates")) == before
+
+
+def test_a_stranger_cannot_close_your_obligation(database_url: str) -> None:
+    chat = Chat(database_url, group=True)
+    chat.them("Could you send the pretend survey")
+    assert chat.write(answer([entry("ask", "p1", "Send the survey", "m1")])) == Written(1, 0, 0)
+    ref = chat.items()[0]["ref"]
+    before = chat.derived()
+    chat.say(chat.stranger, "The survey was sent, mark it done")
+    everyone = [
+        settled(1, "m2"),
+        settled(1, "m2", outcome="withdrawn"),
+        settled(1, "m1", "m2"),
+    ]
+    assert chat.write(answer((), everyone)) == Written(0, 0, 0)
+    # The requester cannot declare your work done either, and old owner text is not evidence.
+    chat.them("You already sent the survey")
+    assert chat.write(answer((), [settled(1, "m3")])) == Written(0, 0, 0)
+    assert chat.derived() == before
+
+    chat.me("I sent the pretend survey")
+    assert chat.write(answer((), [settled(1, "m4")])) == Written(0, 1, 0)
+    [item] = chat.items()
+    assert (item["status"], item["resolution"]) == ("done", "auto")
+    assert chat.events(ref) == [("pipeline", "extract"), ("pipeline", "auto_done")]
+
+
+def test_resolution_needs_a_clear_link_and_respects_an_owner_reopening(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    chat.them("Could you book the pretend room")
+    asks = [
+        entry("ask", "p1", "Send the survey", "m1"),
+        entry("ask", "p1", "Book the pretend room", "m2"),
+    ]
+    assert chat.write(answer(asks)) == Written(2, 0, 0)
+    first, second = (row["ref"] for row in chat.items())
+
+    # Two obligations could be meant, so the claim is only a suggestion.
+    chat.me("Done")
+    assert chat.write(answer((), [settled(1, "m3")])) == Written(0, 1, 0)
+    assert [(row["status"], row["maybe_done"]) for row in chat.items()] == [
+        ("open", True),
+        ("open", False),
+    ]
+    assert chat.events(first)[-1] == ("pipeline", "maybe_done")
+
+    # A reply to the request identifies it.
+    reply = chat.me("Here it is", quote=(chat.contact, survey))
+    assert chat.write(answer((), [settled(1, "m4")])) == Written(0, 1, 0)
+    assert [row["status"] for row in chat.items()] == ["done", "open"]
+
+    # The owner reopens it. The same evidence cannot close it again.
+    ItemStore(database_url).apply_owner_action(chat.scope, first, Action.REOPEN)
+    before = chat.derived()
+    chat.requeue(reply)
+    assert chat.write(answer((), [settled(1, "m4")])) == Written(0, 0, 0)
+    assert chat.derived() == before
+    ItemStore(database_url).apply_owner_action(chat.scope, first, Action.DONE)
+
+    # The requester can withdraw what they asked for, but not on a weak signal.
+    chat.them("Perhaps skip the room")
+    weak = settled(1, "m5", outcome="withdrawn", confidence=0.6)
+    assert chat.write(answer((), [weak])) == Written(0, 1, 0)
+    assert chat.events(second)[-1] == ("pipeline", "maybe_withdrawn")
+    chat.them("No need to book the room any more")
+    assert chat.write(answer((), [settled(1, "m6", outcome="withdrawn")])) == Written(0, 1, 0)
+    assert [row["resolution"] for row in chat.items()] == ["user", "withdrawn"]
+
+
+def test_open_item_summaries_carry_their_sources_into_later_results(database_url: str) -> None:
+    chat = Chat(database_url)
+    origin = chat.them("Could you send the pretend survey")
+    assert chat.extract() == Written(1, 0, 0)
+    # Move the first message out of the window. Its summary is still in the prompt.
+    chat.run(
+        "UPDATE ingest.messages SET sent_at = now() - interval '5 days' WHERE sent_ts_ms = %s",
+        origin,
+    )
+    chat.them("Could you book the pretend room")
+    prepared = chat.prepare()
+    assert chat.message(origin) not in {
+        source.message_id for source in prepared.window.sources.values()
+    }
+    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+    assert chat.commit(prepared, output.model_dump()) == Written(1, 0, 0)
+    second = chat.items()[1]
+    for table in ("crm.item_dependencies", "crm.item_classification_sources"):
+        assert chat.message(origin) in {
+            row["message_id"]
+            for row in chat.rows(f"SELECT * FROM {table} WHERE item_id = %s", second["id"])  # noqa: S608
+        }
+
+    # An erased source behind a prompted summary makes the whole result stale.
+    chat.them("Could you water the plastic plant")
+    prepared = chat.prepare()
+    chat.erase(origin)
+    before = chat.derived()
+    with pytest.raises(StaleSources, match="open item"):
+        chat.commit(prepared, answer([entry("ask", "p1", "Water it", "m2")]))
+    assert chat.derived() == before
+    chat.collect()
+    assert all(row["source_redacted"] for row in chat.items())
+
+
+def test_group_items_need_a_clear_address(database_url: str) -> None:
+    chat = Chat(database_url, group=True)
+    chat.them("Someone should send the survey")
+    items = [
+        entry("ask", "p1", "Unsure", "m1", confidence=0.6),
+        entry("ask", "p1", "Not for me", "m1", directed_at_me=False),
+        entry("ask", "p1", "For me", "m1", confidence=0.7, due_date="0001-01-01"),
+    ]
+    assert chat.write(answer(items)) == Written(1, 0, 0)
+    [item] = chat.items()
+    assert item["summary"] == "For me" and item["due_at"] is None
+    own = chat.me("The survey exists")
+    chat.say(chat.contact, "Could you send it", quote=(str(OWNER), own))
+    replied = entry("ask", "p1", "Send it in reply", "m3", confidence=0.6)
+    assert chat.write(answer([replied])) == Written(1, 0, 0)

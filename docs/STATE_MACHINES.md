@@ -21,6 +21,9 @@ stateDiagram-v2
 - `resolution` on `done`: `user`, `auto`, `withdrawn`, `aged_out` (an `fyi` after 7 days).
 - `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections.
 - The pipeline never dismisses, never reopens a `done` or `dismissed` item, and never snoozes.
+  It never closes an item on evidence sent before the owner last reopened it.
+- Pipeline events that keep the status: `merge_sources`, `refresh` (an edited source replaced the
+  text), `maybe_done` and `maybe_withdrawn` (both set the `maybe_done` flag).
 - `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.
 - Auto-closed items stay in "Recently closed" for 7 days with one-click undo.
 - Purge removes the item and its events.

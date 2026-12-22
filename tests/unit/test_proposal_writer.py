@@ -1,0 +1,348 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import MagicMock
+from uuid import UUID, uuid4
+
+import pytest
+
+from relance.crm.items import Action, InvalidTransition, ItemState, record_transition
+from relance.extraction.leases import Lease, Leases, LostLease, Work
+from relance.extraction.materialize import ProposalWriter, Written
+from relance.extraction.reader import ConversationPolicy, Message, Snapshot
+from relance.extraction.window import OpenReference, Window, build_window
+from relance.ingest.versions import StaleSources
+
+NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
+SCOPE, CONTACT, ASK, REPLY, ITEM = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+SUMMARY = "Send the survey"
+
+
+def message(source: UUID, sent: int, author: UUID | None) -> Message:
+    return Message(
+        id=source,
+        from_me=author is None,
+        author_key="me" if author is None else str(author),
+        sent_at=NOW - timedelta(minutes=30 - sent),
+        sent_ts_ms=sent,
+        kind="text",
+        quote_author_key=None,
+        quote_ts_ms=None,
+        mentions_me=False,
+        expires_in_seconds=None,
+        edited_at=None,
+        text="Synthetic message",
+    )
+
+
+def window(*, prompted: bool = False, kind: Any = "direct") -> Window:
+    return build_window(
+        Snapshot(
+            conversation_id=SCOPE,
+            captured_at=NOW,
+            knowledge_generation=3,
+            quote_targets={},
+            policy=ConversationPolicy(channel="signal", type=kind, knowledge_enabled=True),
+            messages=[message(ASK, 1, CONTACT), message(REPLY, 2, None)],
+        ),
+        {ASK, REPLY},
+        [OpenReference(SCOPE, 40, "ask", CONTACT, SUMMARY)] if prompted else [],
+        timezone="UTC",
+    )
+
+
+LEASE = Lease(uuid4(), SCOPE, (Work(ASK, 1), Work(REPLY, 2)), NOW)
+
+
+def stored(**changes: object) -> dict[str, object]:
+    return {
+        "id": ITEM,
+        "ref": 40,
+        "kind": "ask",
+        "identity_id": CONTACT,
+        "summary": SUMMARY,
+        "status": "open",
+        "created_at": NOW,
+        "snoozed_until": None,
+        "resolution": None,
+        "dismiss_reason": None,
+        "closed_at": None,
+        "maybe_done": False,
+        "redacted": False,
+        "sources": [ASK],
+        "seen": [],
+        "edited": [],
+        **changes,
+    }
+
+
+class Database:
+    """Answer the writer's reads by statement and record its writes."""
+
+    def __init__(self, items: list[dict[str, object]], *, later: bool = True) -> None:
+        self.items = items
+        self.order = {"later": later, "replies": False}
+        self.scope: dict[str, object] = {
+            "channel": "signal",
+            "knowledge_enabled": True,
+            "knowledge_generation": 3,
+        }
+        self.sources: list[dict[str, object]] = [
+            {"id": source, "edited_at": None, "quote_author_key": None, "quote_ts_ms": None}
+            for source in (ASK, REPLY)
+        ]
+        self.behind: list[dict[str, object]] = []
+        self.writes: list[tuple[str, Any]] = []
+
+    def execute(self, statement: str, values: Any = ()) -> MagicMock:
+        text = " ".join(statement.split())
+        result = MagicMock()
+        if text.startswith(("INSERT", "UPDATE")):
+            self.writes.append((text, values))
+            result.fetchone.return_value = {"id": uuid4(), "ref": 41, "created_at": NOW}
+        elif text.startswith("SELECT id, edited_at"):
+            result.fetchall.return_value = self.sources
+        elif text.startswith("SELECT item.id"):
+            result.fetchall.return_value = self.items
+        elif text.startswith("SELECT source.id"):
+            result.fetchall.return_value = self.behind
+        elif text.startswith("WITH evidence"):
+            result.fetchone.return_value = self.order
+        else:
+            raise AssertionError(text)
+        return result
+
+    def events(self) -> list[str]:
+        return [
+            next(value for value in values if isinstance(value, str))
+            if "'pipeline'" in text
+            else values[2]
+            for text, values in self.writes
+            if "crm.item_events" in text
+        ]
+
+
+@pytest.fixture
+def settle(monkeypatch: pytest.MonkeyPatch) -> Any:
+    def install(database: Database) -> ProposalWriter:
+        @contextmanager
+        def held(_: Leases, lease: Lease) -> Iterator[Any]:
+            assert lease == LEASE
+            yield database, database.scope
+
+        monkeypatch.setattr(Leases, "settle", held)
+        return ProposalWriter("unused")
+
+    return install
+
+
+def item(**changes: object) -> dict[str, object]:
+    return {
+        "kind": "ask",
+        "who": "p1",
+        "summary": SUMMARY,
+        "sources": ["m1"],
+        "confidence": 0.9,
+        "directed_at_me": True,
+        "due_date": None,
+        "due_hint": None,
+        "same_as": None,
+        **changes,
+    }
+
+
+def output(*items: object, resolutions: tuple[object, ...] = ()) -> dict[str, object]:
+    return {"items": list(items), "resolutions": list(resolutions), "knowledge": []}
+
+
+def test_new_item_records_citations_dependencies_and_an_event(settle: Any) -> None:
+    database = Database([])
+    due = item(due_date="2026-02-04")
+    assert settle(database).commit(LEASE, window(), output(due, due)) == Written(1, 0, 0)
+    created, cited, dependencies, classified, event = database.writes
+    assert created[1][5] == datetime(2026, 2, 4, tzinfo=UTC)
+    assert cited[1][1] == [ASK]
+    assert dependencies[1][1] == [ASK, REPLY] and classified[1][1] == [ASK, REPLY]
+    assert event[1][1:] == ("extract", None, "open")
+
+
+@pytest.mark.parametrize("due", ["0001-01-01", "9999-12-31"])
+def test_implausible_due_dates_are_dropped(settle: Any, due: str) -> None:
+    database = Database([])
+    changed = window()
+    changed.request["timezone"] = "Pacific/Kiritimati"
+    assert settle(database).commit(LEASE, changed, output(item(due_date=due))).items == 1
+    assert database.writes[0][1][5] is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"confidence": 0.39}, {"directed_at_me": False}, {"summary": "  "}],
+)
+def test_items_below_the_display_bar_are_not_stored(
+    settle: Any, changes: dict[str, object]
+) -> None:
+    database = Database([])
+    assert settle(database).commit(LEASE, window(), output(item(**changes))) == Written(0, 0, 0)
+    assert database.writes == []
+
+
+def test_group_items_need_more_confidence_without_a_mention(settle: Any) -> None:
+    database = Database([])
+    group = window(kind="group")
+    unsure = output(item(confidence=0.6))
+    assert settle(database).commit(LEASE, group, unsure).items == 0
+    group.request["new"][0]["mentions_me"] = True
+    assert settle(database).commit(LEASE, group, unsure).items == 1
+
+
+@pytest.mark.parametrize("status", ["open", "done", "dismissed"])
+def test_evidence_an_item_already_covered_is_a_replay(settle: Any, status: str) -> None:
+    database = Database([stored(status=status, seen=[ASK, REPLY])])
+    replay = output(
+        item(), item(summary="Other words"), item(kind="question", sources=["m1", "m2"])
+    )
+    assert settle(database).commit(LEASE, window(), replay) == Written(0, 0, 0)
+    assert database.writes == []
+
+
+def test_matching_text_merges_and_different_text_stays_separate(settle: Any) -> None:
+    database = Database([stored()])
+    assert settle(database).commit(LEASE, window(), output(item())) == Written(0, 0, 0)
+    assert database.writes == []
+    assert settle(database).commit(
+        LEASE, window(), output(item(sources=["m1", "m2"]), item(summary="Book the room"))
+    ) == Written(2, 0, 0)
+    assert database.events() == ["merge_sources", "extract"]
+    closed = Database([stored(status="dismissed")])
+    assert settle(closed).commit(LEASE, window(), output(item())).items == 0
+
+
+def test_an_edited_source_refreshes_its_single_open_item(settle: Any) -> None:
+    database = Database([stored(edited=[ASK])])
+    changed = output(item(summary="Send the invoice"))
+    assert settle(database).commit(LEASE, window(), changed).items == 1
+    assert database.writes[0][1] == ("Send the invoice", None, None, 0.9, ITEM)
+    assert database.events() == ["refresh"]
+
+
+def test_changed_input_is_refused_before_any_write(settle: Any) -> None:
+    good = output(item())
+    for change in ("generation", "knowledge", "source", "missing", "summary", "redacted"):
+        database = Database([stored()])
+        if change == "generation":
+            database.scope["knowledge_generation"] = 4
+        elif change == "knowledge":
+            database.scope["knowledge_enabled"] = False
+        elif change == "source":
+            database.sources[0]["edited_at"] = NOW
+        elif change == "missing":
+            database.items = []
+        elif change == "summary":
+            database.items = [stored(summary="Replaced")]
+        else:
+            database.items = [stored(redacted=True)]
+        with pytest.raises(StaleSources):
+            settle(database).commit(LEASE, window(prompted=True), good)
+        assert database.writes == []
+    writer = settle(Database([]))
+    with pytest.raises(ValueError, match="does not cover"):
+        writer.commit(replace(LEASE, jobs=LEASE.jobs[:1]), window(), good)
+    with_example = window()
+    with_example.request["examples"] = [{}]
+    with pytest.raises(ValueError, match="examples"):
+        writer.commit(LEASE, with_example, good)
+
+
+def test_prompted_items_extend_the_privacy_dependencies(settle: Any) -> None:
+    known, unknown = uuid4(), uuid4()
+    database = Database([stored()])
+    revision = {"edited_at": None, "quote_author_key": None, "quote_ts_ms": None}
+    database.behind = [
+        {"id": known, **revision, "unchanged": True},
+        {"id": unknown, **revision, "unchanged": False},
+    ]
+    result = output(item(summary="Book the room"))
+    assert settle(database).commit(LEASE, window(prompted=True), result).items == 1
+    assert database.writes[2][1][1] == [ASK, REPLY, known, unknown]
+    assert database.writes[3][1][1] == [ASK, REPLY, known]
+
+
+def resolution(source: str = "m2", confidence: float = 0.9) -> dict[str, object]:
+    return {"ref": 1, "outcome": "done", "sources": [source], "confidence": confidence}
+
+
+def test_resolution_needs_the_right_author_order_and_an_unambiguous_item(settle: Any) -> None:
+    prompted = window(prompted=True)
+
+    def run(database: Database, *entries: object) -> tuple[int, list[str]]:
+        written = settle(database).commit(LEASE, prompted, output(resolutions=entries))
+        return written.resolutions, database.events()
+
+    assert run(Database([stored()]), resolution("m1")) == (0, [])
+    assert run(Database([stored()], later=False), resolution()) == (0, [])
+    assert run(Database([stored()]), resolution(), resolution()) == (1, ["auto_done"])
+    assert run(Database([stored()]), resolution(confidence=0.7)) == (1, ["maybe_done"])
+    assert run(Database([stored(maybe_done=True)]), resolution(confidence=0.7)) == (0, [])
+    rival = stored(id=uuid4(), ref=41, summary="Book the room")
+    assert run(Database([stored(), rival]), resolution()) == (1, ["maybe_done"])
+    linked = Database([stored(), rival])
+    linked.order["replies"] = True
+    assert run(linked, resolution()) == (1, ["auto_done"])
+
+
+def test_pipeline_transitions_outside_the_table_raise() -> None:
+    connection = MagicMock()
+    for status in ("done", "dismissed"):
+        state = ItemState(status, "ask", NOW)
+        for action in (Action.AUTO_DONE, Action.WITHDRAWN):
+            with pytest.raises(InvalidTransition):
+                record_transition(connection, ITEM, state, action)
+    connection.execute.assert_not_called()
+
+
+def test_settling_requires_the_current_lease_and_acknowledges_every_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = MagicMock()
+    manager.__exit__.return_value = False
+    connection = manager.__enter__.return_value
+    monkeypatch.setattr(Leases, "_connect", lambda _: manager)
+
+    def script(scope: object, jobs: tuple[Work, ...], removed: int) -> None:
+        connection.reset_mock()
+        rows = [
+            {"message_id": job.message_id, "event_seq": job.event_seq, "attempts": 0}
+            for job in jobs
+        ]
+        answers = [MagicMock() for _ in range(5)]
+        answers[0].fetchone.return_value = {"seq": 1}
+        answers[1].fetchone.return_value = {"stamp": NOW}
+        answers[2].fetchone.return_value = scope
+        answers[3].fetchall.return_value = rows
+        answers[4].rowcount = removed
+        connection.execute.side_effect = answers
+
+    entered: list[object] = []
+
+    def run() -> None:
+        with Leases("unused").settle(LEASE) as (_, scope):
+            entered.append(scope)
+
+    current = {"version": "41"}
+    script(None, LEASE.jobs, 2)
+    with pytest.raises(LostLease):
+        run()
+    script(current, LEASE.jobs[:1], 2)
+    with pytest.raises(LostLease):
+        run()
+    assert entered == []
+    script(current, LEASE.jobs, 1)
+    with pytest.raises(LostLease, match="acknowledgement"):
+        run()
+    script(current, LEASE.jobs, 2)
+    run()
+    assert connection.execute.call_args.args[0].startswith("DELETE FROM core.extraction_pending")
+    assert entered == [current, current]

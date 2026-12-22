@@ -3,7 +3,6 @@
 import asyncio
 import select
 from copy import deepcopy
-from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from uuid import UUID
@@ -15,6 +14,12 @@ from psycopg.rows import DictRow, dict_row
 from relance.extraction.output import Knowledge, validate_output
 from relance.extraction.reader import IngestReader
 from relance.extraction.window import build_window
+from relance.ingest.versions import (
+    SOURCES,
+    StaleSources,
+    sources_changed,
+)
+from relance.ingest.versions import SourceRevision as SourceRevision
 from relance.knowledge.dispatch import (
     KnowledgeTransport,
     PendingResponse,
@@ -36,21 +41,9 @@ CONSENT = (
     "SELECT knowledge_generation FROM ingest.conversations "
     "WHERE id = %s AND enabled AND knowledge_enabled"
 )
-SOURCES = (
-    "SELECT id, edited_at, quote_author_key, quote_ts_ms FROM ingest.messages "
-    "WHERE conversation_id = %s AND id = ANY(%s) AND body_enc IS NOT NULL"
-)
 
 
-@dataclass(frozen=True)
-class SourceRevision:
-    id: UUID
-    edited_at: datetime | None
-    quote_author_key: str | None
-    quote_ts_ms: int | None
-
-
-class StaleKnowledgeSources(RuntimeError):
+class StaleKnowledgeSources(StaleSources):
     """The supplied knowledge request no longer matches current ingest state."""
 
 
@@ -163,9 +156,7 @@ def _check_consent(scope: DictRow | None, generation: int) -> None:
 
 
 def _check_sources(actual: list[DictRow], expected: dict[UUID, SourceRevision]) -> None:
-    if len(actual) != len(expected) or any(
-        expected.get(row["id"]) != SourceRevision(**row) for row in actual
-    ):
+    if sources_changed(actual, expected):
         raise StaleKnowledgeSources("A knowledge extraction source changed")
 
 
@@ -187,17 +178,31 @@ def _commit(
         _check_consent(enabled, generation)
         actual = connection.execute(SOURCES, (conversation, list(by_id))).fetchall()
         _check_sources(actual, by_id)
-        return sum(
-            _stage(
-                connection,
-                conversation,
-                proposal,
-                [versions[alias] for alias in proposal.sources],
-                list(by_id.values()),
-            )
-            for proposal in proposals
-            if proposal.subject.strip() and proposal.text.strip()
+        return stage_proposals(connection, conversation, versions, proposals, list(by_id.values()))
+
+
+def stage_proposals(
+    connection: Connection,
+    conversation: UUID,
+    versions: dict[str, SourceRevision],
+    proposals: list[Knowledge],
+    dependencies: list[SourceRevision],
+) -> int:
+    """Store proposals once the caller holds the conversation lock and has checked its sources.
+
+    Dependencies list every message the model could see, including uncited ones.
+    """
+    return sum(
+        _stage(
+            connection,
+            conversation,
+            proposal,
+            [versions[alias] for alias in proposal.sources],
+            dependencies,
         )
+        for proposal in proposals
+        if proposal.subject.strip() and proposal.text.strip()
+    )
 
 
 def _stage(

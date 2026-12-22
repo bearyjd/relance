@@ -138,6 +138,40 @@ def source_revisions(connection: psycopg.Connection[DictRow], ids: list[UUID]) -
     }
 
 
+def record_transition(
+    connection: psycopg.Connection[DictRow],
+    item: UUID,
+    state: ItemState,
+    action: Action,
+    *,
+    until: datetime | None = None,
+) -> ItemState:
+    """Write a permitted transition and its event while the caller holds the item row lock."""
+    # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
+    now = datetime.now(UTC)
+    updated = plan_transition(state, action, now, until=until)
+    connection.execute(
+        "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
+        "dismiss_reason = %s, closed_at = %s, "
+        "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
+        (
+            updated.status,
+            updated.snoozed_until,
+            updated.resolution,
+            updated.dismiss_reason,
+            updated.closed_at,
+            now,
+            item,
+        ),
+    )
+    connection.execute(
+        "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (item, rule_for(action).actor, action.value, state.status, updated.status, now),
+    )
+    return updated
+
+
 class ItemStore:
     def __init__(self, url: str) -> None:
         self._url = url
@@ -196,26 +230,4 @@ class ItemStore:
             ):
                 raise InvalidTransition("The item sources changed since its review")
             state = ItemState(**row)
-            # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
-            now = datetime.now(UTC)
-            updated = plan_transition(state, action, now, until=until)
-            connection.execute(
-                "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
-                "dismiss_reason = %s, closed_at = %s, "
-                "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
-                (
-                    updated.status,
-                    updated.snoozed_until,
-                    updated.resolution,
-                    updated.dismiss_reason,
-                    updated.closed_at,
-                    now,
-                    item,
-                ),
-            )
-            connection.execute(
-                "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
-                (item, rule.actor, action.value, state.status, updated.status, now),
-            )
-            return updated
+            return record_transition(connection, item, state, action, until=until)

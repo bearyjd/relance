@@ -147,15 +147,17 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   lease. Claimed source sequences describe the consumed feed. Any future dispatch decision must
   verify current ingest authorization and revisions independently of that watermark. A source change invalidates the
   entire batch lease. Releases and transient-failure retries leave the pending work intact.
-  A writer can acknowledge work only once it verifies the full input provenance and can commit
-  its derivatives and acknowledgement together. This deployment has no acknowledgement path yet.
+  `ProposalWriter` is the only acknowledgement path. One transaction locks the cursor and then the
+  conversation, checks the lease, the consent generation and every source revision, writes the
+  derivatives and removes the leased work. Any failure keeps the work and writes nothing. No
+  deployed worker calls it yet.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
   Ingest reads the enabled policy and bounded records in one PostgreSQL snapshot. Quotes use unique
   earlier targets present in the same window. Local aliases and raw evidence versions stay scoped to that window.
   Deploy the ingest window route before consumers. An older server's route-level 404 is a read failure.
-- **Persistence boundary:** the window only prepares a request. Before enabling any result writer, bind
-  results to the source versions and enabled policy inside the commit boundary with ingest mutation and
-  erasure processing. A second HTTP read followed by an independent write can still race a source change.
+- **Persistence boundary:** the window only prepares a request. The writer binds results to the
+  source versions and enabled policy while it holds the conversation row that ingest mutations and
+  erasures lock. A second HTTP read followed by an independent write could still race a source change.
   Model dispatch needs the same explicit ordering against allowlist changes and source deletion. A prepared
   snapshot is never an authorization to dispatch.
 - **Size limits:** serialized requests drop optional context before failing oversized new batches.
@@ -166,10 +168,11 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   use every trusted message shown in a request, even when the model omits it from the citations.
   Add those dependencies in the same transaction as the derivative. Preserve them when adding
   evidence to a derivative. The redaction consumer checks both relations and clears the scoped
-  derivative when any linked source is erased.
+  derivative when any linked source is erased. An open item's summary in the prompt brings that
+  item's own sources and dependencies with it.
 - **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
-- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done.
-- **Dedupe:** merge into an open item of the same kind with overlapping sources or a model-proposed `same_as`. Dismissed items are not recreated from the same sources.
+- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done. The evidence must also be no older than the item's latest source, newer than your last reopening, and either reply to one of the item's sources or fit no other open item. Weaker evidence from the right party only sets "maybe done".
+- **Dedupe:** merge into an open item of the same kind and person when the model proposes `same_as`, or when sources overlap and the text matches. Overlap with different text is kept as a separate item, because one message can hold several requests. Evidence an earlier pass already covered, with its text unchanged, adds nothing, so closed and dismissed items are not recreated from the same sources. After an edit, a proposal from the edited message replaces the text of the one open item it produced.
 - **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. The digest follows the brief: oldest first, plus everything due today.
 
 **Trade-off:** CI uses `FakeLLM`, so CI numbers prove the pipeline, not the model. Model quality is only known once you label real segments and run the eval locally.
