@@ -174,7 +174,9 @@ def import_export(
     if (
         connection.execute(
             "SELECT 1 FROM ingest.conversations "
-            "WHERE id = %s AND channel = 'whatsapp' AND enabled FOR UPDATE",
+            # A bridged room is filled by the adapter: an export would store it all twice.
+            "WHERE id = %s AND channel = 'whatsapp' AND enabled "
+            "AND NOT starts_with(external_id, '!') FOR UPDATE",
             (conversation,),
         ).fetchone()
         is None

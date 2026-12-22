@@ -255,6 +255,35 @@ export from your computer yourself: Relance only drops its own copy.
 To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
 the conversations on both sides before you merge. You can undo a merge on the same page.
 
+## WhatsApp bridge (optional, untested against the live service)
+
+**Ban risk.** WhatsApp says an account
+[may be temporarily or permanently banned](https://faq.whatsapp.com/general/download-and-installation/about-linked-devices)
+for linking an unofficial app, and its [terms](https://www.whatsapp.com/legal/terms-of-service)
+forbid automated or unauthorised collection. A bridge such as
+[mautrix-whatsapp](https://github.com/mautrix/whatsapp) is an unofficial app linked to your account.
+Losing the account is possible. Importing exports carries none of this risk.
+
+Relance's adapter is tested only against a simulator. It only reads, but the bridge can still send to
+WhatsApp if a Matrix client posts in a bridged room, and it may send receipts. Run the homeserver and
+the bridge yourself, keep them private, and post nothing in those rooms.
+
+1. Set up your homeserver and the bridge, with room encryption off: encrypted rooms are not read.
+2. Create a separate Matrix account for Relance. Join it to only the rooms you want read, and give it
+   a power level too low to post. Relance never joins a room itself.
+3. Put that account's access token alone in a file outside the checkout, readable by user 10001
+   in the container and by nobody else (`podman unshare chown 10001:10001 FILE`, mode `0400`).
+4. In `.env`, set `RELANCE_MATRIX_ORIGIN` (`https://`, or `http://` to a single-label host name),
+   `RELANCE_MATRIX_TOKEN_PATH` (that file) and `RELANCE_MATRIX_SELF`: every Matrix user ID that is
+   you, separated by commas, including your own WhatsApp ghost user if the bridge uses one for you.
+5. Add `-f compose.yaml -f compose.bridge.yaml` to your usual `up -d` command. Connect the
+   homeserver to the `matrix` network, or use an address the ingest container can reach.
+6. In Settings, enter each room's ID and enable it. Messages from before that moment are not stored.
+
+Look for `Matrix bridge` warnings in the ingest log: the health check does not report this adapter.
+To turn it off, recreate the stack without the override file. Deletions made on WhatsApp while it is
+off are applied when you turn it on again, up to 10,000 events per room.
+
 ## Isolated subscription CLI worker
 
 `Containerfile.llm` builds the one-request worker for Linux AMD64. The worker
