@@ -7,6 +7,7 @@ import secrets
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from relance.json_wire import decode_wire
@@ -22,13 +23,34 @@ class LabelFileError(RuntimeError):
     """The labelled set cannot be safely read or written."""
 
 
+@dataclass(frozen=True)
+class Line:
+    """One line of the set, kept byte for byte so that removing others never rewrites it."""
+
+    raw: bytes = field(repr=False)
+    record: Record | None = field(repr=False)  # None: the line is not a JSON object.
+
+    @classmethod
+    def parse(cls, raw: bytes) -> "Line":
+        try:
+            record = decode_wire(raw)
+        except (ValueError, RecursionError):
+            record = None
+        return cls(raw, record if isinstance(record, dict) else None)
+
+    @classmethod
+    def of(cls, record: Record) -> "Line":
+        return cls(json.dumps(record, sort_keys=True, allow_nan=False).encode("utf-8"), record)
+
+
 class LabelDirectory:
     """File access relative to one locked directory descriptor, with fixed names only."""
 
     def __init__(self, descriptor: int) -> None:
         self._descriptor = descriptor
 
-    def read(self) -> list[Record]:
+    def read(self) -> list[Line]:
+        """Every line, damaged or not and at any size, so that stale copies can be dropped."""
         try:
             handle = os.open(NAME, os.O_RDONLY | os.O_NONBLOCK | FLAGS, dir_fd=self._descriptor)
         except FileNotFoundError:
@@ -36,28 +58,12 @@ class LabelDirectory:
         with os.fdopen(handle, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise LabelFileError("The labelled set is not a regular file")
-            content = source.read(MAX_BYTES + 1)
-        if len(content) > MAX_BYTES:
-            raise LabelFileError("The labelled set is too large")
-        records = []
-        try:
-            for line in content.splitlines():
-                if line.strip():
-                    record = decode_wire(line)
-                    if not isinstance(record, dict):
-                        raise ValueError
-                    records.append(record)
-        except (ValueError, RecursionError):
-            raise LabelFileError("The labelled set holds a line that is not JSON") from None
-        return records
+            content = source.read()
+        return [Line.parse(raw) for raw in content.splitlines() if raw.strip()]
 
-    def write(self, records: list[Record]) -> None:
+    def write(self, lines: list[Line]) -> None:
         """Replace the file atomically. A link in its place is replaced, never followed."""
-        content = "".join(
-            json.dumps(record, sort_keys=True, allow_nan=False) + "\n" for record in records
-        ).encode("utf-8")
-        if len(content) > MAX_BYTES:
-            raise LabelFileError("The labelled set is full")
+        content = b"".join(line.raw + b"\n" for line in lines)
         temporary = f".{NAME}.{secrets.token_hex(8)}"
         handle = os.open(
             temporary,

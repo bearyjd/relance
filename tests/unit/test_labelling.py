@@ -17,7 +17,7 @@ import pytest
 from psycopg import sql
 
 from relance.db.fields import FieldProtector
-from relance.web.label_file import LabelFile, LabelFileError
+from relance.web.label_file import LabelFile, LabelFileError, Line
 from relance.web.labelling import (
     FIELDS,
     MAX_SEGMENT,
@@ -88,7 +88,7 @@ def labels(digest: str = "") -> dict[str, str]:
 def test_labelled_file_runs_through_the_eval_script(tmp_path: Path) -> None:
     record = build_record(view(), labels())
     with LabelFile(tmp_path).locked() as directory:
-        directory.write([record])
+        directory.write([Line.of(record)])
     corpus = tmp_path / "data" / "eval" / "labelled.jsonl"
     report = tmp_path / "report.json"
     result = subprocess.run(
@@ -180,7 +180,7 @@ def test_a_symlinked_directory_is_never_followed(tmp_path: Path, linked: str) ->
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(outside, target_is_directory=True)
     with pytest.raises(LabelFileError) as refused, LabelFile(root).locked() as directory:
-        directory.write([{"id": "seg"}])
+        directory.write([Line.of({"id": "seg"})])
     assert str(tmp_path) not in str(refused.value)
     assert sorted(path.name for path in outside.rglob("*")) == ["eval"]
 
@@ -198,19 +198,20 @@ def test_a_link_in_place_of_the_file_never_changes_its_target(tmp_path: Path, ha
         with pytest.raises(LabelFileError), LabelFile(tmp_path).locked() as directory:
             directory.read()
     with LabelFile(tmp_path).locked() as directory:
-        directory.write([{"id": "new"}])
+        directory.write([Line.of({"id": "new"})])
     assert outside.read_text() == '{"id": "keep"}\n'
     assert not target.is_symlink() and json.loads(target.read_text()) == {"id": "new"}
 
 
 def test_unsafe_or_unreadable_files_are_refused_and_kept(tmp_path: Path) -> None:
+    store = Labelling("unused", FieldProtector(secrets.token_bytes(32)), LabelFile(tmp_path))
     folder = tmp_path / "data" / "eval"
     folder.mkdir(parents=True)
     target = folder / "labelled.jsonl"
     for content in (b"not json\n", b"[1]\n", b'{"a": 1, "a": 2}\n'):
         target.write_bytes(content)
-        with pytest.raises(LabelFileError), LabelFile(tmp_path).locked() as directory:
-            directory.read()
+        with pytest.raises(LabelFileError):
+            store.refresh(MagicMock())
         assert target.read_bytes() == content
     target.unlink()
     os.mkfifo(target)
@@ -230,7 +231,7 @@ def test_interrupted_writes_leave_no_copy(tmp_path: Path, monkeypatch: pytest.Mo
         assert list(folder.iterdir()) == []
         monkeypatch.setattr(os, "rename", fail)
         with pytest.raises(OSError):
-            directory.write([{"id": "seg"}])
+            directory.write([Line.of({"id": "seg"})])
     assert list(folder.iterdir()) == []
 
 
@@ -372,10 +373,116 @@ def test_oversized_segments_and_untraceable_copies(tmp_path: Path) -> None:
         "messages": [{"mid": "m1"}],
     }
     with LabelFile(tmp_path).locked() as directory:
-        directory.write([handwritten, broken])
+        directory.write([Line.of(handwritten), Line.of(broken)])
     assert store.refresh(tx) == 1
     with LabelFile(tmp_path).locked() as directory:
-        assert directory.read() == [handwritten]
+        assert [line.record for line in directory.read()] == [handwritten]
+
+
+@pytest.mark.parametrize("damage", [b"oops", b"[1]", b'{"a": 1, "a": 2}', b"\xff"])
+def test_damage_never_stops_stale_copies_being_dropped(tmp_path: Path, damage: bytes) -> None:
+    protector = FieldProtector(secrets.token_bytes(32))
+    database = Database(protector)
+    deleted = database.add("alpha", "Deleted fixture sentence")
+    unreadable = database.add("alpha", "Unreadable fixture sentence")
+    kept = database.add("alpha", "Kept fixture sentence")
+    store = Labelling("unused", protector, LabelFile(tmp_path))
+    tx = MagicMock()
+    tx.execute.side_effect = database.execute
+    assert database.conversation is not None
+    scope = database.conversation["id"]
+    assert isinstance(scope, UUID)
+    for identity in (deleted, unreadable, kept):
+        shown = store.view(tx, scope, identity, identity)
+        store.save(tx, scope, identity, identity, form(digest=shown.digest))
+    target = tmp_path / "data" / "eval" / "labelled.jsonl"
+    survivor = target.read_bytes().splitlines()[2]
+    by_hand = b'{ "id": "by-hand",  "note": "caf\xc3\xa9" }'
+    target.write_bytes(target.read_bytes() + damage + b"\n" + by_hand + b"\n")
+
+    database.rows[0]["body_enc"] = None
+    database.rows[1]["body_enc"] = b"x" * 40  # cannot be authenticated
+    with pytest.raises(LabelFileError):
+        store.refresh(tx)
+    # Only whole lines are removed: the rest stay byte for byte, including the damaged one.
+    assert target.read_bytes().splitlines() == [survivor, damage, by_hand]
+    shown = store.view(tx, scope, kept, kept)
+    with pytest.raises(LabelFileError):
+        store.save(tx, scope, kept, kept, form(digest=shown.digest, tags="noise"))
+    assert target.read_bytes().splitlines() == [survivor, damage, by_hand]
+
+
+def test_the_size_limit_stops_saves_but_never_removals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    protector = FieldProtector(secrets.token_bytes(32))
+    database = Database(protector)
+    first = database.add("alpha", "First fixture sentence")
+    second = database.add("alpha", "Second fixture sentence")
+    store = Labelling("unused", protector, LabelFile(tmp_path))
+    tx = MagicMock()
+    tx.execute.side_effect = database.execute
+    assert database.conversation is not None
+    scope = database.conversation["id"]
+    assert isinstance(scope, UUID)
+    for identity in (first, second):
+        shown = store.view(tx, scope, identity, identity)
+        store.save(tx, scope, identity, identity, form(digest=shown.digest))
+    target = tmp_path / "data" / "eval" / "labelled.jsonl"
+    before = target.read_bytes()
+
+    monkeypatch.setattr("relance.web.labelling.MAX_BYTES", 10)
+    with pytest.raises(LabelFileError):
+        store.save(tx, scope, second, second, form(digest=shown.digest, tags="noise"))
+    assert target.read_bytes() == before
+    database.rows[0]["body_enc"] = None
+    assert store.refresh(tx) == 1
+    assert b"First fixture" not in target.read_bytes()
+
+
+@pytest.mark.parametrize("setting", [None, "false", "1", "true"])
+def test_only_the_literal_setting_turns_labelling_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str | None
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from relance.web import browser
+
+    key, secret = tmp_path / "field.key", tmp_path / "secret"
+    key.write_bytes(secrets.token_bytes(32))
+    key.chmod(0o600)
+    secret.write_text("fixture")
+    for name, value in {
+        "DATABASE_URL": "unused",
+        "RELANCE_FIELD_KEY_FILE": str(key),
+        "RELANCE_SIGNAL_OWNER_ACI": str(uuid4()),
+        "RELANCE_WEB_PASSWORD_FILE": str(secret),
+        "RELANCE_GATEWAY_ORIGIN": "http://gateway.invalid",
+        "RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE": str(secret),
+        "RELANCE_WEB_HOSTS": "testserver",
+    }.items():
+        monkeypatch.setenv(name, value)
+    if setting is None:
+        monkeypatch.delenv("RELANCE_LABELLING", raising=False)
+    else:
+        monkeypatch.setenv("RELANCE_LABELLING", setting)
+    sessions, ingest, labelling = MagicMock(), MagicMock(), MagicMock()
+    sessions.return_value.active.return_value = True
+    sessions.return_value.csrf.return_value = "fixture-csrf"
+    sessions.return_value.authorized_read.return_value = 0
+    ingest.return_value.configured_conversations.return_value = []
+    monkeypatch.setattr(browser, "Sessions", sessions)
+    monkeypatch.setattr(browser, "IngestStore", ingest)
+    monkeypatch.setattr(browser, "GatewayDiscovery", MagicMock())
+    monkeypatch.setattr(browser, "Labelling", labelling)
+
+    client = TestClient(browser.from_env(), base_url="https://testserver")
+
+    assert client.get("/label").status_code == (200 if setting == "true" else 404)
+    if setting == "true":
+        assert labelling.call_args.args[2]._root == ROOT
+    else:
+        labelling.assert_not_called()
 
 
 def test_web_reconciles_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:

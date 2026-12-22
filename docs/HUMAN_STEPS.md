@@ -146,9 +146,17 @@ The file holds real message text in the clear. While the page is turned on, a
 segment is removed within about a minute of one of its messages being deleted,
 edited or erased by retention. While it is off nothing re-checks the file, so
 delete it when you no longer need it, along with any copy you made. Editing message
-text in the file by hand removes that segment at the next check. Disabling a
-conversation does not remove segments you already labelled. Starting the page
-against a different or restored database removes segments it cannot match.
+text in the file by hand removes that segment at the next check.
+
+Keep one JSON object per line. A line that is not one cannot be traced to its
+messages, so it is never checked or removed, even if it holds text you have since
+deleted. The other lines are still checked, but `/label` answers "Relance storage
+unavailable", saving is refused and the web log repeats "Could not re-check the
+labelled set". Repair or delete the line.
+
+Disabling a conversation does not remove segments you already labelled. Starting
+the page against a different or restored database removes segments it cannot
+match, including any whose stored message can no longer be decrypted.
 
 ## Signal link alerts
 

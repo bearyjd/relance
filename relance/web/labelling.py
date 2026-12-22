@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date
 from typing import Any
@@ -18,10 +19,10 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 from pydantic import TypeAdapter
 
-from relance.db.fields import FieldProtector
+from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.evaluation import KINDS, Segment
 
-from .label_file import LabelFile, Record
+from .label_file import MAX_BYTES, LabelDirectory, LabelFile, LabelFileError, Line, Record
 
 MAX_SEGMENT = 30
 OFFERED = 200
@@ -297,10 +298,14 @@ class Labelling:
             raise LabelUnavailable
         return View(policy, messages, [*(aliases.values() or ["p1"]), "me"], start, end)
 
-    def _current(self, connection: Connection, records: list[Record]) -> list[Record]:
+    def _current(self, connection: Connection, lines: list[Line]) -> list[Line]:
         """Keep a segment only while every copied text still matches its stored message."""
         sources: list[dict[UUID, str] | None] = []
-        for record in records:
+        for line in lines:
+            record = line.record
+            if record is None:
+                sources.append(None)  # Damaged: untraceable, and possibly the owner's work.
+                continue
             source = record.get("source")
             if source is None:
                 sources.append(None)  # Written by hand: there is no stored message to follow.
@@ -322,13 +327,26 @@ class Labelling:
                 ).format(READABLE),
                 (wanted,),
             ).fetchall()
-            stored = {row["id"]: self._text(row) for row in rows}
+            for row in rows:
+                # An unreadable source makes its own segments stale, not the whole check.
+                with suppress(InvalidProtectedField):
+                    stored[row["id"]] = self._text(row)
         return [
-            record
-            for record, copy in zip(records, sources, strict=True)
+            line
+            for line, copy in zip(lines, sources, strict=True)
             if copy is None
             or (copy and all(stored.get(identity) == text for identity, text in copy.items()))
         ]
+
+    def _prune(self, connection: Connection, directory: LabelDirectory) -> list[Line]:
+        """Drop stale copies, then report any line that could not be checked."""
+        lines = directory.read()
+        kept = self._current(connection, lines)
+        if len(kept) != len(lines):
+            directory.write(kept)
+        if any(line.record is None for line in kept):
+            raise LabelFileError("The labelled set holds a line that is not a JSON object")
+        return kept
 
     def save(
         self,
@@ -343,21 +361,20 @@ class Labelling:
             raise SegmentChanged
         record = build_record(view, values)
         with self._files.locked() as directory:
-            kept = [
-                row
-                for row in self._current(connection, directory.read())
-                if row.get("id") != record["id"]
+            lines = [
+                line
+                for line in self._prune(connection, directory)
+                if line.record is not None and line.record.get("id") != record["id"]
             ]
-            directory.write([*kept, record])
+            lines.append(Line.of(record))
+            if sum(len(line.raw) + 1 for line in lines) > MAX_BYTES:
+                raise LabelFileError("The labelled set is full")
+            directory.write(lines)
 
     def refresh(self, connection: Connection) -> int:
         """Drop stale copies and return how many segments remain."""
         with self._files.locked() as directory:
-            records = directory.read()
-            kept = self._current(connection, records)
-            if len(kept) != len(records):
-                directory.write(kept)
-            return len(kept)
+            return len(self._prune(connection, directory))
 
     def reconcile(self) -> None:
         with psycopg.connect(

@@ -167,6 +167,10 @@ def create_app(
         while True:
             try:
                 await asyncio.to_thread(store.reconcile)
+            except LabelFileError as error:  # fixed messages: no paths or message text
+                logging.getLogger(__name__).warning(
+                    "Could not re-check the labelled set: %s", error
+                )
             except Exception:  # the loop must survive; details may carry private text
                 logging.getLogger(__name__).warning("Could not re-check the labelled set")
             await asyncio.sleep(RECONCILE_SECONDS)
