@@ -10,7 +10,7 @@ stateDiagram-v2
   open --> snoozed: snooze (user)
   snoozed --> open: wake time reached (system)
   snoozed --> open: unsnooze (user)
-  open --> done: done (user) or auto-resolve (pipeline)
+  open --> done: done (user), auto-resolve (pipeline) or aged out (system)
   snoozed --> done: done (user) or auto-resolve (pipeline)
   open --> dismissed: not-a-task or wrong (user)
   snoozed --> dismissed: not-a-task or wrong (user)
@@ -25,6 +25,10 @@ stateDiagram-v2
 - Pipeline events that keep the status: `merge_sources`, `refresh` (an edited source replaced the
   text), `maybe_done` and `maybe_withdrawn` (both set the `maybe_done` flag).
 - `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.
+- The worker ages out an open `fyi` 7 days after it was created or last changed, so an undone or
+  woken one gets another 7 days. It leaves a snoozed `fyi` alone until it wakes.
+- The worker skips an item or candidate that another transaction has locked and looks again on
+  its next run, so an owner action in progress always wins.
 - Auto-closed items stay in "Recently closed" for 7 days with one-click undo.
 - Purge removes the item and its events.
 
@@ -58,6 +62,8 @@ stateDiagram-v2
 - A pending candidate older than 30 days cannot be approved or edited. Candidates created before
   source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
+- The vault service rechecks consent and sources before each `upsert` and holds it as pending while
+  either check fails. A `retract` always runs and wins over an `upsert` of the same note.
 - Retention ageing out a body does **not** retract: the sender did not ask for that.
 - `rejected` text is kept 30 days so it is not proposed again.
 - Manual notes (`note <text>`, web) skip the candidate machine.

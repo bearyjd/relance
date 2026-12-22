@@ -144,3 +144,41 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
             ).status_code
             == 401
         )
+
+
+def test_a_deep_link_shows_one_item_to_the_signed_in_owner() -> None:
+    views, sessions = MagicMock(spec=ItemViews), MagicMock(spec=Sessions)
+    token, conversation = secrets.token_urlsafe(32), uuid4()
+    sessions.active.side_effect = lambda value: value == token
+    sessions.csrf.return_value = "fixture-csrf"
+    row = {
+        "ref": 12,
+        "kind": "ask",
+        "status": "done",
+        "updated_at": datetime(2026, 2, 3, tzinfo=UTC),
+        "source_revision": "0" * 64,
+        "summary": "<synthetic item>",
+        "confidence": 0.9,
+        "title": "Fixture",
+        "conversation_id": conversation,
+        "source_ids": [],
+    }
+    views.find.side_effect = lambda ref: [row] if ref == 12 else []
+    app = create_app(
+        MagicMock(spec=IngestStore),
+        sessions,
+        MagicMock(),
+        ["relance.example.test"],
+        item_views=views,
+    )
+    with TestClient(app, base_url="https://relance.example.test", follow_redirects=False) as client:
+        assert client.get("/i/12").headers["location"] == "/login"
+        views.find.assert_not_called()
+        client.cookies.set(SESSION, token, domain="relance.example.test")
+        page = client.get("/i/12")
+        assert page.status_code == 200 and "Item 12" in page.text
+        assert "&lt;synthetic item&gt;" in page.text and "<synthetic item>" not in page.text
+        assert f'action="/items/{conversation}/12"' in page.text
+        assert client.get("/i/13").status_code == 404
+        assert client.get(f"/i/{2**63}").status_code == 422
+        assert client.get("/i/0").status_code == 422

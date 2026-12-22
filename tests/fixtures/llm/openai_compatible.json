@@ -1,0 +1,23 @@
+{
+  "id": "chatcmpl-fixture",
+  "object": "chat.completion",
+  "created": 0,
+  "model": "fixture-model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"items\": [{\"kind\": \"ask\", \"who\": \"p1\", \"summary\": \"Send the draft to [[relance-00000000000000000000000000000000-0]]\", \"sources\": [\"m1\"], \"confidence\": 0.9, \"directed_at_me\": true, \"due_date\": null, \"due_hint\": null, \"same_as\": null}], \"knowledge\": [{\"kind\": \"link\", \"subject\": \"Draft\", \"text\": \"Draft lives at [[relance-00000000000000000000000000000000-0]]\", \"sources\": [\"m1\"], \"confidence\": 0.8}], \"resolutions\": []}",
+        "refusal": null
+      },
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 26,
+    "completion_tokens": 83,
+    "total_tokens": 109
+  }
+}

@@ -16,6 +16,7 @@
         {% if search_enabled %}<a href="/search">Search</a>{% endif %}
         {% if contacts_enabled %}<a href="/contacts">Contacts</a>{% endif %}
         {% if knowledge_enabled %}<a href="/knowledge">Knowledge</a>{% endif %}
+        {% if labelling_enabled %}<a href="/label">Label</a>{% endif %}
         <a href="/settings">Settings</a>
         <form action="/logout" method="post">
           <input type="hidden" name="csrf" value="{{ csrf }}">

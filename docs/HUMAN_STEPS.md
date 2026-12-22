@@ -27,7 +27,7 @@ Mount the verifier at the path in `RELANCE_WEB_PASSWORD_FILE`. Set
 configured UI runs with one worker. For a host-side process, use:
 
 ```sh
-uv run uvicorn relance.web.browser:from_env --factory --host 127.0.0.1 --workers 1 --no-access-log
+uv run python -m relance.serve web relance.web.browser:from_env 127.0.0.1
 ```
 
 Serve that loopback port over HTTPS with Tailscale Serve and restrict access to
@@ -100,6 +100,9 @@ outside that mount. Configure these values locally before the first start.
   a literal value so Compose preserves its dollar signs.
 - `RELANCE_WEB_HOSTS` includes the Tailscale HTTPS hostname. Keep `localhost`
   in the list if you also use the loopback health probe.
+- `RELANCE_WEB_ORIGIN` is the same address as an origin, such as
+  `https://` followed by that hostname, without a trailing slash. Highlights link
+  to it. The default, `http://localhost:8000`, does not open from your phone.
 
 Start with `podman compose -p relance-live -f compose.yaml -f compose.signal.yaml up -d --build`.
 The live gateway checks that the socket returns exactly the configured account
@@ -111,6 +114,105 @@ Run the owner-operated read-only contract check documented in
 The live overlay has not been tested with a linked account.
 [Signal CLI v0.14.11 manual](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
 
+## Background worker
+
+The `worker` service needs no setup. Set `RELANCE_CRM_ENABLED=false` or
+`RELANCE_KNOWLEDGE_ENABLED=false` in `.env` to stop that consumer's scheduled
+changes. Deletions still apply to both. Check it with:
+
+```sh
+podman compose exec worker python -c \
+  'import urllib.request as r; print(r.urlopen("http://127.0.0.1:8000/healthz").read().decode())'
+```
+
+It reports extraction dispatch as `disabled` and counts the messages waiting for it.
+The status is `degraded` while a job is failing or overdue. If a job stays overdue
+with no failures, it is hanging: restart the `worker` service.
+
+## Knowledge vault
+
+Approved notes and manual notes are written as Markdown files to the `vault` volume, and need no
+setup. Copy them out with:
+
+```sh
+mkdir -p vault-copy && podman compose exec -T vault tar -c -C /run/relance/vault . | tar -x -C vault-copy
+```
+
+A copy is not updated: delete it when you no longer need it, because later deletions only reach the
+volume. You may rename, move and edit files in the volume itself. Keep the `relance_id` line at the
+top, since a renamed file is found by it when its source is deleted. Do not put other tools' private
+files there: a file the service cannot read keeps removals retrying.
+
+Check it like the worker, with `vault` as the service name. `pending` counts notes waiting for consent
+or for a retry. While `retrying` is above zero, look for `vault_delivery_failed` in the service's log.
+
+## Logs, health and metrics
+
+Each service writes one JSON object per line: a fixed event name, and for a failure the error class
+and the line of Relance code that raised it (`at`). Error messages are never written, because they
+can quote a message, a name or a number. To learn why a service did not start, read the code at
+`at`. A live gateway that cannot confirm your account logs `signal_owner_unverified`. A record from a library shows as `external_log`, with its logger. PostgreSQL's log keeps only
+fatal errors and its own operating notices, without details or statements. signal-cli writes its own
+logs, which Relance does not filter: treat them as private.
+
+The ingest, gateway, worker, relay and vault services answer `/metrics` with counts and states, on
+their internal networks only. Read one with:
+
+```sh
+podman compose exec -T worker python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/metrics').read().decode())"
+```
+
+The gateway's `/healthz` shows the link as `up`, `down` or `unknown` (nothing is asking to receive).
+Settings lists the conversations with queued or failed extraction work.
+
+## Label your evaluation set
+
+The labelling page is off by default. It lets you turn stored messages from
+enabled conversations into the eval set described in [EVAL.md](EVAL.md). It
+writes only `data/eval/labelled.jsonl` in this checkout, which git ignores.
+
+For a host-side web process, set `RELANCE_LABELLING=true` and restart it. For
+rootless Podman, create the directory, hand it to the container user, and add the
+overlay to the command you already use to start the stack:
+
+```sh
+mkdir -p data/eval && podman unshare chown -R 10001:10001 data/eval
+podman compose -p relance-live -f compose.yaml -f compose.signal.yaml \
+  -f compose.labelling.yaml up -d
+```
+
+Open `/label`, pick a conversation, mark the first and last message of a segment,
+and fill in what extraction should produce. When you are done, restart without the
+overlay, take the files back with `podman unshare chown -R 0:0 data/eval`, and
+score the set. The overlay has not been tested with rootful Docker.
+
+```sh
+uv run python scripts/eval.py --baseline eval/baseline.json \
+  --corpus data/eval/labelled.jsonl --report data/eval/report.json
+```
+
+The scorer only runs the offline `FakeLLM`. Exit status 1 is expected, because
+the committed thresholds describe the synthetic corpus. Exit status 2 means the
+set was refused. It needs at least one `ask`, one `commitment`, one due date, one
+knowledge label and one resolution before it can be scored.
+
+The file holds real message text in the clear. While the page is turned on, a
+segment is removed within about a minute of one of its messages being deleted,
+edited or erased by retention. While it is off nothing re-checks the file, so
+delete it when you no longer need it, along with any copy you made. Editing message
+text in the file by hand removes that segment at the next check.
+
+Keep one JSON object per line. A line that is not one cannot be traced to its
+messages, so it is never checked or removed, even if it holds text you have since
+deleted. The other lines are still checked, but `/label` answers "Relance storage
+unavailable", saving is refused and the web log repeats `label_recheck_failed`. Repair or delete
+the line.
+
+Disabling a conversation does not remove segments you already labelled. Starting
+the page against a different or restored database removes segments it cannot
+match, including any whose stored message can no longer be decrypted.
+
 ## Signal link alerts
 
 Set `RELANCE_NTFY_TOPIC_URL` to your HTTPS topic URL to enable alerts. Each
@@ -121,8 +223,9 @@ account can trigger a silence alert. Database downtime closes the ingest
 subscription and the follower reconnects after PostgreSQL recovers.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
-The Compose migration service keeps the database bootstrap credential. Web and
-ingest use separate generated database users. The first provisioning
+The Compose migration service keeps the database bootstrap credential. Web,
+ingest, the worker, the vault and the relay use separate generated database users.
+The worker, the vault and the relay have no field key. The first provisioning
 transaction binds the database to its deployment mode, owner ACI, and field
 key. Preserve the `field` volume together with the database backup. A database
 with a missing or different field key must recover its matching key before
@@ -133,6 +236,82 @@ the alert timing and topic even though the message is fixed. A publishing
 failure is recorded as a generic service warning. The health timer observes
 the active receive stream, so it measures event silence only while ingest is
 connected. An ntfy alert does not interrupt that receive stream.
+
+## Getting notified of highlights
+
+Signal may not notify you about a message in Note to Self. Two settings can help.
+Both are off by default. Set them in `.env`, then recreate the gateway with your
+usual `up -d` command.
+
+- `RELANCE_SIGNAL_NOTIFY_SELF=true` makes signal-cli send each relay message,
+  command answers included, as a normal message to yourself, which Signal may
+  notify you about.
+- `RELANCE_NTFY_HIGHLIGHTS=true` publishes the fixed text `Relance: new highlight`
+  to `RELANCE_NTFY_TOPIC_URL` after highlights are posted. It needs that HTTPS
+  topic URL, and the gateway refuses to start without it. Subscribe to the topic
+  in the ntfy app on your phone.
+
+The ping holds no names, counts, message text or links. It is sent once for the
+highlights posted together, never in quiet hours (21:00 to 07:00 UTC) and not
+for command answers. It is best effort: it is tried once, so a failure loses that
+ping, never the highlight, and logs a warning without the URL. A highlight whose
+delivery was not confirmed gets no ping.
+
+After linking, turn on one setting at a time and see which reaches your lock
+screen.
+
+## Import a WhatsApp export
+
+This is optional. The parser has not been checked against a real export, so try a short chat first.
+
+1. In WhatsApp, export the chat without media. Unzip it if you get a zip file.
+2. In Settings, create a WhatsApp conversation for that chat and choose the text file.
+3. Check the dates, choose the participant who is you, and import.
+
+Later exports of the same chat go into the same conversation and add only new messages. If you
+answered wrongly the first time, disable that conversation and create a new one. Delete the
+export from your computer yourself: Relance only drops its own copy.
+
+To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
+the conversations on both sides before you merge. You can undo a merge on the same page.
+
+## WhatsApp bridge (optional, untested against the live service)
+
+**Ban risk.** WhatsApp says an account
+[may be temporarily or permanently banned](https://faq.whatsapp.com/general/download-and-installation/about-linked-devices)
+for linking an unofficial app, and its [terms](https://www.whatsapp.com/legal/terms-of-service)
+forbid automated or unauthorised collection. A bridge such as
+[mautrix-whatsapp](https://github.com/mautrix/whatsapp) is an unofficial app linked to your account.
+Losing the account is possible. Importing exports carries none of this risk.
+
+Relance's adapter is tested only against a simulator. It only reads, but the bridge can still send to
+WhatsApp if a Matrix client posts in a bridged room, and it may send receipts. Run the homeserver and
+the bridge yourself, keep them private, and post nothing in those rooms.
+
+1. Set up your homeserver and the bridge, with room encryption off: encrypted rooms are not read.
+2. Create a separate Matrix account for Relance. Join it to only the rooms you want read, and give it
+   a power level too low to post. Relance never joins a room itself.
+3. Put that account's access token alone in a file outside the checkout, readable by user 10001
+   in the container and by nobody else (`podman unshare chown 10001:10001 FILE`, mode `0400`).
+4. In `.env`, set `RELANCE_MATRIX_ORIGIN` (`https://`, or `http://` to a single-label host name),
+   `RELANCE_MATRIX_TOKEN_PATH` (that file) and `RELANCE_MATRIX_SELF`: every Matrix user ID that is
+   you, separated by commas, including your own WhatsApp ghost user if the bridge uses one for you.
+   Set `RELANCE_MATRIX_BOTS` to the bridge's bot user (mautrix-whatsapp's default is
+   `@whatsappbot:your.server`). A wrong value here erases disappearing messages when their timer
+   runs out, instead of keeping them.
+5. Add `-f compose.yaml -f compose.bridge.yaml` to your usual `up -d` command. Connect the
+   homeserver to the `matrix` network, or use an address the ingest container can reach.
+6. In Settings, enter each room's ID and enable it. Messages from before that moment are not stored.
+
+Look for `bridge_read_failed`, `bridge_failed` and `bridge_history_cut_short` in the ingest log: the
+health check does not report this adapter.
+To turn it off, recreate the stack without the override file. Deletions made on WhatsApp while it is
+off are applied when you turn it on again. Messages are caught up to 10,000 events per room.
+
+Disappearing messages are kept, as for Signal: the bridge bot's "Message disappeared" redaction is
+ignored. One whose timer ran out before the adapter read it cannot be stored. Bridged messages carry
+no timer badge. A message you "delete for me" on your phone may be erased here too, because the
+bridge redacts it like any other deletion.
 
 ## Isolated subscription CLI worker
 

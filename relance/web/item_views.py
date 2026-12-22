@@ -20,13 +20,21 @@ class ItemViews:
     def list_rows(self, view: str) -> list[DictRow]:
         if view not in VIEWS:
             raise ValueError("Unknown item view")
+        return self._rows(view, None)
+
+    def find(self, ref: int) -> list[DictRow]:
+        """The numbered item in any state, or nothing if its conversation is not enabled."""
+        return self._rows(None, ref)
+
+    def _rows(self, view: str | None, ref: int | None) -> list[DictRow]:
         with psycopg.connect(
             self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
         ) as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             rows = connection.execute(
                 """
-                SELECT item.id, item.ref, item.kind, item.status, item.confidence, item.updated_at,
+                SELECT item.id, item.ref, item.kind, item.channel, item.status, item.confidence,
+                       item.updated_at,
                        CASE WHEN item.source_redacted OR safety.hidden THEN 'Source deleted'
                             ELSE item.summary END AS summary,
                        CASE WHEN NOT safety.hidden THEN item.due_hint END AS due_hint,
@@ -60,7 +68,9 @@ class ItemViews:
                         ) source
                   ) src ON NOT item.source_redacted AND NOT safety.hidden
                  WHERE conversation.enabled AND (
-                       (%(view)s = 'today' AND item.status = 'open')
+                       item.ref = %(ref)s::bigint
+                    OR (%(view)s = 'today' AND (item.status = 'open'
+                        OR (item.status = 'snoozed' AND item.snoozed_until <= now())))
                     OR (%(view)s = 'waiting-on-me'
                         AND item.kind IN ('ask', 'commitment', 'question')
                         AND item.status IN ('open', 'snoozed'))
@@ -73,7 +83,7 @@ class ItemViews:
                           item.score DESC, item.created_at, item.ref
                  LIMIT 101
                 """,
-                {"view": view},
+                {"view": view, "ref": ref},
             ).fetchall()
             revisions = source_revisions(connection, [row["id"] for row in rows])
             for row in rows:

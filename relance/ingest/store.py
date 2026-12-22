@@ -1,6 +1,7 @@
-"""Transactional default-deny storage for enabled Signal conversations."""
+"""Transactional default-deny storage for enabled conversations."""
 
 import asyncio
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
+from relance.db.limits import LIMITS
 
 from .envelope import Address, ConversationType, Json, aci, message_address
 from .identity import resolve_identity
@@ -21,6 +23,7 @@ from .message_types import Deletion, Reaction, edit_body, message_action, messag
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MAX_TS = 253402300799999
 MAX_WINDOW_BODY_CHARS = 12_000
+ROOM_ID = re.compile(r"![A-Za-z0-9._~=+/-]{1,200}(:[A-Za-z0-9.:\[\]-]{1,200})?")
 MESSAGE_COLUMNS = sql.SQL(
     "id, from_me, author_key, sent_at, sent_ts_ms, kind, body_enc, key_version, "
     "quote_author_key, quote_ts_ms, mentions_me, expires_in_seconds, edited_at"
@@ -73,16 +76,7 @@ class IngestStore:
         self._owner = str(owner)
 
     def _connect(self) -> psycopg.Connection[DictRow]:
-        return psycopg.connect(
-            self._database_url,
-            row_factory=dict_row,
-            connect_timeout=3,
-            options="-c statement_timeout=5000",
-            tcp_user_timeout=5000,
-            keepalives_idle=5,
-            keepalives_interval=2,
-            keepalives_count=2,
-        )
+        return psycopg.connect(self._database_url, row_factory=dict_row, **LIMITS)
 
     def ready(self) -> bool:
         try:
@@ -91,6 +85,15 @@ class IngestStore:
         except psycopg.Error:
             return False
         return True
+
+    def last_event_age(self) -> float | None:
+        """Seconds since ingest last recorded a change, or None before the first one."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT GREATEST(0, extract(epoch FROM clock_timestamp() - created_at))::float8 "
+                "AS age FROM ingest.events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        return None if row is None else float(row["age"])
 
     async def writer_ready(self) -> bool:
         try:
@@ -168,13 +171,77 @@ class IngestStore:
                 raise ValueError("Conversation type conflicts with existing setting")
             return UUID(str(row["id"]))
 
+    def create_whatsapp(
+        self,
+        kind: ConversationType,
+        title: str,
+        *,
+        knowledge: bool,
+        transaction: psycopg.Connection[DictRow],
+    ) -> UUID:
+        """Create and enable a conversation for exports, which name no chat identifier."""
+        title = title.replace("\x00", "").strip()
+        if kind not in ("direct", "group") or not 1 <= len(title) <= 200:
+            raise ValueError("Invalid conversation")
+        identifier = uuid4()
+        transaction.execute(
+            "INSERT INTO ingest.conversations (id, channel, external_id, type, title, enabled, "
+            "knowledge_enabled, enabled_at) VALUES (%s, 'whatsapp', %s, %s, %s, true, %s, now())",
+            (identifier, str(identifier), kind, title, knowledge),
+        )
+        return identifier
+
+    def enable_whatsapp(
+        self,
+        conversation: UUID,
+        *,
+        knowledge: bool,
+        transaction: psycopg.Connection[DictRow],
+    ) -> bool:
+        row = transaction.execute(
+            "UPDATE ingest.conversations SET enabled = true, knowledge_enabled = %s, "
+            "enabled_at = now(), disabled_at = NULL "
+            "WHERE channel = 'whatsapp' AND id = %s AND NOT enabled RETURNING id",
+            (knowledge, conversation),
+        ).fetchone()
+        return row is not None
+
+    def enable_bridged(
+        self,
+        room: str,
+        kind: ConversationType,
+        title: str,
+        *,
+        knowledge: bool,
+        transaction: psycopg.Connection[DictRow],
+    ) -> UUID:
+        """Allow one Matrix room of the WhatsApp bridge, named by its room ID."""
+        room, title = room.strip(), title.replace("\x00", "").strip()
+        if not ROOM_ID.fullmatch(room) or kind not in ("direct", "group"):
+            raise ValueError("Invalid room")
+        if not 1 <= len(title) <= 200:
+            raise ValueError("Invalid conversation")
+        row = transaction.execute(
+            "INSERT INTO ingest.conversations (channel, external_id, type, title, enabled, "
+            "knowledge_enabled, enabled_at) VALUES ('whatsapp', %s, %s, %s, true, %s, now()) "
+            "ON CONFLICT (channel, external_id) DO UPDATE SET enabled = true, "
+            "knowledge_enabled = EXCLUDED.knowledge_enabled, title = EXCLUDED.title, "
+            "enabled_at = CASE WHEN ingest.conversations.enabled THEN "
+            "ingest.conversations.enabled_at ELSE now() END, disabled_at = NULL "
+            "WHERE ingest.conversations.type = EXCLUDED.type RETURNING id",
+            (room, kind, title, knowledge),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Conversation type conflicts with existing setting")
+        return UUID(str(row["id"]))
+
     def disable(
         self, conversation: UUID, *, transaction: psycopg.Connection[DictRow] | None = None
     ) -> bool:
         with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "UPDATE ingest.conversations SET enabled = false, disabled_at = now() "
-                "WHERE channel = 'signal' AND id = %s AND enabled RETURNING id",
+                "WHERE id = %s AND enabled RETURNING id",
                 (conversation,),
             ).fetchone()
             return row is not None
@@ -389,24 +456,35 @@ class IngestStore:
             )
         if target is None or target.erased:
             return None
+        self._erase(connection, conversation, target.id, target.author_key, event.target_timestamp)
+        return target.id
+
+    @staticmethod
+    def _erase(
+        connection: psycopg.Connection[DictRow],
+        conversation: UUID,
+        message: UUID,
+        author_key: str,
+        sent: int,
+    ) -> None:
+        """Remove a body and everything that repeats it, and announce the erasure."""
         connection.execute(
             "UPDATE ingest.messages SET body_enc = NULL, erased_at = now(), "
             "erased_reason = 'remote', "
             "quote_author_key = NULL, quote_ts_ms = NULL WHERE id = %s",
-            (target.id,),
+            (message,),
         )
-        connection.execute("DELETE FROM ingest.attachments WHERE message_id = %s", (target.id,))
-        connection.execute("DELETE FROM ingest.reactions WHERE message_id = %s", (target.id,))
+        connection.execute("DELETE FROM ingest.attachments WHERE message_id = %s", (message,))
+        connection.execute("DELETE FROM ingest.reactions WHERE message_id = %s", (message,))
         dependents = connection.execute(
             "UPDATE ingest.messages SET quote_author_key = NULL, quote_ts_ms = NULL "
             "WHERE conversation_id = %s AND quote_author_key = %s AND quote_ts_ms = %s "
             "RETURNING id",
-            (conversation, target.author_key, event.target_timestamp),
+            (conversation, author_key, sent),
         ).fetchall()
-        append_event(connection, "message.erased", conversation, target.id)
+        append_event(connection, "message.erased", conversation, message)
         for dependent in dependents:
             append_event(connection, "message.quote_erased", conversation, dependent["id"])
-        return target.id
 
     def _edit(
         self,
@@ -425,22 +503,34 @@ class IngestStore:
             or (target.kind == "text" and not body)
         ):
             return None
+        changed = self._replace_body(connection, conversation, target.id, edit_sent, body)
+        return target.id if changed else None
+
+    def _replace_body(
+        self,
+        connection: psycopg.Connection[DictRow],
+        conversation: UUID,
+        message: UUID,
+        edit_sent: int,
+        body: str,
+    ) -> bool:
+        """Store an edit unless a later one is already there."""
         edited_at = EPOCH + timedelta(milliseconds=edit_sent)
         changed = connection.execute(
             "UPDATE ingest.messages SET body_enc = %s, key_version = %s, edited_at = %s "
             "WHERE id = %s AND (edited_at IS NULL OR edited_at < %s) RETURNING id",
             (
-                self._protector.protect("message", target.id, body),
+                self._protector.protect("message", message, body),
                 self._protector.key_version,
                 edited_at,
-                target.id,
+                message,
                 edited_at,
             ),
         ).fetchone()
         if changed is None:
-            return None
-        append_event(connection, "message.edited", conversation, target.id)
-        return target.id
+            return False
+        append_event(connection, "message.edited", conversation, message)
+        return True
 
     def _react(
         self,
@@ -519,7 +609,7 @@ class IngestStore:
         with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "UPDATE ingest.conversations SET knowledge_enabled = %s "
-                "WHERE channel = 'signal' AND id = %s AND enabled RETURNING id",
+                "WHERE id = %s AND enabled RETURNING id",
                 (enabled, conversation),
             ).fetchone()
             return row is not None
@@ -527,8 +617,8 @@ class IngestStore:
     def configured_conversations(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
             return connection.execute(
-                "SELECT id, external_id, type, title, enabled, knowledge_enabled "
-                "FROM ingest.conversations WHERE channel = 'signal' ORDER BY title, id"
+                "SELECT id, channel, external_id, type, title, enabled, knowledge_enabled "
+                "FROM ingest.conversations ORDER BY title, id"
             ).fetchall()
 
     def conversation_policy(self, conversation: UUID) -> dict[str, Any] | None:

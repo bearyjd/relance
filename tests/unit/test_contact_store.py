@@ -22,7 +22,7 @@ def test_scoped_contact_store_returns_only_records_available_to_the_page() -> No
         view.render(connection, contact, lambda page: page)
 
     connection.reset_mock()
-    scope = {"id": conversation, "title": "Fixture conversation"}
+    scope = {"id": conversation, "title": "Fixture conversation", "channel": "signal"}
     owner = {"display_name": "Synthetic contact", "vip": False}
     notes: list[dict[str, object]] = [{"subject": "Synthetic note", "body": "Private fixture"}]
     items: list[dict[str, object]] = [{"summary": "Synthetic item"}]

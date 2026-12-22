@@ -45,8 +45,8 @@ flowchart LR
   RL --> DB
   WEB[web] --> DB
   WEB --> ING
-  RL --> NTFY[ntfy ping]
-  WK --> SINKS[vault, webhook]
+  GW --> NTFY[ntfy: fixed text]
+  DB --> VT[vault: approved notes as Markdown]
 ```
 
 | Process | Holds | Cannot |
@@ -54,8 +54,9 @@ flowchart LR
 | `signal-cli` | account keys | be reached over TCP |
 | `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
 | `ingest` | allowlist, messages, identity | send |
-| `worker` | extraction, items, knowledge, sinks, retention | reach signal-cli |
+| `worker` | event collection, source redactions, scheduled transitions; later extraction and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
 | `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
+| `vault` | the Markdown vault volume | reach the network beyond Postgres; read a note except to deliver it |
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
 | `web` | UI | reach signal-cli |
 
@@ -66,6 +67,7 @@ Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{f
 - It exposes `POST /self-message {text}`. There is **no recipient parameter anywhere**. It builds `send` with `noteToSelf: true` and nothing else addressable.
 - JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and `startLink`/`finishLink` from the runbook command only. Everything else raises.
 - Separate bearer tokens for the ingest stream, the self stream and `/self-message`.
+- `POST /ping` takes no input and uses the `/self-message` token. When the ping is enabled it publishes one fixed text to the owner's HTTPS ntfy topic, whose URL only the gateway holds.
 - A second guard rejects any outbound params carrying `recipient`, `groupId` or `username`.
 
 ### Delivery guarantee
@@ -75,6 +77,44 @@ signal-cli acknowledges to Signal's server once it has cached an envelope, not o
 ### Splitting consumers
 
 The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes, expiry and purge are events too. Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
+
+### Worker
+
+`relance.worker` runs a short list of named jobs (`build_jobs`), each on its own schedule. A failing
+job retries after 5 seconds, doubling up to 5 minutes, and the others carry on. Every job commits or
+rolls back as a whole, so a restart resumes from the database.
+
+| Job | Every | Runs when |
+|---|---|---|
+| `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
+| `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
+| `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
+
+Both settings accept `true` (the default) or `false`. Erasures reach items and knowledge even when
+their consumer is off.
+
+Extraction dispatch is disabled in every deployment mode, with no setting to enable it. Collected
+work stays in `core.extraction_pending`. The worker's `/healthz`, reachable only on the internal
+database network, reports the disabled dispatch, the pending count and each job's failures and last
+success. Its status is `degraded` while a job is failing, or when a job has had no success for its
+interval plus 5 minutes, which also covers one that hangs. The worker's database role cannot insert
+items, candidates or notes, and the process holds only its database password and the ingest read token.
+
+### Observability
+
+`relance.serve` installs one log formatter before any application code runs. A line holds a known
+event name, checked values (job name, row ID, delay), and for an exception its class and the deepest
+Relance source line. It never formats a record's message or arguments, so a library or an exception
+cannot put a body, name or number in the log. PostgreSQL is set to leave rows and statements out of
+its own log.
+
+`/metrics` gives counts and states in the Prometheus text format, with labels only from closed sets
+(job, state, task). Ingest, the gateway, the worker, the relay and the vault serve it on their
+internal networks; the web service, the only published port, does not. A failed segment is a
+conversation with queued messages for which a provider attempt has failed. Settings lists queued and
+failed segments of enabled conversations; the web role reads only the conversation and attempt count
+of that queue.
 
 ## Q1. Signal access
 
@@ -121,7 +161,7 @@ A message is identified by (conversation, author, sent timestamp).
 
 **Not propagated:** "delete for me" on your phone, and disappearing timers. Only delete-for-everyone, retention and purge erase data. A sender who set a timer will expect their message to be gone; Relance keeps it up to the retention period, and derived items and notes longer.
 
-**Enabling a conversation** without having stored anything from it: Settings lists contacts and groups live from `listContacts`/`listGroups` through the gateway. Names of non-enabled conversations are shown and never saved.
+**Enabling a conversation** without having stored anything from it: Settings lists contacts and groups live from `listContacts`/`listGroups` through the gateway. Names of non-enabled conversations are shown and never saved. A WhatsApp conversation is created there by name instead, because an export has no identifier.
 
 ## Q3. Extraction quality
 
@@ -193,6 +233,7 @@ erasure invalidates the saved example, even when it affected an uncited input. E
 - Signal ACI (UUID) is the primary key; phone numbers are optional and many senders will have none.
 - Same ACI with a new number: update. Same number on a new ACI: **never** auto-merge (numbers get recycled).
 - WhatsApp exports give only display names or numbers. Merges are suggested, never automatic.
+- A merge is suggested when a WhatsApp-only contact and a Signal contact visible in enabled chats have the same name, ignoring case, spacing, compatibility forms and invisible characters. Names are chosen by senders, so the page shows where and how often each wrote, gives each a reference and first-seen time the sender cannot choose, spells out hidden characters, and flags a name two Signal contacts use with their order of first appearance. Merged rows carry the same marks and the merge time. The owner confirms each pair; the WhatsApp contact moves into the Signal one, and undo moves it back. Dismissals are stored as identity pairs. Phone numbers and look-alike letters are not matched.
 - Items and candidates point at an **identity**, not a contact. Merge and undo move one pointer; `merge_log` records it.
 
 **Trade-off:** you will merge some people by hand. A wrong automatic merge would put one person's notes on another's page.
@@ -212,6 +253,53 @@ See `THREAT_MODEL.md`.
 WhatsApp says an account [may be temporarily or permanently banned](https://faq.whatsapp.com/general/download-and-installation/about-linked-devices) for linking an unofficial app, and its [terms](https://www.whatsapp.com/legal/terms-of-service) forbid automated or unauthorised collection. (b) and (c) both carry that risk.
 
 **Recommendation:** (a) first; (b) behind a flag, off; not (c). Our adapter only reads Matrix events, as a user whose room power level cannot send. The bridge itself can still send if another Matrix client posts in the room, and it emits receipts, so the homeserver must be private and yours.
+
+**Bridge adapter (untested against the live service).** Off by default: `compose.bridge.yaml` turns
+it on inside `ingest`, which then gets a network out to your homeserver. It is tested only against an
+in-process simulator.
+
+- **Reads only.** `GET` on `/sync`, on a room's `/messages` and on a member's state, and nothing else.
+  A request hook refuses any other method or path before it leaves. No join, read receipt or typing
+  notice is sent, and `/sync` asks to stay offline.
+- **Allowlist.** You enable a room by its room ID in Settings. `/sync` returns every room the account
+  has joined; content of rooms you did not configure is dropped in memory, never stored or logged.
+  Only messages dated after the room was enabled are stored. A disabled room still takes deletions.
+- **Edits and redactions.** `ingest.bridge_events` maps event IDs to messages. An edit replaces the
+  body if its sender wrote the original. A redaction erases the message like a Signal remote delete;
+  redacting an edit erases the whole message. Quoted text in replies is dropped.
+- **Disappearing timers.** The bridge enforces a timer by having its bot redact the event with the
+  reason "Message disappeared". That redaction is ignored, so the message is kept; the same reason
+  from any other sender erases. This relies on mautrix source, not on a live bridge. "Delete for me"
+  reaches Matrix as an ordinary redaction, so for bridged rooms it may erase too.
+- **Gaps.** A room that was too busy for one `/sync` is paged back to the last position. Messages
+  are kept from the newest 10,000 events; beyond that they are lost and a warning is logged, but
+  redactions are still read back to the last position.
+- **Short transactions.** Events are written 50 to a transaction, so a long catch-up does not hold up
+  Signal ingest, and disabling the room stops it between two batches.
+- **Not read:** encrypted rooms, reactions, polls, membership changes. A bridge user is one identity
+  across rooms. Its ID holds a phone number, so only an HMAC of it under a key derived from the field
+  key is stored. The name the bridge gives it is stored as the contact name, and may be a number.
+- **A bridged room takes no export import,** which would store everything twice.
+
+**Import.** You create a WhatsApp conversation in Settings, which enables it, and upload an export
+into it. The upload stays in the web process's memory, for at most 10 minutes, while you confirm the
+date order and say which participant is you. The import holds the conversation row, checks that it is
+enabled, and writes bodies encrypted with one `message.created` event each. Signal conversations and
+disabled ones refuse. The web role has no write access to messages: two database functions do it.
+
+- **Dedupe:** by participant, written time and text, counting copies. A renamed participant, an edited
+  message, or a phone that changed time zone or platform no longer matches, and is added again.
+- **Times** are stored as written, read as UTC. An export names no time zone.
+- **Deletes:** where a later export shows "This message was deleted", stored messages from that
+  participant and time that it no longer shows are erased, with a `message.erased` event. The erased
+  row stays. Where there are more erased rows than such lines, no unknown line from that participant
+  and time is stored, so an older export cannot bring the text back. An export does not say which
+  message was deleted, so an edited message, or one missing from an older export, can be lost too if
+  it shares its written time with a deleted one.
+- **Answers:** the same file with a different date order or participant is refused. It would add
+  nothing, but the new answers would mislead later imports.
+- **Media** is stored as `[attachment]` or its caption. File names are dropped.
+- **Identity:** a name belongs to one conversation. The same name in two chats is two contacts.
 
 **Unverified:** the export text format. The FAQ page could not be fetched, so P4 fixtures come from known iOS and Android variants and must be checked against one of your exports.
 
@@ -254,13 +342,15 @@ for JSON using the schema in the instruction and validating the result locally.
 
 Structured output is validated locally with one retry. Participants are sent as `p1`, `p2`. `Redactor` swaps emails, phone numbers, IBANs, card numbers and URLs for placeholders and restores them after; it runs for every non-local provider. Names inside message text are **not** redacted.
 
+`ollama` and `openai_compatible` are configured only by `RELANCE_LLM_BASE_URL`, `RELANCE_LLM_MODEL`, an optional `RELANCE_LLM_API_KEY_FILE` and `RELANCE_LLM_LOCAL`. They count as non-local, and are redacted, unless `RELANCE_LLM_LOCAL=true`. That setting is accepted only for a loopback endpoint and a model not tagged `cloud`. A local `ollama` provider also asks `/api/show` before sending text, refuses a model that reports `remote_host` or `remote_model` under any name, and rejects a reply carrying either. Other forwarding, including anything behind `openai_compatible`, cannot be detected, so set it only for a model you know runs on this machine. Plain `http` is accepted only on loopback. No running service uses either provider yet.
+
 ## Getting your attention
 
-Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: digest ready") that opens the web UI. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
+Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: new highlight", with no link), off by default. The relay asks the gateway for it after highlights are confirmed sent, once per scheduler pass and never in quiet hours; it is tried once and its failure changes nothing about a highlight. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
 
 ## Web UI
 
-Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 password set from the CLI, `Secure; HttpOnly; SameSite=Lax` session, CSRF token on every state change, Host header allowlist, strict CSP. Bound to `127.0.0.1`; reached through `tailscale serve`. Views: Today, Waiting on me, Waiting on them, Knowledge queue, Contacts, Search, Settings, and `/i/<n>` deep links.
+Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 password set from the CLI, `Secure; HttpOnly; SameSite=Lax` session, CSRF token on every state change, Host header allowlist, strict CSP. Password attempts are limited to 5 a minute, counted in PostgreSQL before the check, so a restart does not reset them; a browser that has signed in before has its own count, so a stranger filling the other does not lock it out. Bound to `127.0.0.1`; reached through `tailscale serve`. Views: Today, Waiting on me, Waiting on them, Knowledge queue, Contacts, Search, Settings, and `/i/<n>` deep links.
 
 ## Relay and commands
 
@@ -272,13 +362,56 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 
 - The whole message must match (case-insensitive, 200 characters except `note`). Anything else is ignored silently.
 - Commands are read only from the self stream. Item numbers and candidate numbers are separate and never reused.
-- A quote-reply resolves through the outbound timestamp; `N` may be omitted only if that highlight had one reference.
+- A quote-reply resolves through the outbound timestamp; `N` may be omitted only if that highlight had one reference. An `N` the quoted message does not mention is refused, and so is any `N` when the relay does not recognise the quoted message, for example because Signal never confirmed it.
+- `done`, `snooze`, `approve` and `reject` apply to what the owner saw: the item or candidate as it was when the quoted message was sent, or when a typed command was written. If it, or a message behind an item, changed later, nothing happens and the reply says so. Each relay message records the version of every item and candidate it shows, read together with the text; a quote-reply needs that exact version. A typed command is compared with the time the last change was committed, not when it began. Editing a candidate's source blocks approval only, as on the web.
+- The relay has no access to tables outside its own. It calls database functions that check consent, sources and revisions; candidate decisions go through `knowledge.decide_candidate`. It cannot write the encrypted feedback that Done records on the web.
+- Every command within the limit gets one line, sent like every other relay message. `open` lists numbers and names. `digest` lists the five oldest open items and those due by today. `find` searches summaries and counts matching notes, and links to message search on the web. `who` accepts part of a name.
+- `note TEXT` stores the note and its vault delivery together. `ignore CONTACT` needs the whole name of exactly one contact and only leaves that contact's items out of digests and other highlights; ingest, items, `open` and `find` are unaffected. Sending it again undoes it.
 - Replays are dropped by timestamp; commands older than 24 h are not executed.
-- Loop prevention: the self chat is never ingested, and every relay send records its timestamp.
-- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key.
-- Highlights carry names and summaries only. URLs are stripped from summaries. Daily cap 12, batching window 5 minutes, quiet hours hold everything.
+- At most 20 commands a minute run, counted in PostgreSQL. A command over the limit is recorded and never run; the first one in a minute is answered, the rest are not.
+- Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
+- Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
+- The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
+- `why N` returns who, when, confidence and a link, not message text. `draft N` is to be written by the worker at the relay's request, so the relay never holds the body key. Until extraction is dispatched it answers that drafts are unavailable.
+- Highlights carry names and summaries only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source.
+
+| Highlight | When (owner's time zone) | Content |
+|---|---|---|
+| Digest | 07:30 daily | everything due today, then the 5 oldest open loops |
+| Instant alert | 5 minutes after the first waiting ask | open asks under 48 h old from a VIP or with a due date, each once |
+| Stale nudge | 12:00 daily | open loops unchanged for 7 days, once per change |
+| Candidate batch | 17:00 daily | subjects of candidates not announced before, each once |
+| Weekly review | Sunday 18:00 | counts and the 10 oldest open loops |
+
+- Item lines carry the item number and link to `/i/<n>`; candidate lines carry the candidate number, with one link to the review page. `fyi` items appear in no highlight. A snoozed item counts as open again from its wake time, here and in Today.
+- `relay.highlights` holds one row per scheduled occurrence, named by its local date, and one per announced item or candidate. The row is committed with the outbound row before sending, so neither a restart nor a clock change repeats or skips an occurrence. A daily highlight missed while the relay was down goes out late the same day, and a weekly review until the next one. An occurrence with nothing to say is settled silently.
+- The cap counts highlights, not command acknowledgements, per local day. A highlight that certainly never reached Signal (the gateway was unreachable, or it answered that it had not asked Signal to send) is released and tried again; any other failure may have been a delivery, so it is not repeated. A crash between the commit and the send can therefore lose one highlight.
 - **Residual:** text you forward to Note to Self that is exactly a command will run.
 
 ## Knowledge sinks
 
-Vault: one Markdown file per note under `people/` and `topics/`, filenames from a sanitised slug plus ID. Other people's text is escaped and quoted so it cannot become Obsidian embeds, remote images, HTML or plugin code blocks. Webhook: HTTPS, HMAC-signed, URL from the environment only. Retraction is sent on delete, expiry and purge.
+The vault is the only sink; the owner decided against a webhook. The `vault` service runs one job,
+`deliver_vault`, every 5 seconds on the worker's job runner. It is a separate process because it is
+the only one that mounts the vault volume, and its database role can read a note only through
+`knowledge.claim_vault_delivery`.
+
+- **Files.** One Markdown file per note: `people/` for notes on a contact and `person_fact`
+  candidates, `topics/` for the rest. The name is an ASCII slug of the title plus the note's ID, and
+  the front matter holds only that ID.
+- **Text.** Titles and bodies are treated as other people's text, whoever wrote the note. Every
+  character that Markdown, HTML or a common Obsidian plugin acts on becomes a numeric entity, and
+  the body is a blockquote. Entities are used because some plugins match the raw file, where a
+  backslash hides nothing. Links are therefore plain text.
+- **Consent and erasure.** Each claim locks the conversation, then rechecks it. A note is written
+  only while its conversation is enabled (with knowledge on, for a candidate's note) and no source is
+  erased. Otherwise its delivery stays pending. Turning consent off later leaves written files alone.
+- **Writes.** A file is written beside its target, synced and renamed into place before its delivery
+  is marked done, so a crash repeats the delivery. All paths are opened relative to the vault
+  directory without following symlinks, and a lock on that directory admits one writer.
+- **Removal.** A `retract` searches the whole vault and removes every file that has the note's ID in
+  its name or its `relance_id` line in the first 1 MiB. That covers files you renamed, moved or
+  edited. A copy stripped of both cannot be found. The search runs again if a file could not be read
+  or was moved meanwhile. A removal always wins over a write of the same note, and runs even when
+  `RELANCE_KNOWLEDGE_ENABLED` is `false`.
+- **Retries.** A failed delivery waits 5 seconds, doubling up to an hour, and is never abandoned.
+  Only the error class is recorded. `/healthz` is `degraded` while any delivery is being retried.

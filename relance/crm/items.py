@@ -12,6 +12,8 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
+from relance.db.limits import LIMITS
+
 Status = Literal["open", "snoozed", "done", "dismissed"]
 Actor = Literal["user", "pipeline", "system"]
 Resolution = Literal["user", "auto", "withdrawn", "aged_out"]
@@ -77,6 +79,24 @@ RULES = {
     Action.UNDO: Rule(frozenset({"done", "dismissed"}), "open", "user"),
 }
 
+FYI_LIFETIME = timedelta(days=7)
+# Owner snoozes win over ageing, and an item that was reopened, woken or otherwise changed gets
+# another full period. Rows held by an owner action are skipped and picked up on a later run.
+DUE = {
+    Action.WAKE: """
+        SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, closed_at
+          FROM crm.items
+         WHERE status = 'snoozed' AND snoozed_until <= %s
+         ORDER BY snoozed_until, id LIMIT %s FOR UPDATE SKIP LOCKED
+    """,
+    Action.AGED_OUT: """
+        SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, closed_at
+          FROM crm.items
+         WHERE status = 'open' AND kind = 'fyi' AND GREATEST(created_at, updated_at) <= %s
+         ORDER BY updated_at, id LIMIT %s FOR UPDATE SKIP LOCKED
+    """,
+}
+
 
 def rule_for(action: Action) -> Rule:
     if not isinstance(action, Action):
@@ -99,9 +119,7 @@ def plan_transition(
         raise InvalidTransition("Only snoozing takes an end time")
     if action == Action.WAKE and (state.snoozed_until is None or now < state.snoozed_until):
         raise InvalidTransition("The snooze window has not elapsed")
-    if action == Action.AGED_OUT and (
-        state.kind != "fyi" or now < state.created_at + timedelta(days=7)
-    ):
+    if action == Action.AGED_OUT and (state.kind != "fyi" or now < state.created_at + FYI_LIFETIME):
         raise InvalidTransition("Only an FYI at least seven days old can age out")
     return ItemState(
         status=rule.target,
@@ -145,10 +163,11 @@ def record_transition(
     action: Action,
     *,
     until: datetime | None = None,
+    now: datetime | None = None,
 ) -> ItemState:
     """Write a permitted transition and its event while the caller holds the item row lock."""
     # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
     updated = plan_transition(state, action, now, until=until)
     connection.execute(
         "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
@@ -193,12 +212,7 @@ class ItemStore:
         context = (
             nullcontext(transaction)
             if transaction is not None
-            else psycopg.connect(
-                self._url,
-                row_factory=dict_row,
-                connect_timeout=3,
-                options="-c statement_timeout=5000",
-            )
+            else psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         )
         with context as connection:
             if expected_sources is not None:
@@ -231,3 +245,18 @@ class ItemStore:
                 raise InvalidTransition("The item sources changed since its review")
             state = ItemState(**row)
             return record_transition(connection, item, state, action, until=until)
+
+    def apply_due(self, action: Action, *, now: datetime, limit: int = 100) -> int:
+        """Apply one time-based system transition to a batch of items that have reached it."""
+        if action not in DUE:
+            raise InvalidTransition("Only waking and ageing out run on a schedule")
+        if now.utcoffset() is None or type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("Scheduled transitions need an aware time and a bounded batch")
+        cutoff = now - FYI_LIFETIME if action == Action.AGED_OUT else now
+        with psycopg.connect(self._url, row_factory=dict_row, **LIMITS) as connection:
+            rows = connection.execute(DUE[action], (cutoff, limit)).fetchall()
+            for row in rows:
+                item = row.pop("id")
+                state = ItemState(**row)
+                record_transition(connection, item, state, action, now=now)
+            return len(rows)

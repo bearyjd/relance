@@ -16,7 +16,9 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
+from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
+from relance.logs import configure
 
 ROOT = Path("/run/relance")
 UID = 10001
@@ -25,6 +27,9 @@ APPS = {
     "web": "relance.web.browser:from_env",
     "ingest": "relance.ingest.app:from_env",
     "gateway": "relance.relay.gateway.app:from_env",
+    "worker": "relance.worker:from_env",
+    "relay": "relance.relay.app:from_env",
+    "vault": "relance.knowledge.vault:from_env",
 }
 
 
@@ -79,6 +84,9 @@ def initialize() -> None:
         "ingest-read",
         "web-db",
         "ingest-db",
+        "worker-db",
+        "relay-db",
+        "vault-db",
     ):
         install_secret(name, secrets.token_hex(32).encode())
     if not secret("web-password").exists() or web_hash:
@@ -89,9 +97,9 @@ def initialize() -> None:
         ):
             raise ValueError("Rotate the mounted web verifier before starting")
     # Named volumes are initially owned by container root on some Compose engines.
-    socket_parent = ROOT / "socket"
-    os.chown(socket_parent, UID, UID)
-    socket_parent.chmod(0o700)
+    for name in ("socket", "vault"):
+        os.chown(ROOT / name, UID, UID)
+        (ROOT / name).chmod(0o700)
 
 
 GRANTS = (
@@ -99,9 +107,13 @@ GRANTS = (
     "GRANT USAGE ON SCHEMA core TO relance_ingest, relance_web",
     "GRANT SELECT ON core.compose_deployment TO relance_ingest, relance_web",
     "GRANT SELECT, INSERT, UPDATE ON core.web_sessions TO relance_web",
+    # The rate limit rows come from the migration, so neither role can add or remove one.
+    "GRANT SELECT, UPDATE (attempts) ON core.login_attempts TO relance_web",
     "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
     "GRANT SELECT ON ingest.messages TO relance_web",
     "GRANT USAGE ON SCHEMA crm TO relance_web",
+    # Settings counts the waiting extraction work of each conversation, and reads nothing else.
+    "GRANT SELECT (conversation_id, attempts) ON core.extraction_pending TO relance_web",
     "GRANT SELECT ON crm.items, crm.item_sources, crm.item_source_privacy TO relance_web",
     "GRANT UPDATE (status, snoozed_until, resolution, dismiss_reason, closed_at, updated_at) "
     "ON crm.items TO relance_web",
@@ -115,6 +127,12 @@ GRANTS = (
     "GRANT SELECT ON crm.item_classification_sources TO relance_web",
     "GRANT SELECT ON crm.contact_prefs TO relance_web",
     "GRANT EXECUTE ON FUNCTION ingest.web_lock_contacts(uuid[]) TO relance_web",
+    # Owner-confirmed merges and their undo move identities. PostgreSQL asks for update rights
+    # on one column to lock a row: created_at is read by nothing.
+    "GRANT SELECT (channel, first_seen), UPDATE (contact_id) ON ingest.identities TO relance_web",
+    "GRANT UPDATE (created_at) ON ingest.contacts TO relance_web",
+    "GRANT SELECT, INSERT, UPDATE (undone_at) ON ingest.merge_log TO relance_web",
+    "GRANT SELECT, INSERT ON ingest.merge_dismissals TO relance_web",
     "GRANT EXECUTE ON FUNCTION crm.web_set_vip(uuid, boolean) TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.web_add_contact_note(uuid, uuid, text, text) "
     "TO relance_web",
@@ -127,6 +145,11 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION knowledge.candidate_source_problem(uuid, uuid) TO relance_web",
     "GRANT EXECUTE ON FUNCTION "
     "knowledge.decide_candidate(uuid, bigint, text, bigint, text, text) TO relance_web",
+    # Imports write only through these functions, and only to enabled WhatsApp conversations.
+    "GRANT SELECT ON ingest.import_runs TO relance_web",
+    "GRANT EXECUTE ON FUNCTION ingest.web_import_senders(uuid, text, text[]) TO relance_web",
+    "GRANT EXECUTE ON FUNCTION ingest.web_import_messages(uuid, text, text, text, integer, "
+    "uuid[], uuid[], bigint[], integer[], text[], bytea[], integer, uuid[]) TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",
@@ -135,6 +158,62 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
     "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
     "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
+    # Read and written only while the Matrix bridge adapter is on. The cursor row comes from the
+    # migration.
+    "GRANT SELECT, INSERT ON ingest.bridge_events TO relance_ingest",
+    "GRANT SELECT, UPDATE (since) ON ingest.bridge_cursor TO relance_ingest",
+    # The worker writes queue state, system transitions and redactions, and cannot create items,
+    # candidates or notes. It reads message revisions to drop stale corrections. A body counts
+    # only as present or erased there: the worker holds no key to decrypt it. Candidate text is
+    # readable because expiry looks for text left to trim.
+    "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge TO relance_worker",
+    "GRANT SELECT ON core.compose_deployment TO relance_worker",
+    "GRANT SELECT, UPDATE (seq) ON core.extraction_cursor TO relance_worker",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON core.extraction_pending TO relance_worker",
+    "GRANT SELECT (id, conversation_id, body_enc, edited_at, quote_author_key, quote_ts_ms) "
+    "ON ingest.messages TO relance_worker",
+    "GRANT SELECT (id, conversation_id, kind, status, resolution, dismiss_reason, snoozed_until, "
+    "source_redacted, created_at, updated_at, closed_at), "
+    "UPDATE (summary, due_at, due_hint, source_redacted, status, snoozed_until, resolution, "
+    "dismiss_reason, closed_at, updated_at) ON crm.items TO relance_worker",
+    "GRANT SELECT ON crm.item_source_privacy, crm.correction_sources TO relance_worker",
+    "GRANT INSERT ON crm.item_events TO relance_worker",
+    "GRANT SELECT (id, conversation_id, item_id, source_message_ids), DELETE "
+    "ON crm.corrections TO relance_worker",
+    "GRANT SELECT (id, conversation_id, status, subject, body, original_subject, original_body, "
+    "source_redacted, updated_at, decided_at, revision), "
+    "UPDATE (subject, body, original_subject, original_body, source_redacted, updated_at, "
+    "revision, status, decided_at) ON knowledge.candidates TO relance_worker",
+    "GRANT SELECT ON knowledge.candidate_source_privacy TO relance_worker",
+    "GRANT INSERT ON knowledge.candidate_events TO relance_worker",
+    "GRANT SELECT (id, candidate_id, conversation_id, origin, source_redacted), "
+    "UPDATE (subject, body, source_redacted, updated_at) ON knowledge.notes TO relance_worker",
+    "GRANT SELECT, INSERT, DELETE ON knowledge.sink_deliveries TO relance_worker",
+    # The relay reads and writes only its own tables. Commands go through functions that check
+    # consent, return names and summaries, and can finish, snooze, decide, note and ignore.
+    # Highlights are written from two more, which return names and summaries only.
+    "GRANT USAGE ON SCHEMA core, relay, ingest, crm, knowledge TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION ingest.relay_contacts(text), crm.relay_items(bigint, text), "
+    "crm.relay_lock_item(bigint, timestamptz, text), "
+    "crm.relay_save_item(bigint, timestamptz), "
+    "crm.relay_toggle_ignored(uuid), knowledge.relay_add_note(text, text), "
+    "knowledge.relay_count_notes(text), knowledge.relay_candidate_channel(bigint), "
+    "knowledge.relay_decide_candidate(bigint, text, timestamptz, text) TO relance_relay",
+    "GRANT SELECT ON core.compose_deployment TO relance_relay",
+    "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
+    "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",
+    "GRANT SELECT, INSERT (received_ts_ms, verb, outcome), UPDATE (outcome) "
+    "ON relay.commands TO relance_relay",
+    "GRANT SELECT, UPDATE (attempts, told_at) ON relay.command_rate TO relance_relay",
+    "GRANT SELECT, INSERT, DELETE ON relay.highlights TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz, timestamptz), "
+    "relay.pending_candidates(timestamptz) TO relance_relay",
+    # The vault reads a note only through a claim that rechecks consent and erasure.
+    "GRANT USAGE ON SCHEMA core, knowledge TO relance_vault",
+    "GRANT SELECT ON core.compose_deployment TO relance_vault",
+    "GRANT SELECT (sink, status, attempts) ON knowledge.sink_deliveries TO relance_vault",
+    "GRANT EXECUTE ON FUNCTION knowledge.claim_vault_delivery(timestamptz, boolean), "
+    "knowledge.finish_vault_delivery(bigint, timestamptz, text) TO relance_vault",
 )
 
 
@@ -149,9 +228,18 @@ def deployment_binding() -> dict[str, str]:
     return {"mode": mode, "owner": owner, "field_key_sha256": hashlib.sha256(key).hexdigest()}
 
 
-def check_binding(url: str) -> None:
-    expected = deployment_binding()
-    engine = create_engine(make_url(url).set(drivername="postgresql+psycopg"), hide_parameters=True)
+def check_binding(url: str, *, keyed: bool = True) -> None:
+    """Refuse another deployment's database. A service without the field key skips only the key."""
+    if keyed:
+        expected = deployment_binding()
+    else:
+        mode, owner = deployment()
+        expected = {"mode": mode, "owner": owner}
+    engine = create_engine(
+        make_url(url).set(drivername="postgresql+psycopg"),
+        hide_parameters=True,
+        connect_args=dict(LIMITS),
+    )
     try:
         with engine.connect() as connection:
             saved = connection.exec_driver_sql("SELECT value FROM core.compose_deployment").scalar()
@@ -159,6 +247,8 @@ def check_binding(url: str) -> None:
         raise RuntimeError("PostgreSQL deployment binding is unavailable") from None
     finally:
         engine.dispose()
+    if not keyed and isinstance(saved, dict):
+        saved = {name: value for name, value in saved.items() if name != "field_key_sha256"}
     if saved != expected:
         raise ValueError("Database mode, owner or field key does not match its deployment")
 
@@ -193,7 +283,7 @@ def provision(url: str) -> None:
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
         )
-        for service in ("web", "ingest"):
+        for service in ("web", "ingest", "worker", "relay", "vault"):
             role = f"relance_{service}"
             elevated = connection.execute(
                 text(
@@ -237,34 +327,26 @@ def main(service: str) -> None:
     if service == "initialize":
         initialize()
         return
-    if service in {"web", "ingest", "migrate"}:
+    if service in {"web", "ingest", "worker", "relay", "vault", "migrate"}:
         os.environ["DATABASE_URL"] = database_url(service)
     if service == "migrate":
         provision(os.environ["DATABASE_URL"])
         return
-    if service in {"web", "ingest"}:
-        check_binding(os.environ["DATABASE_URL"])
+    if service in {"web", "ingest", "worker", "relay", "vault"}:
+        check_binding(os.environ["DATABASE_URL"], keyed=service in {"web", "ingest"})
     os.execv(  # noqa: S606 - fixed application entrypoint; no shell
         sys.executable,
         [
             sys.executable,
             "-m",
-            "uvicorn",
+            "relance.serve",
+            service,
             APPS[service],
-            "--factory",
-            "--lifespan",
-            "on",
-            "--host",
             os.environ["RELANCE_BIND_HOST"],
-            "--port",
-            "8000",
-            "--no-access-log",
-            "--no-server-header",
-            "--timeout-graceful-shutdown",
-            "5",
         ],
     )
 
 
 if __name__ == "__main__":
+    configure(sys.argv[1])
     main(sys.argv[1])

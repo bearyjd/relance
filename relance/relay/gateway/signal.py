@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -18,6 +18,7 @@ MAX_FRAME = 1024 * 1024
 TIMEOUT = 5
 BUFFERED_FRAMES = 16
 MAX_TEXT = 4096
+NOT_SENT = "relance-not-sent"  # Response header: Signal was never asked to send.
 NO_PARAMS = {
     "listAccounts",
     "listContacts",
@@ -30,6 +31,10 @@ NO_PARAMS = {
 
 class SignalUnavailable(RuntimeError):
     """The socket cannot be used safely or is temporarily unavailable."""
+
+
+class SignalNotReached(SignalUnavailable):
+    """The failure came before any operation was requested."""
 
 
 def request_frame(request_id: int, method: str, params: Json) -> bytes:
@@ -225,6 +230,10 @@ def classify(
     }
 
 
+# Whether the receive subscription is open. "unknown" while nothing is asking to receive.
+LINK_STATES = ("up", "down", "unknown")
+
+
 class SignalConnection:
     """One sequential JSON-RPC client. A receive stream owns its socket."""
 
@@ -328,11 +337,14 @@ class SignalConnection:
                     )
         return rows
 
-    async def subscribe(self, identifiers: set[str]) -> AsyncGenerator[Json, None]:
+    async def subscribe(
+        self, identifiers: set[str], opened: Callable[[], None] = lambda: None
+    ) -> AsyncGenerator[Json, None]:
         subscription = await self._call("subscribeReceive")
         if type(subscription) is not int or subscription < 0:
             raise SignalUnavailable("Invalid Signal subscription")
         try:
+            opened()
             while True:
                 frame = self._buffered.popleft() if self._buffered else await self._read()
                 params = object_or_empty(frame.get("params"))
@@ -365,6 +377,7 @@ class SignalAdapter:
         self._socket_path = socket_path
         self._owner_aci = str(owner_aci)
         self._notify_self = notify_self
+        self.link = "unknown"
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[tuple[SignalConnection, set[str]]]:
@@ -374,10 +387,14 @@ class SignalAdapter:
                     self._socket_path, limit=MAX_FRAME
                 )
         except (OSError, TimeoutError):
-            raise SignalUnavailable("Signal socket is unavailable") from None
+            raise SignalNotReached("Signal socket is unavailable") from None
         try:
             connection = SignalConnection(reader, writer)
-            yield connection, await connection.owner(self._owner_aci)
+            try:
+                identifiers = await connection.owner(self._owner_aci)
+            except SignalUnavailable as error:
+                raise SignalNotReached(str(error)) from None
+            yield connection, identifiers
         finally:
             writer.close()
             with suppress(OSError):
@@ -397,9 +414,20 @@ class SignalAdapter:
             return await connection.list_conversations()
 
     async def events(self) -> AsyncGenerator[tuple[Stream, Json], None]:
-        async with self._connect() as (connection, identifiers):
-            async with aclosing(connection.subscribe(identifiers)) as events:
-                async for event in events:
-                    classified = classify(event, self._owner_aci, identifiers)
-                    if classified is not None:
-                        yield classified
+        try:
+            async with self._connect() as (connection, identifiers):
+                subscription = connection.subscribe(identifiers, self._opened)
+                async with aclosing(subscription) as events:
+                    async for event in events:
+                        classified = classify(event, self._owner_aci, identifiers)
+                        if classified is not None:
+                            yield classified
+        except (SignalUnavailable, TimeoutError):
+            self.link = "down"
+            raise
+        finally:
+            if self.link == "up":
+                self.link = "unknown"
+
+    def _opened(self) -> None:
+        self.link = "up"

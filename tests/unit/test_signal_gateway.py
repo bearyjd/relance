@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -13,12 +13,13 @@ import pytest
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Scope
 
-from relance.relay.gateway.app import MAX_BODY, GatewayTokens, create_app, from_env
+from relance.relay.gateway.app import MAX_BODY, MAX_HELD, GatewayTokens, create_app, from_env
 from relance.relay.gateway.signal import (
     Json,
     SignalAdapter,
     SignalConnection,
     SignalUnavailable,
+    Stream,
     classify,
 )
 
@@ -238,6 +239,29 @@ def test_gateway_does_not_disclose_rpc_errors(tmp_path: Path, mode: str) -> None
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "mode,never_sent", [("second-account", True), ("bad-frame", True), ("send-error", False)]
+)
+def test_the_gateway_says_when_signal_was_never_asked_to_send(
+    tmp_path: Path, mode: str, never_sent: bool
+) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, mode=mode) as calls:
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://gateway"
+            ) as client:
+                response = await client.post(
+                    "/self-message", json={"text": "Synthetic"}, headers=authorization(TOKENS.send)
+                )
+            assert response.status_code == 503
+            assert (response.headers.get("relance-not-sent") == "true") is never_sent
+            assert ("send" not in [call["method"] for call in calls]) is never_sent
+
+    asyncio.run(run())
+
+
 def test_unavailable_gateway_returns_fixed_response(tmp_path: Path) -> None:
     async def run() -> None:
         app = create_app(SignalAdapter(tmp_path / "absent", OWNER), TOKENS)
@@ -345,6 +369,43 @@ def test_idle_disconnect_releases_stream(tmp_path: Path, kind: str) -> None:
             assert started.is_set()
 
     asyncio.run(run())
+
+
+def test_self_messages_wait_for_the_relay(caplog: pytest.LogCaptureFixture) -> None:
+    backlog = [f"Private synthetic {number}" for number in range(MAX_HELD + 2)]
+    batches = iter([backlog, ["Example last"], []])
+
+    class Backlog(SignalAdapter):
+        async def events(self) -> AsyncGenerator[tuple[Stream, Json], None]:
+            for text in next(batches):
+                yield "self", {"text": text}
+
+    async def run() -> None:
+        app = create_app(Backlog(Path("unused"), OWNER), TOKENS)
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://gateway"
+        ) as client:
+
+            async def read_self() -> list[str]:
+                stream = asyncio.create_task(
+                    client.get("/events/self", headers=authorization(TOKENS.self_stream))
+                )
+                await asyncio.sleep(0.05)
+                assert not stream.done()  # It stays open until an ingest stream ends.
+                await client.get("/events/ingest", headers=authorization(TOKENS.ingest))
+                response = await asyncio.wait_for(stream, 1)
+                return [json.loads(row)["text"] for row in response.text.splitlines()]
+
+            # Signal hands over its backlog while no relay is attached.
+            await client.get("/events/ingest", headers=authorization(TOKENS.ingest))
+            assert await read_self() == [*backlog[2:], "Example last"]
+            assert await read_self() == []
+
+    asyncio.run(run())
+    assert [record.name for record in caplog.records if record.levelname == "WARNING"] == [
+        "relance.relay.gateway.app"
+    ] * 2
+    assert "Private synthetic" not in caplog.text
 
 
 def test_classifier_uses_protocol_identity() -> None:
@@ -539,3 +600,92 @@ def test_routing_aliases_and_self_metadata_are_validated() -> None:
             "dataMessage": {"timestamp": 1, "message": "Fixture"},
         },
     )
+
+
+@pytest.mark.parametrize(
+    "topic,enabled,expected",
+    [
+        ("", None, []),
+        ("https://ntfy.example/topic", None, []),  # The topic alone only enables link alerts.
+        ("https://ntfy.example/topic", "false", []),
+        ("https://ntfy.example/topic", "true", [b"Relance: new highlight"]),
+    ],
+)
+def test_the_highlight_ping_is_off_until_enabled(
+    gateway_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    topic: str,
+    enabled: str | None,
+    expected: list[bytes],
+) -> None:
+    published: list[bytes] = []
+
+    def ntfy(request: httpx2.Request) -> httpx2.Response:
+        published.append(request.content)
+        return httpx2.Response(200)
+
+    monkeypatch.setenv("RELANCE_NTFY_TOPIC_URL", topic)
+    monkeypatch.delenv("RELANCE_NTFY_HIGHLIGHTS", raising=False)
+    if enabled is not None:
+        monkeypatch.setenv("RELANCE_NTFY_HIGHLIGHTS", enabled)
+    app = from_env()
+    client_type = httpx2.AsyncClient
+
+    async def run() -> None:
+        async with client_type(
+            transport=httpx2.ASGITransport(app=app), base_url="http://gateway"
+        ) as client:
+            monkeypatch.setattr(
+                httpx2,
+                "AsyncClient",
+                lambda **kwargs: client_type(transport=httpx2.MockTransport(ntfy), **kwargs),
+            )
+            for token in (TOKENS.ingest, TOKENS.self_stream):
+                denied = await client.post("/ping", headers=authorization(token))
+                assert denied.status_code == 401
+            assert (await client.post("/ping")).status_code == 401
+            assert not published
+            sent = await client.post("/ping", headers=authorization(TOKENS.send))
+            assert sent.status_code == 204
+
+    asyncio.run(run())
+    assert published == expected
+
+
+@pytest.mark.parametrize(
+    "topic,enabled,error",
+    [
+        ("", "true", "needs RELANCE_NTFY_TOPIC_URL"),
+        ("https://ntfy.example/topic", "yes", "must be true or false"),
+        ("http://ntfy.example/topic", "true", "HTTPS"),
+    ],
+)
+def test_an_unusable_ping_setting_is_refused(
+    gateway_env: Path, monkeypatch: pytest.MonkeyPatch, topic: str, enabled: str, error: str
+) -> None:
+    monkeypatch.setenv("RELANCE_NTFY_TOPIC_URL", topic)
+    monkeypatch.setenv("RELANCE_NTFY_HIGHLIGHTS", enabled)
+    with pytest.raises(ValueError, match=error):
+        from_env()
+
+
+@pytest.mark.parametrize("setting,notify", [(None, False), ("false", False), ("true", True)])
+def test_notify_self_reaches_signal_only_when_set(
+    gateway_env: Path, monkeypatch: pytest.MonkeyPatch, setting: str | None, notify: bool
+) -> None:
+    monkeypatch.delenv("RELANCE_SIGNAL_NOTIFY_SELF", raising=False)
+    if setting is not None:
+        monkeypatch.setenv("RELANCE_SIGNAL_NOTIFY_SELF", setting)
+
+    async def run() -> None:
+        async with daemon(gateway_env) as calls:
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=from_env()), base_url="http://gateway"
+            ) as client:
+                sent = await client.post(
+                    "/self-message", json={"text": "Example"}, headers=authorization(TOKENS.send)
+                )
+                assert sent.status_code == 200
+            assert calls[-1]["params"]["notifySelf"] is notify
+
+    asyncio.run(run())

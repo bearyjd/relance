@@ -39,3 +39,6 @@ textarea { font: inherit; border: 1px solid #7e948b; border-radius: .3rem; paddi
 .contact-note label { display: grid; gap: .25rem; }
 .contact-note button { justify-self: start; }
 textarea { font: inherit; border: 1px solid #7e948b; border-radius: .3rem; padding: .35rem .5rem; }
+.label-row { display: flex; flex-wrap: wrap; gap: .6rem; margin: .65rem 0; border: 1px solid #7e948b; border-radius: .6rem; }
+/* A sender chooses a name: keep stacked marks and odd directions inside it. */
+.name { display: inline-block; max-width: 100%; overflow: hidden; vertical-align: bottom; }

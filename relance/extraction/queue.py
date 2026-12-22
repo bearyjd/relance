@@ -8,6 +8,7 @@ from uuid import UUID
 import psycopg
 
 from relance.crm.corrections import prune_stale_corrections
+from relance.db.limits import LIMITS
 
 from .reader import IngestReader
 from .redactions import RETRACTIONS, DerivedRedactions, SourceEvent
@@ -25,21 +26,44 @@ class IngestEvent:
     created_at: datetime
 
 
+@dataclass(frozen=True)
+class Backlog:
+    """One conversation's waiting work, counted without reading what it is."""
+
+    conversation_id: UUID
+    messages: int
+    failed: int  # Messages a provider attempt has failed for; they wait for a retry.
+
+
 class ExtractionQueue:
     def __init__(self, url: str) -> None:
         self._url = url
         self._redactions = DerivedRedactions(url)
 
     def cursor(self) -> int:
-        with psycopg.connect(
-            self._url, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
+        with psycopg.connect(self._url, **LIMITS) as connection:
             row = connection.execute(
                 "SELECT seq FROM core.extraction_cursor WHERE singleton"
             ).fetchone()
             if row is None:
                 raise RuntimeError("Extraction cursor is not initialized")
             return int(row[0])
+
+    def pending(self) -> int:
+        """Count the messages waiting for extraction, without reading what they are."""
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            row = connection.execute("SELECT count(*) FROM core.extraction_pending").fetchone()
+            if row is None:
+                raise RuntimeError("Could not count pending extraction work")
+            return int(row[0])
+
+    def backlog(self) -> list[Backlog]:
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            rows = connection.execute(
+                "SELECT conversation_id, count(*), count(*) FILTER (WHERE attempts > 0) "
+                "FROM core.extraction_pending GROUP BY conversation_id"
+            ).fetchall()
+        return [Backlog(row[0], row[1], row[2]) for row in rows]
 
     def consume(self, after: int, page: list[IngestEvent]) -> bool:
         """Commit a page only if it still follows the durable ingest cursor."""
@@ -50,9 +74,7 @@ class ExtractionQueue:
             if type(event.seq) is not int or event.seq <= seq or event.seq >= 2**63:
                 raise ValueError("Ingest event sequence must advance")
             seq = event.seq
-        with psycopg.connect(
-            self._url, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
+        with psycopg.connect(self._url, **LIMITS) as connection:
             row = connection.execute(
                 "SELECT seq FROM core.extraction_cursor WHERE singleton FOR UPDATE"
             ).fetchone()

@@ -25,6 +25,15 @@ services:
       POSTGRES_DB: relance
     volumes: [pgdata:/var/lib/postgresql/data]
     networks: [database]
+    # PostgreSQL quotes rows and statements in its errors. Keep those out of its log.
+    command:
+      - postgres
+      - -c
+      - log_min_messages=log
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_error_verbosity=terse
     security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "relance"]
@@ -49,6 +58,10 @@ services:
       - web-password:/run/relance/web-password
       - web-db:/run/relance/web-db
       - ingest-db:/run/relance/ingest-db
+      - worker-db:/run/relance/worker-db
+      - relay-db:/run/relance/relay-db
+      - vault-db:/run/relance/vault-db
+      - vault:/run/relance/vault
       - signal-socket:/run/relance/socket
 
   migrate:
@@ -62,6 +75,9 @@ services:
       - field:/run/relance/field
       - web-db:/run/relance/web-db:ro
       - ingest-db:/run/relance/ingest-db:ro
+      - worker-db:/run/relance/worker-db:ro
+      - relay-db:/run/relance/relay-db:ro
+      - vault-db:/run/relance/vault-db:ro
     networks: [database]
     depends_on:
       postgres: {condition: service_healthy}
@@ -92,6 +108,7 @@ services:
       RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE: /run/relance/gateway-discovery/value
       RELANCE_SIGNAL_NOTIFY_SELF: ${RELANCE_SIGNAL_NOTIFY_SELF:-false}
       RELANCE_NTFY_TOPIC_URL: ${RELANCE_NTFY_TOPIC_URL:-}
+      RELANCE_NTFY_HIGHLIGHTS: ${RELANCE_NTFY_HIGHLIGHTS:-false}
       RELANCE_SIGNAL_SILENCE_SECONDS: ${RELANCE_SIGNAL_SILENCE_SECONDS:-86400}
     volumes:
       - signal-socket:/run/relance/socket:ro
@@ -117,6 +134,61 @@ services:
       - ingest-read:/run/relance/ingest-read:ro
       - ingest-db:/run/relance/ingest-db:ro
       - gateway-ingest:/run/relance/gateway-ingest:ro
+    networks: [database, signal-link]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_started}
+
+  # Internal network only: no field key, no gateway token and no route to a provider.
+  worker:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "worker"]
+    environment:
+      <<: *owner
+      RELANCE_INGEST_ORIGIN: http://ingest:8000
+      RELANCE_INGEST_READ_TOKEN_FILE: /run/relance/ingest-read/value
+      RELANCE_CRM_ENABLED: ${RELANCE_CRM_ENABLED:-true}
+      RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
+    volumes:
+      - ingest-read:/run/relance/ingest-read:ro
+      - worker-db:/run/relance/worker-db:ro
+    networks: [database]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      ingest: {condition: service_started}
+
+  # The only mount of the vault besides its first-start setup. No field key and no token.
+  vault:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "vault"]
+    environment:
+      <<: *owner
+      RELANCE_VAULT_DIR: /run/relance/vault
+      RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
+    volumes:
+      - vault-db:/run/relance/vault-db:ro
+      - vault:/run/relance/vault
+    networks: [database]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+
+  # No field key: the relay cannot read a message body.
+  relay:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "relay"]
+    environment:
+      <<: *owner
+      RELANCE_GATEWAY_SELF_TOKEN_FILE: /run/relance/gateway-self/value
+      RELANCE_GATEWAY_SEND_TOKEN_FILE: /run/relance/gateway-send/value
+      RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+      RELANCE_WEB_ORIGIN: ${RELANCE_WEB_ORIGIN:-http://localhost:8000}
+    volumes:
+      - relay-db:/run/relance/relay-db:ro
+      - gateway-self:/run/relance/gateway-self:ro
+      - gateway-send:/run/relance/gateway-send:ro
     networks: [database, signal-link]
     depends_on:
       initialize: {condition: service_completed_successfully}
@@ -155,6 +227,10 @@ volumes:
   pgdata: {}
   web-db: {}
   ingest-db: {}
+  worker-db: {}
+  relay-db: {}
+  vault-db: {}
+  vault: {}
   field: {}
   gateway-ingest: {}
   gateway-self: {}

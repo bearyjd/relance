@@ -2,27 +2,44 @@
 
 import asyncio
 import json
+import logging
 import os
 import secrets
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
 from anyio import create_task_group, move_on_after
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
 from relance.json_wire import decode_wire
+from relance.logs import log_event
+from relance.metrics import Sample, exposition
 
-from .link_health import LinkHealth
-from .signal import MAX_TEXT, TIMEOUT, Json, SignalAdapter, SignalUnavailable, Stream
+from .link_health import PING, LinkHealth, publish
+from .signal import (
+    LINK_STATES,
+    MAX_TEXT,
+    NOT_SENT,
+    TIMEOUT,
+    Json,
+    SignalAdapter,
+    SignalNotReached,
+    SignalUnavailable,
+    Stream,
+)
+
+logger = logging.getLogger(__name__)
 
 MAX_BODY = 64 * 1024
+MAX_HELD = 64  # Self frames kept in memory until the relay reads them.
 
 
 @dataclass(frozen=True)
@@ -114,16 +131,46 @@ def create_app(
     link_health: LinkHealth | None = None,
     *,
     verify_owner_on_startup: bool = False,
+    ping_topic: str = "",
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         if verify_owner_on_startup:
-            await adapter.verify_owner()
+            try:
+                await adapter.verify_owner()
+            except SignalUnavailable as error:
+                # The server reports a failed startup only as text, which is never written.
+                log_event(logger, logging.ERROR, "signal_owner_unverified", error=type(error))
+                raise
         yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     ingest_open = False
-    self_queue: asyncio.Queue[bytes | None] | None = None
+    self_open = False
+    # Signal delivers its backlog as soon as ingest subscribes, often before the relay is back.
+    self_held: deque[bytes] = deque()
+    self_ended = False
+    self_wake = asyncio.Event()
+
+    def hold(frame: bytes) -> None:
+        if len(self_held) == MAX_HELD:
+            self_held.popleft()
+            log_event(logger, logging.WARNING, "self_message_dropped")
+        self_held.append(frame)
+        self_wake.set()
+
+    # States only, so neither route takes a token. Neither is published outside the stack.
+    @app.get("/healthz")
+    async def health() -> dict[str, str]:
+        state = adapter.link
+        return {"status": "ok" if state == "up" else "degraded", "link": state}
+
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        state = adapter.link
+        return exposition(
+            Sample("signal_link", name == state, {"state": name}) for name in LINK_STATES
+        )
 
     @app.post("/self-message")
     async def send_self(request: Request) -> dict[str, int]:
@@ -131,8 +178,17 @@ def create_app(
         payload = await parse_body(request)
         try:
             return {"timestamp": await adapter.send_self(payload.text)}
+        except SignalNotReached:
+            raise HTTPException(503, "Signal unavailable", headers={NOT_SENT: "true"}) from None
         except SignalUnavailable:
             raise HTTPException(status_code=503, detail="Signal unavailable") from None
+
+    @app.post("/ping", status_code=204)
+    async def ping(request: Request) -> None:
+        """Tell the owner's ntfy topic that a highlight is waiting. Takes no input."""
+        require_token(request, tokens.send)
+        if ping_topic:
+            await publish(ping_topic, PING, "Highlight ping delivery failed")
 
     @app.get("/conversations")
     async def conversations(request: Request, response: Response) -> list[Json]:
@@ -144,12 +200,10 @@ def create_app(
             raise HTTPException(status_code=503, detail="Signal unavailable") from None
 
     def release_ingest() -> None:
-        nonlocal ingest_open
+        nonlocal ingest_open, self_ended
         ingest_open = False
-        if self_queue is not None:
-            if self_queue.full():
-                self_queue.get_nowait()
-            self_queue.put_nowait(None)
+        self_ended = True
+        self_wake.set()
 
     async def ingest_frames() -> AsyncGenerator[bytes, None]:
         try:
@@ -182,35 +236,40 @@ def create_app(
                     ).encode("ascii")
                     if destination == "ingest":
                         yield frame
-                    elif self_queue is not None:
-                        with suppress(asyncio.QueueFull):
-                            self_queue.put_nowait(frame)
-        except (SignalUnavailable, TimeoutError):
+                    else:
+                        hold(frame)
+        except (SignalUnavailable, TimeoutError) as error:
+            log_event(logger, logging.INFO, "signal_stream_ended", error=type(error))
             if link_health is not None:
                 await link_health.unavailable()
             return
 
-    async def self_frames(queue: asyncio.Queue[bytes | None]) -> AsyncGenerator[bytes, None]:
-        while (frame := await queue.get()) is not None:
-            yield frame
+    async def self_frames() -> AsyncGenerator[bytes, None]:
+        while True:
+            while self_held:
+                yield self_held.popleft()
+            if self_ended:
+                return
+            self_wake.clear()
+            await self_wake.wait()
 
     def release_self() -> None:
-        nonlocal self_queue
-        self_queue = None
+        nonlocal self_open
+        self_open = False
 
     @app.get("/events/{stream}")
     async def events(stream: Stream, request: Request) -> StreamingResponse:
-        nonlocal ingest_open, self_queue
+        nonlocal ingest_open, self_open, self_ended
         require_token(request, tokens.ingest if stream == "ingest" else tokens.self_stream)
         if stream == "ingest":
             if ingest_open:
                 raise HTTPException(status_code=409, detail="Stream already in use")
             ingest_open = True
             return GatewayStream(ingest_frames(), release_ingest)
-        if self_queue is not None:
+        if self_open:
             raise HTTPException(status_code=409, detail="Stream already in use")
-        self_queue = asyncio.Queue(maxsize=16)
-        return GatewayStream(self_frames(self_queue), release_self)
+        self_open, self_ended = True, False
+        return GatewayStream(self_frames(), release_self)
 
     return app
 
@@ -223,6 +282,9 @@ def from_env() -> FastAPI:
     notify = os.environ.get("RELANCE_SIGNAL_NOTIFY_SELF", "false")
     if notify not in {"false", "true"}:
         raise ValueError("RELANCE_SIGNAL_NOTIFY_SELF must be true or false")
+    pings = os.environ.get("RELANCE_NTFY_HIGHLIGHTS", "false")
+    if pings not in {"false", "true"}:
+        raise ValueError("RELANCE_NTFY_HIGHLIGHTS must be true or false")
     adapter = SignalAdapter(
         Path(os.environ["RELANCE_SIGNAL_SOCKET"]),
         UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
@@ -237,6 +299,12 @@ def from_env() -> FastAPI:
     )
     topic = os.environ.get("RELANCE_NTFY_TOPIC_URL", "")
     health = LinkHealth(float(os.environ.get("RELANCE_SIGNAL_SILENCE_SECONDS", "86400")), topic)
+    if pings == "true" and not topic:
+        raise ValueError("RELANCE_NTFY_HIGHLIGHTS needs RELANCE_NTFY_TOPIC_URL")
     return create_app(
-        adapter, tokens, health if topic else None, verify_owner_on_startup=mode == "live"
+        adapter,
+        tokens,
+        health if topic else None,
+        verify_owner_on_startup=mode == "live",
+        ping_topic=topic if pings == "true" else "",
     )
