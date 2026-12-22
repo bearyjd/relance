@@ -79,6 +79,7 @@ def test_staged_candidate_writes_versions_and_always_checks_current_consent(
         current,
         enabled,
         fetch_all([source]),
+        fetch_one({"cutoff": datetime(2026, 1, 1, tzinfo=UTC)}),
         fetch_one(None),
         fetch_one(None),
         fetch_one({"id": candidate}),
@@ -121,9 +122,9 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
         fetch_one({"transaction_isolation": "read committed"}),
         fetch_one({"knowledge_generation": 1}),
         fetch_all([row]),
+        fetch_one({"cutoff": datetime(2026, 1, 1, tzinfo=UTC)}),
         fetch_one({"id": candidate, "status": "pending"}),
         fetch_one(None),
-        fetch_one({"current": True}),
     ]
     connection.execute.side_effect = [
         *opening,
@@ -148,9 +149,9 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
     connection.cursor.assert_called_once()
 
     connection.reset_mock()
-    connection.execute.side_effect = [*opening[:4], fetch_one({"?column?": 1})]
+    connection.execute.side_effect = [*opening[:5], fetch_one({"?column?": 1})]
     assert proposals._commit("fixture", scope, 1, versions, candidates) == 0
-    assert connection.execute.call_count == 5
+    assert connection.execute.call_count == 6
     connection.cursor.assert_not_called()
 
 
@@ -341,5 +342,39 @@ def test_submission_without_the_permit_and_late_responses_are_rejected(
             await proposals._receive(slow, clock() + 0.01)
         await dispatch.settle(slow)
         assert slow.cancelled()
+
+    asyncio.run(exercise())
+
+
+def test_cleanup_survives_repeated_cancellation_and_failed_responses() -> None:
+    async def exercise() -> None:
+        finish = asyncio.Event()
+
+        async def stubborn() -> None:
+            while not finish.is_set():
+                with suppress(asyncio.CancelledError):
+                    await finish.wait()
+            raise RuntimeError("Synthetic late failure")
+
+        handle = Deferred(stubborn)
+        response = asyncio.ensure_future(handle.receive())
+        await asyncio.sleep(0)
+        cleanup = asyncio.ensure_future(dispatch.release(handle, response))
+        await asyncio.sleep(0)
+        cleanup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup
+        assert handle.closed and response in dispatch._retained
+        finish.set()
+        await asyncio.wait({response})
+        await asyncio.sleep(0)
+        assert response not in dispatch._retained
+
+        failed: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        failed.set_exception(RuntimeError("Synthetic failure"))
+        done = Deferred(stubborn)
+        await dispatch.release(done, failed)
+        await asyncio.sleep(0)
+        assert done.closed and failed not in dispatch._retained
 
     asyncio.run(exercise())

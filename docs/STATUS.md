@@ -12,15 +12,14 @@ confirmed the named container was absent before the launcher returned.
 
 The knowledge lifecycle [#40](https://github.com/bearyjd/relance/pull/40) merged at `cff8e4a`
 after the eighth review passed and every required check succeeded on
-`f17f7afe6261d4737af2a25d08d1efa3f31a6072`. Live extraction stays disabled. Four medium
-findings from that review are open:
+`f17f7afe6261d4737af2a25d08d1efa3f31a6072`. Live extraction stays disabled.
 
-- Repeated cancellation, or a response that already failed, can skip disposal of the handle.
-- A candidate can expire between the suppression check and the refresh, then be recreated.
-- Expiry suppression compares edit times only, not quote metadata.
-- The database lock cannot guarantee consent at the external handoff. Do not wire production
-  knowledge dispatch until the handoff has an enforceable consent boundary, or the owner
-  accepts this risk. No subscription transport implements the submission interface yet.
+A follow-up fixes three of that review's four medium findings: response cleanup under repeated
+cancellation, the expiry boundary between suppression and refresh, and quote metadata in expiry
+suppression. One remains open. The database lock cannot guarantee consent at the external
+handoff, so do not wire production knowledge dispatch until the handoff has an enforceable
+consent boundary or the owner accepts this risk. No subscription transport implements the
+submission interface yet.
 
 The sections below record the overnight run as it stood at the time.
 

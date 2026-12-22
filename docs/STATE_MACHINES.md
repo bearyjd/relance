@@ -82,5 +82,5 @@ source IDs remain available to erasure handling, and an erased historical source
 approval before the collector runs. An active rejection takes precedence over a pending
 match, and blocks approval of matching pending text until the owner undoes it. A pending
 candidate past its review deadline cannot be revived by extraction. A proposal whose sources
-were all cited, at the same revision, by an expired candidate of the same kind is not staged again; a new or edited
+were all cited, at the same edit and quote revision, by an expired candidate of the same kind is not staged again; a new or edited
 source counts as new evidence.
