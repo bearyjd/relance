@@ -249,6 +249,8 @@ for JSON using the schema in the instruction and validating the result locally.
 
 Structured output is validated locally with one retry. Participants are sent as `p1`, `p2`. `Redactor` swaps emails, phone numbers, IBANs, card numbers and URLs for placeholders and restores them after; it runs for every non-local provider. Names inside message text are **not** redacted.
 
+`ollama` and `openai_compatible` are configured only by `RELANCE_LLM_BASE_URL`, `RELANCE_LLM_MODEL`, an optional `RELANCE_LLM_API_KEY_FILE` and `RELANCE_LLM_LOCAL`. They count as non-local, and are redacted, unless `RELANCE_LLM_LOCAL=true`. That setting is accepted only for a loopback endpoint and a model not tagged `cloud`. A local `ollama` provider also asks `/api/show` before sending text, refuses a model that reports `remote_host` or `remote_model` under any name, and rejects a reply carrying either. Other forwarding, including anything behind `openai_compatible`, cannot be detected, so set it only for a model you know runs on this machine. Plain `http` is accepted only on loopback. No running service uses either provider yet.
+
 ## Getting your attention
 
 Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: digest ready") that opens the web UI. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
