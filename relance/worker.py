@@ -1,0 +1,187 @@
+"""Background process that collects ingest events and runs the scheduled state transitions."""
+
+import asyncio
+import logging
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from fastapi import FastAPI, HTTPException
+
+from relance.crm.items import Action, ItemStore
+from relance.extraction.queue import ExtractionQueue, collect_events
+from relance.extraction.reader import IngestReader
+from relance.knowledge.candidates import CandidateStore
+
+logger = logging.getLogger(__name__)
+BATCH = 100
+FIRST_RETRY = 5.0
+MAX_RETRY = 300.0
+# No deployment mode dispatches extraction yet, so no setting turns it on.
+EXTRACTION = "disabled"
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class Job:
+    """One periodic task. `run` gets the time and returns how many of `batch` rows it handled."""
+
+    name: str
+    every: float
+    run: Callable[[datetime], Awaitable[int]]
+    batch: int = BATCH
+
+
+@dataclass
+class JobState:
+    failures: int = 0
+    last_success: datetime | None = None
+
+
+class Worker:
+    """Run each registered job on its own schedule, so a failing one delays only itself."""
+
+    def __init__(self, jobs: Sequence[Job], *, clock: Callable[[], datetime] = utc_now) -> None:
+        self._jobs = tuple(jobs)
+        self._clock = clock
+        self._started = clock()
+        self.states = {job.name: JobState() for job in self._jobs}
+        if len(self.states) != len(self._jobs):
+            raise ValueError("Worker job names must be unique")
+
+    async def step(self, job: Job) -> float:
+        """Run a job once and return the seconds to wait before its next run."""
+        state = self.states[job.name]
+        try:
+            now = self._clock()
+            handled = await job.run(now)
+        except Exception as error:
+            state.failures += 1
+            delay = min(MAX_RETRY, FIRST_RETRY * 2.0 ** min(state.failures - 1, 10))
+            # Driver and HTTP messages can quote rows or URLs, so log only the error class.
+            logger.warning(
+                "Worker job %s failed (%s), next attempt in %.0f seconds",
+                job.name,
+                type(error).__name__,
+                delay,
+            )
+            return delay
+        state.failures, state.last_success = 0, now
+        return 0 if handled >= job.batch else job.every
+
+    def overdue(self) -> set[str]:
+        """Name the jobs without a recent success, including one that hangs without failing."""
+        now = self._clock()
+        return {
+            job.name
+            for job in self._jobs
+            if now - (self.states[job.name].last_success or self._started)
+            > timedelta(seconds=job.every + MAX_RETRY)
+        }
+
+    async def _repeat(self, job: Job) -> None:
+        while True:
+            await asyncio.sleep(await self.step(job))
+
+    async def run(self) -> None:
+        async with asyncio.TaskGroup() as group:
+            for job in self._jobs:
+                group.create_task(self._repeat(job))
+
+
+def build_jobs(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) -> list[Job]:
+    """List the jobs to run. Collection also applies erasures, so no setting turns it off."""
+    queue, items, candidates = ExtractionQueue(url), ItemStore(url), CandidateStore(url)
+
+    async def collect(_: datetime) -> int:
+        return await collect_events(queue, ingest, limit=BATCH)
+
+    async def wake(now: datetime) -> int:
+        return await asyncio.to_thread(items.apply_due, Action.WAKE, now=now, limit=BATCH)
+
+    async def age_out(now: datetime) -> int:
+        return await asyncio.to_thread(items.apply_due, Action.AGED_OUT, now=now, limit=BATCH)
+
+    async def expire(now: datetime) -> int:
+        return await asyncio.to_thread(candidates.expire, now=now, limit=BATCH)
+
+    jobs = [Job("collect", 5, collect)]
+    if crm:
+        jobs += [Job("wake_items", 30, wake), Job("age_out_items", 600, age_out)]
+    if knowledge:
+        jobs.append(Job("expire_candidates", 600, expire))
+    return jobs
+
+
+def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> FastAPI:
+    tasks: list[asyncio.Task[None]] = []
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        logger.warning("Extraction dispatch is disabled. Pending work is kept.")
+        task = asyncio.create_task(worker.run())
+        tasks.append(task)
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            await ingest.aclose()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.get("/healthz")
+    def health() -> dict[str, Any]:
+        if not tasks or tasks[0].done():
+            raise HTTPException(status_code=503, detail="Worker jobs are not running")
+        try:
+            pending = queue.pending()
+        except psycopg.Error:
+            raise HTTPException(status_code=503, detail="Worker database unavailable") from None
+        overdue = worker.overdue()
+        failing = overdue or any(state.failures for state in worker.states.values())
+        return {
+            "status": "degraded" if failing else "ok",
+            "extraction": {"dispatch": EXTRACTION, "pending": pending},
+            "jobs": {
+                name: {
+                    "failures": state.failures,
+                    "last_success": state.last_success,
+                    "overdue": name in overdue,
+                }
+                for name, state in worker.states.items()
+            },
+        }
+
+    return app
+
+
+def enabled(name: str) -> bool:
+    value = os.environ.get(name, "true")
+    if value not in {"true", "false"}:
+        raise ValueError(f"{name} must be true or false")
+    return value == "true"
+
+
+def from_env() -> FastAPI:
+    url = os.environ["DATABASE_URL"]
+    ingest = IngestReader(
+        os.environ["RELANCE_INGEST_ORIGIN"],
+        Path(os.environ["RELANCE_INGEST_READ_TOKEN_FILE"]).read_text().strip(),
+    )
+    jobs = build_jobs(
+        url,
+        ingest,
+        crm=enabled("RELANCE_CRM_ENABLED"),
+        knowledge=enabled("RELANCE_KNOWLEDGE_ENABLED"),
+    )
+    return create_app(Worker(jobs), ExtractionQueue(url), ingest)
