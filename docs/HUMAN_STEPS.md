@@ -183,6 +183,18 @@ failure is recorded as a generic service warning. The health timer observes
 the active receive stream, so it measures event silence only while ingest is
 connected. An ntfy alert does not interrupt that receive stream.
 
+## Import a WhatsApp export
+
+This is optional. The parser has not been checked against a real export, so try a short chat first.
+
+1. In WhatsApp, export the chat without media. Unzip it if you get a zip file.
+2. In Settings, create a WhatsApp conversation for that chat and choose the text file.
+3. Check the dates, choose the participant who is you, and import.
+
+Later exports of the same chat go into the same conversation and add only new messages. If you
+answered wrongly the first time, disable that conversation and create a new one. Delete the
+export from your computer yourself: Relance only drops its own copy.
+
 ## Isolated subscription CLI worker
 
 `Containerfile.llm` builds the one-request worker for Linux AMD64. The worker
