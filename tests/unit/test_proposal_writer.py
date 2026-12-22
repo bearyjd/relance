@@ -73,6 +73,7 @@ def stored(**changes: object) -> dict[str, object]:
         "redacted": False,
         "sources": [ASK],
         "seen": [],
+        "extracted": [],
         "edited": [],
         **changes,
     }
@@ -83,7 +84,7 @@ class Database:
 
     def __init__(self, items: list[dict[str, object]], *, later: bool = True) -> None:
         self.items = items
-        self.order = {"later": later, "replies": False}
+        self.order: dict[str, object] = {"later": later, "quoted": []}
         self.scope: dict[str, object] = {
             "channel": "signal",
             "knowledge_enabled": True,
@@ -161,7 +162,9 @@ def test_new_item_records_citations_dependencies_and_an_event(settle: Any) -> No
     database = Database([])
     due = item(due_date="2026-02-04")
     assert settle(database).commit(LEASE, window(), output(due, due)) == Written(1, 0, 0)
-    created, cited, dependencies, classified, event = database.writes
+    created, covered, cited, dependencies, classified, event, repeated = database.writes
+    assert repeated == covered
+    assert covered[1][1:] == ([ASK, REPLY], [None, None])
     assert created[1][5] == datetime(2026, 2, 4, tzinfo=UTC)
     assert cited[1][1] == [ASK]
     assert dependencies[1][1] == [ASK, REPLY] and classified[1][1] == [ASK, REPLY]
@@ -200,18 +203,33 @@ def test_group_items_need_more_confidence_without_a_mention(settle: Any) -> None
 
 @pytest.mark.parametrize("status", ["open", "done", "dismissed"])
 def test_evidence_an_item_already_covered_is_a_replay(settle: Any, status: str) -> None:
-    database = Database([stored(status=status, seen=[ASK, REPLY])])
+    database = Database([stored(status=status, seen=[ASK, REPLY], extracted=[ASK, REPLY])])
     replay = output(
-        item(), item(summary="Other words"), item(kind="question", sources=["m1", "m2"])
+        item(),
+        item(summary="Other words"),
+        item(kind="question", sources=["m1", "m2"]),
+        item(sources=["m2"]),
     )
     assert settle(database).commit(LEASE, window(), replay) == Written(0, 0, 0)
     assert database.writes == []
 
 
+def test_only_messages_an_item_was_extracted_from_make_a_replay(settle: Any) -> None:
+    other = output(item(summary="Book the room"))
+    pending = Database([stored(seen=[ASK, REPLY], extracted=[REPLY])])
+    assert settle(pending).commit(LEASE, window(), other).items == 1
+    covered = {"seen": [ASK, REPLY], "extracted": [ASK, REPLY]}
+    closed = stored(status="done", redacted=True, **covered)
+    assert settle(Database([closed])).commit(LEASE, window(), other).items == 0
+    lost = stored(id=uuid4(), ref=41, redacted=True, **covered)
+    assert settle(Database([closed, lost])).commit(LEASE, window(), other).items == 1
+
+
 def test_matching_text_merges_and_different_text_stays_separate(settle: Any) -> None:
     database = Database([stored()])
     assert settle(database).commit(LEASE, window(), output(item())) == Written(0, 0, 0)
-    assert database.writes == []
+    # Nothing changes except the record that this pass covered the messages.
+    assert ["item_extracted_sources" in text for text, _ in database.writes] == [True]
     assert settle(database).commit(
         LEASE, window(), output(item(sources=["m1", "m2"]), item(summary="Book the room"))
     ) == Written(2, 0, 0)
@@ -220,12 +238,34 @@ def test_matching_text_merges_and_different_text_stays_separate(settle: Any) -> 
     assert settle(closed).commit(LEASE, window(), output(item())).items == 0
 
 
-def test_an_edited_source_refreshes_its_single_open_item(settle: Any) -> None:
+def test_an_edited_source_refreshes_only_the_named_item(settle: Any) -> None:
+    changed = item(summary="Send the invoice", same_as=1)
+    added = item(summary="Book the room", same_as=1)
     database = Database([stored(edited=[ASK])])
-    changed = output(item(summary="Send the invoice"))
-    assert settle(database).commit(LEASE, window(), changed).items == 1
+    result = settle(database).commit(LEASE, window(prompted=True), output(changed, added))
+    assert result.items == 2
     assert database.writes[0][1] == ("Send the invoice", None, None, 0.9, ITEM)
-    assert database.events() == ["refresh"]
+    assert database.events() == ["refresh", "extract"]
+    unnamed = Database([stored(edited=[ASK])])
+    assert settle(unnamed).commit(LEASE, window(), output({**added, "same_as": None})).items == 1
+    assert unnamed.events() == ["extract"]
+
+
+def test_a_merge_keeps_the_revision_behind_an_edited_source(settle: Any) -> None:
+    database = Database([stored(edited=[ASK])])
+    late = output(item(summary="By Friday", sources=["m2"], same_as=1))
+    assert settle(database).commit(LEASE, window(prompted=True), late).items == 1
+    assert database.events() == ["merge_sources"]
+    [classified] = [v for text, v in database.writes if "item_classification_sources" in text]
+    assert classified[1] == [REPLY]
+
+
+@pytest.mark.parametrize("extra", ["\0", "\ud800"])
+def test_display_text_is_cleaned_for_storage(settle: Any, extra: str) -> None:
+    database = Database([])
+    dirty = output(item(summary=f"Send the{extra} survey", due_hint=f"soon{extra}"))
+    assert settle(database).commit(LEASE, window(), dirty).items == 1
+    assert database.writes[0][1][4:7] == (SUMMARY, None, "soon")
 
 
 def test_changed_input_is_refused_before_any_write(settle: Any) -> None:
@@ -266,8 +306,8 @@ def test_prompted_items_extend_the_privacy_dependencies(settle: Any) -> None:
     ]
     result = output(item(summary="Book the room"))
     assert settle(database).commit(LEASE, window(prompted=True), result).items == 1
-    assert database.writes[2][1][1] == [ASK, REPLY, known, unknown]
-    assert database.writes[3][1][1] == [ASK, REPLY, known]
+    assert database.writes[3][1][1] == [ASK, REPLY, known, unknown]
+    assert database.writes[4][1][1] == [ASK, REPLY, known]
 
 
 def resolution(source: str = "m2", confidence: float = 0.9) -> dict[str, object]:
@@ -289,8 +329,12 @@ def test_resolution_needs_the_right_author_order_and_an_unambiguous_item(settle:
     rival = stored(id=uuid4(), ref=41, summary="Book the room")
     assert run(Database([stored(), rival]), resolution()) == (1, ["maybe_done"])
     linked = Database([stored(), rival])
-    linked.order["replies"] = True
+    linked.order["quoted"] = [ITEM]
     assert run(linked, resolution()) == (1, ["auto_done"])
+    for quoted in ([rival["id"]], [ITEM, rival["id"]], [uuid4()]):
+        other = Database([stored(), rival])
+        other.order["quoted"] = quoted
+        assert run(other, resolution()) == (1, ["maybe_done"])
 
 
 def test_pipeline_transitions_outside_the_table_raise() -> None:

@@ -38,6 +38,7 @@ DERIVED = (
     "crm.item_sources",
     "crm.item_dependencies",
     "crm.item_classification_sources",
+    "crm.item_extracted_sources",
     "crm.item_events",
     "crm.corrections",
     "knowledge.candidates",
@@ -268,6 +269,16 @@ class Chat:
         output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
         return self.commit(prepared, output.model_dump())
 
+    def defer(self) -> None:
+        """Claim the ready work and put it back as after a transient provider error."""
+        assert self.leases.defer(self.prepare().lease)
+
+    def retry(self) -> None:
+        self.run("UPDATE core.extraction_pending SET ready_at = now()")
+
+    def summaries(self) -> list[tuple[str, str]]:
+        return [(row["summary"], row["status"]) for row in self.items()]
+
     def requeue(self, *sent: int) -> None:
         """Put acknowledged messages back, as a re-run of their segment."""
         for value in sent:
@@ -399,21 +410,173 @@ def test_one_message_can_carry_several_obligations(database_url: str) -> None:
     } == {chat.message(sent), chat.message(follow)}
 
 
-def test_an_edit_updates_the_open_item_it_produced(database_url: str) -> None:
+def test_an_edit_updates_the_open_item_the_model_names(database_url: str) -> None:
     chat = Chat(database_url)
     sent = chat.them("Could you send the pretend survey by tomorrow")
     assert chat.extract() == Written(1, 0, 0)
     ref = chat.items()[0]["ref"]
     chat.edit(sent, "Could you send the pretend invoice")
-    assert chat.extract() == Written(1, 0, 0)
+    revised = answer([entry("ask", "p1", "Send the pretend invoice", "m1", same_as=1)])
+    assert chat.write(revised) == Written(1, 0, 0)
     [item] = chat.items()
-    assert (item["ref"], item["summary"]) == (ref, "Could you send the pretend invoice")
+    assert (item["ref"], item["summary"]) == (ref, "Send the pretend invoice")
     assert item["due_at"] is None and item["due_hint"] is None
     assert chat.events(ref) == [("pipeline", "extract"), ("pipeline", "refresh")]
     before = chat.derived()
     chat.requeue(sent)
-    assert chat.extract() == Written(0, 0, 0)
+    assert chat.write(revised) == Written(0, 0, 0)
     assert chat.derived() == before
+
+
+SURVEY = entry("ask", "p1", "Send the survey", "m1")
+ROOM = entry("ask", "p1", "Book the room", "m1")
+
+
+@pytest.mark.parametrize(
+    ("proposals", "expected"),
+    [
+        ([ROOM], ["Send the survey", "Book the room"]),
+        ([ROOM, SURVEY], ["Send the survey", "Book the room"]),
+        ([{**ROOM, "same_as": 1}, SURVEY], ["Send the survey", "Book the room"]),
+        (
+            [{**SURVEY, "summary": "Send the blue survey", "same_as": 1}, {**ROOM, "same_as": 1}],
+            ["Send the blue survey", "Book the room"],
+        ),
+    ],
+    ids=["only-the-new-one", "new-one-first", "wrong-reference", "two-references"],
+)
+def test_a_request_added_by_an_edit_does_not_replace_the_first_one(
+    database_url: str, proposals: list[dict[str, Any]], expected: list[str]
+) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.edit(sent, "Could you send the survey. Also book the room")
+    chat.write(answer(proposals))
+    assert chat.summaries() == [(summary, "open") for summary in expected]
+    before = chat.derived()
+    chat.requeue(sent)
+    assert chat.write(answer(proposals)) == Written(0, 0, 0)
+    assert chat.derived() == before
+
+
+def test_a_message_seen_only_as_context_still_gets_its_own_pass(database_url: str) -> None:
+    chat = Chat(database_url)
+    first = chat.them("Please send the invoice. Also book the pretend room")
+    chat.defer()
+    chat.them("Invoice by Friday please")
+    invoice = entry("ask", "p1", "Send the invoice", "m1", "m2")
+    assert chat.write(answer([invoice])) == Written(1, 0, 0)
+    assert chat.pending() == {chat.message(first)}
+
+    chat.retry()
+    room = entry("ask", "p1", "Book the pretend room", "m1")
+    both = answer([{**invoice, "sources": ["m1"]}, room])
+    assert chat.write(both) == Written(1, 0, 0)
+    assert [row["summary"] for row in chat.items()] == [
+        "Send the invoice",
+        "Book the pretend room",
+    ]
+    # Both items now cover the first message, so other wording adds nothing.
+    before = chat.derived()
+    chat.requeue(first)
+    again = answer([{**room, "summary": "Reserve it"}, {**room, "summary": "Pay the invoice"}])
+    assert chat.write(again) == Written(0, 0, 0)
+    assert chat.derived() == before
+
+
+def test_a_later_merge_does_not_hide_a_pending_edit(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.edit(sent, "Could you send the budget")
+    chat.defer()
+    chat.them("By Friday please")
+    late = entry("ask", "p1", "Send it by Friday", "m2", same_as=1)
+    assert chat.write(answer([late])) == Written(1, 0, 0)
+    assert chat.summaries() == [("Send the survey", "open")]
+
+    chat.retry()
+    budget = entry("ask", "p1", "Send the budget", "m1", same_as=1)
+    assert chat.write(answer([budget])) == Written(1, 0, 0)
+    assert chat.summaries() == [("Send the budget", "open")]
+
+
+@pytest.mark.parametrize("action", [Action.NOT_A_TASK, Action.DONE, None])
+def test_citing_another_message_of_the_segment_is_still_a_rerun(
+    database_url: str, action: Action | None
+) -> None:
+    chat = Chat(database_url)
+    first = chat.them("Could you send the survey")
+    second = chat.them("The blue one, by Friday")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    if action is not None:
+        ItemStore(database_url).apply_owner_action(chat.scope, chat.items()[0]["ref"], action)
+    before = chat.derived()
+    chat.requeue(first, second)
+    assert chat.write(answer([{**SURVEY, "sources": ["m2"]}])) == Written(0, 0, 0)
+    # The item is found even when the message it cites has left the window.
+    chat.run(
+        "UPDATE ingest.messages SET sent_at = now() - interval '5 days' WHERE sent_ts_ms = %s",
+        first,
+    )
+    chat.requeue(second)
+    assert chat.write(answer([SURVEY])) == Written(0, 0, 0)
+    assert chat.derived() == before
+
+    # Asking again in a new message is a new request.
+    chat.them("Could you send the survey")
+    repeat = chat.prepare()
+    [alias] = repeat.window.new_sources
+    chat.commit(repeat, answer([{**SURVEY, "sources": [alias]}]))
+    assert len(chat.items()) == 2
+
+
+def test_a_closed_sibling_does_not_block_a_rebuild_after_a_quote_erasure(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    origin = chat.them("About the pretend event")
+    sent = chat.say(chat.contact, "Send the survey and book the room", quote=(chat.contact, origin))
+    both = [{**SURVEY, "sources": ["m2"]}, {**ROOM, "sources": ["m2"]}]
+    assert chat.write(answer(both)) == Written(2, 0, 0)
+    store = ItemStore(database_url)
+    store.apply_owner_action(chat.scope, chat.items()[0]["ref"], Action.DONE)
+    chat.erase(origin)
+    chat.collect()
+    assert chat.summaries() == [("Source deleted", "done"), ("Source deleted", "open")]
+    assert chat.pending() == {chat.message(sent)}
+
+    assert chat.write(answer([ROOM])) == Written(1, 0, 0)
+    assert chat.summaries()[-1] == ("Book the room", "open")
+    before = chat.derived()
+    chat.requeue(sent)
+    assert chat.write(answer([{**ROOM, "summary": "Reserve the room"}])) == Written(0, 0, 0)
+    assert chat.derived() == before
+
+
+def test_a_quote_erasure_does_not_revive_closed_items(database_url: str) -> None:
+    chat = Chat(database_url)
+    origin = chat.them("About the pretend event")
+    chat.say(chat.contact, "Send the survey", quote=(chat.contact, origin))
+    assert chat.write(answer([{**SURVEY, "sources": ["m2"]}])) == Written(1, 0, 0)
+    ref = chat.items()[0]["ref"]
+    ItemStore(database_url).apply_owner_action(chat.scope, ref, Action.NOT_A_TASK)
+    chat.erase(origin)
+    assert chat.write(answer([SURVEY])) == Written(0, 0, 0)
+    assert chat.summaries() == [("Source deleted", "dismissed")] and chat.pending() == set()
+
+
+def test_text_postgres_cannot_store_is_cleaned_before_the_write(database_url: str) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the\x00 survey")
+    chat.them("We decided to use the\x00 fixture")
+    assert chat.extract() == Written(1, 0, 1)
+    assert chat.summaries() == [("Could you send the survey", "open")]
+    assert chat.rows("SELECT body FROM knowledge.candidates") == [
+        {"body": "We decided to use the fixture"}
+    ]
+    assert chat.pending() == set()
 
 
 def toggle_conversation(chat: Chat, _: Pass, __: int) -> None:
@@ -661,6 +824,55 @@ def test_resolution_needs_a_clear_link_and_respects_an_owner_reopening(
     chat.them("No need to book the room any more")
     assert chat.write(answer((), [settled(1, "m6", outcome="withdrawn")])) == Written(0, 1, 0)
     assert [row["resolution"] for row in chat.items()] == ["user", "withdrawn"]
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+def test_one_reply_closes_only_the_item_it_quotes(
+    database_url: str, order: tuple[int, int]
+) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    chat.them("Could you book the room")
+    assert chat.write(answer([SURVEY, {**ROOM, "sources": ["m2"]}])) == Written(2, 0, 0)
+    chat.me("Here it is", quote=(chat.contact, survey))
+    both = [settled(ref, "m3") for ref in order]
+    assert chat.write(answer((), both)) == Written(0, 2, 0)
+    assert [(row["status"], row["maybe_done"]) for row in chat.items()] == [
+        ("done", False),
+        ("open", True),
+    ]
+    # The room is now the only open item, but this reply is still about the survey.
+    chat.me("Sent again", quote=(chat.contact, survey))
+    chat.write(answer((), [settled(1, "m4")]))
+    assert chat.items()[1]["status"] == "open"
+
+
+def test_one_claim_cannot_close_several_items(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the survey and book the room")
+    assert chat.write(answer([SURVEY, ROOM])) == Written(2, 0, 0)
+    chat.me("Done")
+    assert chat.write(answer((), [settled(1, "m2"), settled(2, "m2")])) == Written(0, 2, 0)
+    # Quoting a message that holds both requests does not say which one is settled.
+    chat.me("Done", quote=(chat.contact, sent))
+    assert chat.write(answer((), [settled(1, "m3"), settled(2, "m3")])) == Written(0, 0, 0)
+    assert all(row["status"] == "open" and row["maybe_done"] for row in chat.items())
+
+
+def test_a_reply_cannot_settle_text_written_after_it(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done")
+    chat.edit(sent, "Could you send the budget")
+    budget = entry("ask", "p1", "Send the budget", "m1", same_as=1)
+    assert chat.write(answer([budget], [settled(1, "m2")])) == Written(1, 0, 0)
+    [item] = chat.items()
+    assert (item["summary"], item["status"]) == ("Send the budget", "open")
+    assert not item["maybe_done"]
+    chat.me("I sent the budget")
+    assert chat.write(answer((), [settled(1, "m3")])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
 
 
 def test_open_item_summaries_carry_their_sources_into_later_results(database_url: str) -> None:

@@ -3,7 +3,14 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
 from .provider import ExtractionInput
 from .redaction import Redactions
@@ -15,6 +22,17 @@ class InvalidProviderOutput(ValueError):
 
 class InvalidProviderProtocol(InvalidProviderOutput):
     """A session failed an event or capability check and cannot be retried."""
+
+
+def storable(value: object) -> object:
+    """Drop NUL and unpaired surrogates, which a message can contain and Postgres cannot store."""
+    if not isinstance(value, str):
+        return value
+    return value.replace("\0", "").encode("utf-8", "ignore").decode("utf-8")
+
+
+# Rejecting these would fail every retry of a batch whose sender included one.
+Display = Annotated[str, BeforeValidator(storable)]
 
 
 class StrictOutput(BaseModel):
@@ -36,10 +54,10 @@ class CitedOutput(StrictOutput):
 class Item(CitedOutput):
     kind: Literal["ask", "commitment", "question", "waiting_on_them", "fyi"]
     who: str
-    summary: Annotated[str, Field(max_length=160)]
+    summary: Annotated[Display, Field(max_length=160)]
     directed_at_me: bool
     due_date: str | None
-    due_hint: Annotated[str, Field(max_length=60)] | None
+    due_hint: Annotated[Display, Field(max_length=60)] | None
     same_as: int | None
 
     @field_validator("due_date")
@@ -52,8 +70,8 @@ class Item(CitedOutput):
 
 class Knowledge(CitedOutput):
     kind: Literal["person_fact", "decision", "recommendation", "link", "reference"]
-    subject: Annotated[str, Field(max_length=80)]
-    text: Annotated[str, Field(max_length=500)]
+    subject: Annotated[Display, Field(max_length=80)]
+    text: Annotated[Display, Field(max_length=500)]
 
 
 class Resolution(CitedOutput):

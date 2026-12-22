@@ -9,7 +9,7 @@ import psycopg
 from psycopg.rows import DictRow
 
 from relance.crm.dedupe import Existing, Proposal, choose
-from relance.crm.items import Action, ItemState, record_transition
+from relance.crm.items import Action, ItemState, Status, record_transition
 from relance.crm.resolution import Obligation, ResolutionEvidence, recommend
 from relance.ingest.versions import SourceRevision, StaleSources, verify_sources
 from relance.knowledge.proposals import stage_proposals
@@ -47,8 +47,11 @@ class Known:
     maybe_done: bool
     redacted: bool
     sources: set[UUID] = field(repr=False)
-    # Messages classified for this item whose text is unchanged, and cited ones since edited.
+    # Messages with unchanged text that were visible to the passes behind this item, and those
+    # that were their new input. A visible message may still be waiting for its own pass.
     seen: frozenset[UUID] = field(repr=False)
+    extracted: frozenset[UUID] = field(repr=False)
+    # Cited messages whose text changed since the summary was written.
     edited: frozenset[UUID] = field(repr=False)
 
     @property
@@ -112,7 +115,7 @@ class ProposalWriter:
             known = _load(connection, window)
             lineage = _lineage(connection, window, known, list(versions.values()))
             batch = _Batch(connection, window, scope["channel"], versions, known, lineage)
-            items = sum(batch.item(item) for item in proposals.items)
+            items = batch.items(proposals.items)
             resolutions = sum(batch.resolve(entry) for entry in proposals.resolutions)
             candidates = stage_proposals(
                 connection,
@@ -125,7 +128,8 @@ class ProposalWriter:
 
 
 def _load(connection: Connection, window: Window) -> list[Known]:
-    """Lock the active items, the prompted items and any item citing a window message."""
+    """Lock the active and prompted items and any item built from a window message."""
+    visible = [source.message_id for source in window.sources.values()]
     rows = connection.execute(
         """
         SELECT item.id, item.ref, item.kind, item.identity_id, item.summary, item.status,
@@ -143,6 +147,10 @@ def _load(connection: Connection, window: Window) -> list[Known]:
                        JOIN ingest.messages source ON source.id = original.message_id
                       WHERE original.item_id = item.id
                         AND source.edited_at IS NOT DISTINCT FROM original.edited_at) AS seen,
+               ARRAY(SELECT original.message_id FROM crm.item_extracted_sources original
+                       JOIN ingest.messages source ON source.id = original.message_id
+                      WHERE original.item_id = item.id
+                        AND source.edited_at IS NOT DISTINCT FROM original.edited_at) AS extracted,
                ARRAY(SELECT original.message_id FROM crm.item_classification_sources original
                        JOIN crm.item_sources cited ON cited.item_id = original.item_id
                         AND cited.message_id = original.message_id
@@ -152,15 +160,15 @@ def _load(connection: Connection, window: Window) -> list[Known]:
           FROM crm.items item
          WHERE item.conversation_id = %s
            AND (item.status IN ('open', 'snoozed') OR item.ref = ANY(%s) OR EXISTS (
-               SELECT 1 FROM crm.item_sources WHERE item_id = item.id AND message_id = ANY(%s)
+               SELECT 1 FROM crm.item_sources
+                WHERE item_id = item.id AND message_id = ANY(%s)
+           ) OR EXISTS (
+               SELECT 1 FROM crm.item_extracted_sources
+                WHERE item_id = item.id AND message_id = ANY(%s)
            ))
          ORDER BY item.ref FOR UPDATE OF item
         """,
-        (
-            window.conversation_id,
-            list(window.references.values()),
-            [source.message_id for source in window.sources.values()],
-        ),
+        (window.conversation_id, list(window.references.values()), visible, visible),
     ).fetchall()
     return [
         Known(
@@ -182,6 +190,7 @@ def _load(connection: Connection, window: Window) -> list[Known]:
             row["redacted"],
             set(row["sources"]),
             frozenset(row["seen"]),
+            frozenset(row["extracted"]),
             frozenset(row["edited"]),
         )
         for row in rows
@@ -249,25 +258,39 @@ class _Batch:
         self._versions = versions
         self._known = known
         self._lineage = lineage
-        self._replayable = list(known)
+        self._stored = list(known)
+        self._opening = {prior.id: prior.state.status for prior in known}
+        self._refreshed: set[int] = set()
+        self._fresh = [versions[alias] for alias in sorted(window.new_sources)]
         self._messages = {
             row["mid"]: row for row in window.request["context"] + window.request["new"]
         }
 
-    def item(self, item: Item) -> bool:
+    def items(self, items: list[Item]) -> int:
+        # Proposals that repeat a stored text go first, so another one cannot take its item.
+        ordered = sorted(
+            items,
+            key=lambda item: (
+                not any(_same_text(prior.summary, item.summary) for prior in self._stored)
+            ),
+        )
+        return sum(self._item(item) for item in ordered)
+
+    def _item(self, item: Item) -> bool:
         if not self._surfaces(item):
             return False
         cited = {self._versions[alias].id for alias in item.sources}
-        # An earlier pass over the same text already reported what it found there. Items added
-        # by this output are not replays: one message can carry several obligations.
-        if any(
-            prior.sources & cited and cited <= prior.seen
-            for prior in self._replayable
-            if prior.active or prior.state.status in {"done", "dismissed"}
-        ):
-            return False
         identity = self._window.participants[item.who]
+        if self._replayed(item, identity, cited):
+            return False
         ref = self._window.references[item.same_as] if item.same_as is not None else None
+        if any(
+            prior.ref == ref and not _same_text(prior.summary, item.summary)
+            for prior in self._known
+            if prior.ref in self._refreshed
+        ):
+            # This output already rewrote that item. A second text is another request.
+            ref = None
         choice = choose(
             Proposal(self._window.conversation_id, item.kind, identity, frozenset(cited), ref),
             [
@@ -287,20 +310,41 @@ class _Batch:
             ],
         )
         if choice.disposition == "ignore":
+            if choice.ref is not None:
+                self._cover(next(row.id for row in self._known if row.ref == choice.ref))
             return False
         if choice.disposition == "merge":
             return self._merge(next(row for row in self._known if row.ref == choice.ref), item)
-        revised = [
-            prior
-            for prior in self._known
-            if prior.active
-            and (prior.kind, prior.identity) == (item.kind, identity)
-            and prior.edited & cited
-        ]
-        if len(revised) == 1:
-            return self._merge(revised[0], item)
         self._insert(item, identity, cited)
         return True
+
+    def _replayed(self, item: Item, identity: UUID | None, cited: set[UUID]) -> bool:
+        """Whether an earlier pass already reported on this evidence with its current text.
+
+        Items added by this output do not count: one message can carry several obligations.
+        """
+        fresh = cited & {source.id for source in self._fresh}
+        covering = [
+            prior
+            for prior in self._stored
+            if fresh <= prior.extracted
+            and cited - fresh <= prior.seen | prior.extracted
+            and (
+                prior.sources & cited
+                or (
+                    not prior.redacted
+                    and (prior.kind, prior.identity) == (item.kind, identity)
+                    and _same_text(prior.summary, item.summary)
+                )
+            )
+        ]
+        if any(not prior.redacted for prior in covering):
+            return True
+        # Redaction removed the texts, so a proposal cannot be matched to one of these items.
+        # If an open one lost its text, let the proposals through to rebuild it.
+        return bool(covering) and all(
+            prior.state.status in {"done", "dismissed"} for prior in covering
+        )
 
     def _surfaces(self, item: Item) -> bool:
         if item.confidence < MIN_CONFIDENCE or not item.directed_at_me or not item.summary.strip():
@@ -366,6 +410,7 @@ class _Batch:
                 cited,
                 frozenset(),
                 frozenset(),
+                frozenset(),
             )
         )
 
@@ -373,25 +418,48 @@ class _Batch:
         cited = {self._versions[alias].id for alias in item.sources}
         revised = bool(prior.edited & cited)
         if not revised and cited <= prior.sources:
+            self._cover(prior.id)
             return False
         if revised:
             # The summary came from text its author has since replaced.
             prior.summary = item.summary.strip()
-            prior.edited = frozenset()
+            prior.edited -= cited
+            self._refreshed.add(prior.ref)
             self._connection.execute(
                 "UPDATE crm.items SET summary = %s, due_at = %s, due_hint = %s, confidence = %s "
                 "WHERE id = %s",
                 (prior.summary, self._due(item), item.due_hint, item.confidence, prior.id),
             )
         self._touch(prior.id)
-        self._link(prior.id, cited)
+        self._link(prior.id, cited, stale=prior.edited)
         prior.sources |= cited
         status = prior.state.status
         self._event(prior.id, "refresh" if revised else "merge_sources", status, status)
         return True
 
-    def _link(self, item: UUID, cited: set[UUID]) -> None:
-        """Record citations, every privacy dependency and the revisions behind this result."""
+    def _cover(self, item: UUID) -> None:
+        """Record that this pass took its new messages into account for an item."""
+        self._connection.execute(
+            """
+            INSERT INTO crm.item_extracted_sources (item_id, message_id, edited_at)
+            SELECT %s, fresh.message_id, fresh.edited_at
+              FROM unnest(%s::uuid[], %s::timestamptz[]) AS fresh(message_id, edited_at)
+            ON CONFLICT (item_id, message_id) DO UPDATE SET edited_at = EXCLUDED.edited_at
+            """,
+            (
+                item,
+                [source.id for source in self._fresh],
+                [source.edited_at for source in self._fresh],
+            ),
+        )
+
+    def _link(self, item: UUID, cited: set[UUID], *, stale: frozenset[UUID] = frozenset()) -> None:
+        """Record citations, every privacy dependency and the revisions behind this result.
+
+        Stale messages keep the revision behind the current summary, so their own pass can still
+        tell that the text changed.
+        """
+        self._cover(item)
         self._connection.execute(
             "INSERT INTO crm.item_sources (item_id, message_id) "
             "SELECT %s, unnest(%s::uuid[]) ON CONFLICT DO NOTHING",
@@ -402,7 +470,7 @@ class _Batch:
             "SELECT %s, unnest(%s::uuid[]) ON CONFLICT DO NOTHING",
             (item, [source.id for source in self._lineage.revisions]),
         )
-        classified = self._lineage.classified
+        classified = [source for source in self._lineage.classified if source.id not in stale]
         self._connection.execute(
             """
             INSERT INTO crm.item_classification_sources
@@ -447,23 +515,27 @@ class _Batch:
             self._window.new_sources,
             self._window.references,
         )
-        advice = recommend(evidence, entry, self._obligation(item))
+        advice = recommend(evidence, entry, self._obligation(item, item.state.status))
         if advice is None:
             return False
         order = self._order(item, [self._versions[alias].id for alias in entry.sources])
         if not order["later"]:
             return False
         # Authorship shows who may settle an item, not which one they meant. Closing needs a
-        # reply to the item's own source, or no other item the same evidence could settle.
-        linked = order["replies"] or not any(
-            recommend(
-                replace(evidence, references={entry.ref: other.ref}),
-                entry,
-                self._obligation(other),
-            )
+        # reply that identifies this item, or no other item the same evidence could settle.
+        # Rivals keep the status they had before this output, or closing one would clear another.
+        rivals = {
+            other.id
             for other in self._known
             if other.ref != ref
-        )
+            and recommend(
+                replace(evidence, references={entry.ref: other.ref}),
+                entry,
+                self._obligation(other, self._opening.get(other.id, other.state.status)),
+            )
+        }
+        quoted = set(order["quoted"])
+        linked = item.id in quoted and not rivals & quoted if quoted else not rivals
         if entry.confidence >= MIN_CLOSE_CONFIDENCE and linked:
             action = Action.WITHDRAWN if advice == "maybe_withdrawn" else Action.AUTO_DONE
             item.state = record_transition(self._connection, item.id, item.state, action)
@@ -476,33 +548,37 @@ class _Batch:
         item.maybe_done = True
         return True
 
-    def _obligation(self, item: Known) -> Obligation:
-        return Obligation(
-            self._window.conversation_id, item.ref, item.state.status, item.kind, item.identity
-        )
+    def _obligation(self, item: Known, status: Status) -> Obligation:
+        return Obligation(self._window.conversation_id, item.ref, status, item.kind, item.identity)
 
     def _order(self, item: Known, evidence: list[UUID]) -> DictRow:
-        """Compare evidence with the request it settles and the owner's last reopening."""
+        """Compare evidence with the request it settles and the owner's last reopening.
+
+        A request dates from its last edit: earlier evidence answered another text.
+        """
         row = self._connection.execute(
             """
             WITH evidence AS (
                 SELECT sent_at, quote_author_key, quote_ts_ms FROM ingest.messages
                  WHERE conversation_id = %(conversation)s AND id = ANY(%(evidence)s)
             ), request AS (
-                SELECT source.sent_at, source.author_key, source.sent_ts_ms
+                SELECT GREATEST(source.sent_at, source.edited_at) AS stated_at
                   FROM crm.item_sources link JOIN ingest.messages source
                     ON source.id = link.message_id AND source.conversation_id = %(conversation)s
                  WHERE link.item_id = %(item)s
             )
             SELECT COALESCE(
-                       (SELECT max(sent_at) FROM evidence) >= (SELECT max(sent_at) FROM request)
+                       (SELECT max(sent_at) FROM evidence) >= (SELECT max(stated_at) FROM request)
                        AND (SELECT max(sent_at) FROM evidence) > COALESCE(
                            (SELECT max(at) FROM crm.item_events
                              WHERE item_id = %(item)s AND actor = 'user'
                                AND event IN ('reopen', 'undo')), '-infinity'), false) AS later,
-                   EXISTS (SELECT 1 FROM evidence JOIN request
-                            ON request.author_key = evidence.quote_author_key
-                           AND request.sent_ts_ms = evidence.quote_ts_ms) AS replies
+                   ARRAY(SELECT DISTINCT link.item_id FROM evidence
+                           JOIN ingest.messages source
+                             ON source.conversation_id = %(conversation)s
+                            AND source.author_key = evidence.quote_author_key
+                            AND source.sent_ts_ms = evidence.quote_ts_ms
+                           JOIN crm.item_sources link ON link.message_id = source.id) AS quoted
             """,
             {
                 "conversation": self._window.conversation_id,
