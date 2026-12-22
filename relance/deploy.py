@@ -27,6 +27,7 @@ APPS = {
     "ingest": "relance.ingest.app:from_env",
     "gateway": "relance.relay.gateway.app:from_env",
     "worker": "relance.worker:from_env",
+    "relay": "relance.relay.app:from_env",
 }
 
 
@@ -82,6 +83,7 @@ def initialize() -> None:
         "web-db",
         "ingest-db",
         "worker-db",
+        "relay-db",
     ):
         install_secret(name, secrets.token_hex(32).encode())
     if not secret("web-password").exists() or web_hash:
@@ -165,6 +167,13 @@ GRANTS = (
     "GRANT SELECT (id, candidate_id, conversation_id, origin, source_redacted), "
     "UPDATE (subject, body, source_redacted, updated_at) ON knowledge.notes TO relance_worker",
     "GRANT SELECT, INSERT, DELETE ON knowledge.sink_deliveries TO relance_worker",
+    # The relay sees its own records only: no message, item, candidate or note.
+    "GRANT USAGE ON SCHEMA core, relay TO relance_relay",
+    "GRANT SELECT ON core.compose_deployment TO relance_relay",
+    "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
+    "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",
+    "GRANT SELECT, INSERT (received_ts_ms, verb, outcome), UPDATE (outcome) "
+    "ON relay.commands TO relance_relay",
 )
 
 
@@ -179,9 +188,9 @@ def deployment_binding() -> dict[str, str]:
     return {"mode": mode, "owner": owner, "field_key_sha256": hashlib.sha256(key).hexdigest()}
 
 
-def check_binding(url: str, *, field_key: bool = True) -> None:
-    """Refuse another deployment's database. A service without the key checks the rest."""
-    if field_key:
+def check_binding(url: str, *, keyed: bool = True) -> None:
+    """Refuse another deployment's database. A service without the field key skips only the key."""
+    if keyed:
         expected = deployment_binding()
     else:
         mode, owner = deployment()
@@ -198,8 +207,8 @@ def check_binding(url: str, *, field_key: bool = True) -> None:
         raise RuntimeError("PostgreSQL deployment binding is unavailable") from None
     finally:
         engine.dispose()
-    if not field_key and isinstance(saved, dict):
-        saved = {name: saved.get(name) for name in expected}
+    if not keyed and isinstance(saved, dict):
+        saved = {name: value for name, value in saved.items() if name != "field_key_sha256"}
     if saved != expected:
         raise ValueError("Database mode, owner or field key does not match its deployment")
 
@@ -234,7 +243,7 @@ def provision(url: str) -> None:
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
         )
-        for service in ("web", "ingest", "worker"):
+        for service in ("web", "ingest", "worker", "relay"):
             role = f"relance_{service}"
             elevated = connection.execute(
                 text(
@@ -278,15 +287,13 @@ def main(service: str) -> None:
     if service == "initialize":
         initialize()
         return
-    if service in {"web", "ingest", "worker", "migrate"}:
+    if service in {"web", "ingest", "worker", "relay", "migrate"}:
         os.environ["DATABASE_URL"] = database_url(service)
     if service == "migrate":
         provision(os.environ["DATABASE_URL"])
         return
-    if service in {"web", "ingest"}:
-        check_binding(os.environ["DATABASE_URL"])
-    if service == "worker":
-        check_binding(os.environ["DATABASE_URL"], field_key=False)
+    if service in {"web", "ingest", "worker", "relay"}:
+        check_binding(os.environ["DATABASE_URL"], keyed=service in {"web", "ingest"})
     os.execv(  # noqa: S606 - fixed application entrypoint; no shell
         sys.executable,
         [

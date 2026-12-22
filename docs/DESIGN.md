@@ -96,8 +96,8 @@ Extraction dispatch is disabled in every deployment mode, with no setting to ena
 work stays in `core.extraction_pending`. The worker's `/healthz`, reachable only on the internal
 database network, reports the disabled dispatch, the pending count and each job's failures and last
 success. Its status is `degraded` while a job is failing, or when a job has had no success for its
-interval plus 5 minutes, which also covers one that hangs. The worker's database role cannot insert items, candidates or notes, and the process holds
-only its database password and the ingest read token.
+interval plus 5 minutes, which also covers one that hangs. The worker's database role cannot insert
+items, candidates or notes, and the process holds only its database password and the ingest read token.
 
 ## Q1. Signal access
 
@@ -294,7 +294,9 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - Commands are read only from the self stream. Item numbers and candidate numbers are separate and never reused.
 - A quote-reply resolves through the outbound timestamp; `N` may be omitted only if that highlight had one reference.
 - Replays are dropped by timestamp; commands older than 24 h are not executed.
-- Loop prevention: the self chat is never ingested, and every relay send records its timestamp.
+- Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
+- Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
+- The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
 - `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key.
 - Highlights carry names and summaries only. URLs are stripped from summaries. Daily cap 12, batching window 5 minutes, quiet hours hold everything.
 - **Residual:** text you forward to Note to Self that is exactly a command will run.
