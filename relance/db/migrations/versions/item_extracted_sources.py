@@ -1,4 +1,4 @@
-"""Record the new input behind each item and the citations its summary came from."""
+"""Record the new input behind each item and candidate, and what an item's summary came from."""
 
 from alembic import op
 
@@ -20,6 +20,14 @@ def upgrade() -> None:
     op.execute(
         "CREATE INDEX item_extracted_sources_message ON crm.item_extracted_sources (message_id)"
     )
+    op.execute("""
+        CREATE TABLE knowledge.candidate_extracted_sources (
+            candidate_id uuid NOT NULL REFERENCES knowledge.candidates ON DELETE CASCADE,
+            message_id uuid NOT NULL,
+            edited_at timestamptz,
+            PRIMARY KEY (candidate_id, message_id)
+        )
+    """)
     # Later merges add citations without changing the summary. Only an origin's author may rewrite
     # or withdraw the item, so an unmarked citation gives nobody that power.
     op.execute("ALTER TABLE crm.item_sources ADD COLUMN origin boolean NOT NULL DEFAULT false")

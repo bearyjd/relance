@@ -65,7 +65,9 @@ stateDiagram-v2
 - The vault service rechecks consent and sources before each `upsert` and holds it as pending while
   either check fails. A `retract` always runs and wins over an `upsert` of the same note.
 - Retention ageing out a body does **not** retract: the sender did not ask for that.
-- `rejected` text is kept 30 days so it is not proposed again.
+- `rejected` text is kept 30 days so it is not proposed again. The writer that commits leased
+  extraction work also refuses other wording of the same kind from the same unchanged messages, with
+  no time limit, because that check needs only message revisions.
 - Manual notes (`note <text>`, web) skip the candidate machine.
 
 ### Knowledge dispatch and consent

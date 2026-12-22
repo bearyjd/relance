@@ -11,9 +11,11 @@ import pytest
 from relance.crm.items import Action, InvalidTransition, ItemState, record_transition
 from relance.extraction.leases import Lease, Leases, LostLease, Work
 from relance.extraction.materialize import ProposalWriter, Written
+from relance.extraction.output import Knowledge
 from relance.extraction.reader import ConversationPolicy, Message, Snapshot
 from relance.extraction.window import OpenReference, Window, build_window
-from relance.ingest.versions import StaleSources
+from relance.ingest.versions import SourceRevision, StaleSources
+from relance.knowledge.proposals import stage_proposals
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 SCOPE, CONTACT, ASK, REPLY, ITEM = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
@@ -77,6 +79,7 @@ def stored(**changes: object) -> dict[str, object]:
         "edited": [],
         "origin": [ASK],
         "authors": [str(CONTACT)],
+        "owned": [],
         **changes,
     }
 
@@ -86,7 +89,7 @@ class Database:
 
     def __init__(self, items: list[dict[str, object]], *, later: bool = True) -> None:
         self.items = items
-        self.order: dict[str, object] = {"later": later, "quoted": []}
+        self.order: dict[str, object] = {"later": later, "quoted": [], "astray": False}
         self.scope: dict[str, object] = {
             "channel": "signal",
             "knowledge_enabled": True,
@@ -177,7 +180,7 @@ def test_new_item_records_citations_dependencies_and_an_event(settle: Any) -> No
 def test_implausible_due_dates_are_dropped(settle: Any, due: str) -> None:
     database = Database([])
     changed = window()
-    changed.request["timezone"] = "Pacific/Kiritimati"
+    changed.prompt["timezone"] = "Pacific/Kiritimati"
     assert settle(database).commit(LEASE, changed, output(item(due_date=due))).items == 1
     assert database.writes[0][1][5] is None
 
@@ -199,7 +202,7 @@ def test_group_items_need_more_confidence_without_a_mention(settle: Any) -> None
     group = window(kind="group")
     unsure = output(item(confidence=0.6))
     assert settle(database).commit(LEASE, group, unsure).items == 0
-    group.request["new"][0]["mentions_me"] = True
+    group.prompt["new"][0]["mentions_me"] = True
     assert settle(database).commit(LEASE, group, unsure).items == 1
 
 
@@ -295,7 +298,7 @@ def test_changed_input_is_refused_before_any_write(settle: Any) -> None:
     with pytest.raises(ValueError, match="does not cover"):
         writer.commit(replace(LEASE, jobs=LEASE.jobs[:1]), window(), good)
     with_example = window()
-    with_example.request["examples"] = [{}]
+    with_example.prompt["examples"] = [{}]
     with pytest.raises(ValueError, match="examples"):
         writer.commit(LEASE, with_example, good)
 
@@ -335,6 +338,9 @@ def test_resolution_needs_the_right_author_order_and_an_unambiguous_item(settle:
     linked = Database([stored(), rival])
     linked.order["quoted"] = [ITEM]
     assert run(linked, resolution()) == (1, ["auto_done"])
+    astray = Database([stored()])
+    astray.order["astray"] = True
+    assert run(astray, resolution()) == (1, ["maybe_done"])
     for quoted in ([rival["id"]], [ITEM, rival["id"]], [uuid4()]):
         other = Database([stored(), rival])
         other.order["quoted"] = quoted
@@ -436,3 +442,107 @@ def test_a_dismissal_covers_its_messages_whatever_the_wording(settle: Any) -> No
     assert database.events() == ["refresh"]
     done = Database([stored(status="done")])
     assert settle(done).commit(LEASE, window(), reworded).items == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "edited", "owned", "cited", "event"),
+    [
+        ("ask", [ASK], [REPLY], ["m1"], "extract"),
+        ("ask", [ASK], [REPLY], ["m1", "m2"], "refresh"),
+        ("ask", [ASK], [], ["m1"], "refresh"),
+        ("commitment", [ASK], [REPLY], ["m1", "m2"], "extract"),
+        ("commitment", [REPLY], [REPLY], ["m1", "m2"], "refresh"),
+        ("commitment", [ASK, REPLY], [REPLY], ["m1", "m2"], "refresh"),
+    ],
+)
+def test_an_edit_replaces_only_text_its_author_wrote(
+    settle: Any, kind: str, edited: list[UUID], owned: list[UUID], cited: list[str], event: str
+) -> None:
+    prompted = window(prompted=True)
+    prompted.prompt["open_items"][0]["kind"] = kind
+    database = Database(
+        [stored(kind=kind, sources=[ASK, REPLY], origin=[ASK, REPLY], edited=edited, owned=owned)]
+    )
+    changed = item(kind=kind, summary="Nothing to do", sources=cited, same_as=1)
+    settle(database).commit(LEASE, prompted, output(changed))
+    assert database.events() == [event]
+
+
+def test_repeating_a_dismissed_request_with_more_evidence_adds_nothing(settle: Any) -> None:
+    repeated = item(sources=["m1", "m2"])
+    dismissed = Database([stored(status="dismissed")])
+    assert settle(dismissed).commit(LEASE, window(), output(repeated)).items == 0
+    reworded = {**repeated, "summary": "Book the room"}
+    assert settle(dismissed).commit(LEASE, window(), output(reworded)).items == 1
+
+
+def test_a_redacted_item_blocks_only_its_own_kind_and_person(settle: Any) -> None:
+    covered = {"seen": [ASK, REPLY], "extracted": [ASK, REPLY], "redacted": True}
+    closed = stored(status="dismissed", **covered)
+    lost = stored(id=uuid4(), ref=41, kind="fyi", **covered)
+    database = Database([closed, lost])
+    result = output(item(), item(kind="fyi", summary="Event moved"))
+    assert settle(database).commit(LEASE, window(), result).items == 1
+
+
+class Candidates:
+    """Answer the staging reads and record the writes."""
+
+    def __init__(self, covering: list[dict[str, str | bool]], rejected: UUID | None) -> None:
+        self.covering, self.rejected = covering, rejected
+        self.writes: list[tuple[str, Any]] = []
+
+    def cursor(self) -> MagicMock:
+        return MagicMock()
+
+    def execute(self, statement: str, values: Any = ()) -> MagicMock:
+        text = " ".join(statement.split())
+        result = MagicMock()
+        result.fetchone.return_value = None
+        if text.startswith("INSERT"):
+            self.writes.append((text.split()[2], values))
+            result.fetchone.return_value = {"id": ITEM}
+        elif text.startswith("SELECT clock_timestamp"):
+            result.fetchone.return_value = {"cutoff": NOW}
+        elif text.startswith("SELECT prior.kind"):
+            result.fetchall.return_value = self.covering
+        elif text.startswith("SELECT lapsed.id") and values[3] and self.rejected:
+            result.fetchone.return_value = {"id": self.rejected}
+        return result
+
+
+def test_only_new_evidence_becomes_a_knowledge_candidate() -> None:
+    source = SourceRevision(ASK, None, None, None)
+    fact = Knowledge(
+        kind="decision", subject="Fixture", text="Use it", sources=["m1"], confidence=0.9
+    )
+
+    def run(*covering: tuple[str, str, bool], rejected: UUID | None = None) -> list[str]:
+        rows: list[dict[str, str | bool]] = [
+            {"kind": kind, "status": status, "source_redacted": redacted}
+            for kind, status, redacted in covering
+        ]
+        database = Candidates(rows, rejected)
+        stored = stage_proposals(
+            database,  # type: ignore[arg-type]
+            SCOPE,
+            {"m1": source},
+            [fact],
+            [source],
+            [source],
+        )
+        assert stored == any(table == "knowledge.candidates" for table, _ in database.writes)
+        return [table for table, _ in database.writes]
+
+    assert "knowledge.candidate_extracted_sources" in run()
+    assert run(("reference", "pending", False)) == []
+    assert run(("decision", "rejected", True)) == []
+    assert run(("decision", "rejected", True), ("reference", "retracted", True)) == []
+    assert len(run(("decision", "retracted", True), ("decision", "rejected", True))) == 4
+    assert run(rejected=uuid4()) == ["knowledge.candidate_extracted_sources"]
+
+
+def test_a_vanishing_confidence_becomes_zero() -> None:
+    kept = {"kind": "decision", "subject": "A", "text": "B", "sources": ["m1"]}
+    for given, expected in ((1e-60, 0.0), (0.0, 0.0), (0.7999, 0.7999), (1.0, 1.0)):
+        assert Knowledge.model_validate({**kept, "confidence": given}).confidence == expected

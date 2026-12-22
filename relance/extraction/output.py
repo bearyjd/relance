@@ -4,6 +4,7 @@ from datetime import date
 from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -35,13 +36,18 @@ def storable(value: object) -> object:
 Display = Annotated[str, BeforeValidator(storable)]
 
 
+def representable(value: float) -> float:
+    """Treat a vanishing confidence as zero, because a Postgres real column cannot hold it."""
+    return value if value >= 1e-6 else 0.0
+
+
 class StrictOutput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
 class CitedOutput(StrictOutput):
     sources: Annotated[list[str], Field(min_length=1)]
-    confidence: Annotated[float, Field(ge=0, le=1)]
+    confidence: Annotated[float, Field(ge=0, le=1), AfterValidator(representable)]
 
     @field_validator("sources")
     @classmethod

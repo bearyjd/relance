@@ -16,9 +16,10 @@ from psycopg.rows import dict_row
 from sqlalchemy.engine import make_url
 
 from relance.crm.corrections import CorrectionStore
-from relance.crm.items import Action, ItemStore
+from relance.crm.items import Action, InvalidTransition, ItemStore
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
+from relance.extraction import materialize
 from relance.extraction.fake import FakeLLM
 from relance.extraction.leases import Lease, Leases, LostLease
 from relance.extraction.materialize import ProposalWriter, Written
@@ -44,6 +45,7 @@ DERIVED = (
     "knowledge.candidates",
     "knowledge.candidate_sources",
     "knowledge.candidate_dependencies",
+    "knowledge.candidate_extracted_sources",
     "knowledge.candidate_offers",
     "knowledge.candidate_events",
     "knowledge.notes",
@@ -111,6 +113,17 @@ def answer(items: object = (), resolutions: object = (), knowledge: object = ())
     }
 
 
+def decision(text: str, *sources: str, **changes: object) -> dict[str, Any]:
+    return {
+        "kind": "decision",
+        "subject": "Fixture",
+        "text": text,
+        "sources": list(sources),
+        "confidence": 0.9,
+        **changes,
+    }
+
+
 @dataclass(frozen=True)
 class Pass:
     lease: Lease
@@ -173,11 +186,10 @@ class Chat:
     def edit(self, target: int, text: str, *, author: str | None = None) -> None:
         self.clock += 1000
         body = self._payload({"timestamp": self.clock, "message": text})
-        envelope = {
-            "sourceUuid": author or self.contact,
-            "editMessage": {"targetSentTimestamp": target, "dataMessage": body},
+        change: dict[str, object] = {
+            "editMessage": {"targetSentTimestamp": target, "dataMessage": body}
         }
-        assert self.ingest.ingest(envelope) is not None
+        assert self.ingest.ingest(self._envelope(author or self.contact, change)) is not None
 
     def erase(self, target: int) -> None:
         self.clock += 1000
@@ -219,7 +231,10 @@ class Chat:
 
     def derived(self) -> dict[str, list[str]]:
         return {
-            table: [row["value"] for row in self.rows(f"SELECT t::text AS value FROM {table} t")]  # noqa: S608
+            table: [
+                row["value"]
+                for row in self.rows(f"SELECT t::text AS value FROM {table} t ORDER BY 1")  # noqa: S608
+            ]
             for table in DERIVED
         }
 
@@ -266,7 +281,7 @@ class Chat:
 
     def extract(self) -> Written:
         prepared = self.prepare()
-        output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+        output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.prompt))
         return self.commit(prepared, output.model_dump())
 
     def defer(self) -> None:
@@ -278,6 +293,19 @@ class Chat:
 
     def summaries(self) -> list[tuple[str, str]]:
         return [(row["summary"], row["status"]) for row in self.items()]
+
+    def candidates(self) -> list[tuple[str, str]]:
+        rows = self.rows("SELECT body, status FROM knowledge.candidates ORDER BY ref")
+        return [(row["body"], row["status"]) for row in rows]
+
+    def reject(self) -> None:
+        [row] = self.rows(
+            "SELECT decision.status FROM knowledge.candidates candidate, "
+            "LATERAL knowledge.decide_candidate(candidate.conversation_id, candidate.ref, "
+            "'reject', candidate.revision, NULL, NULL) decision "
+            "WHERE candidate.status = 'pending'"
+        )
+        assert row["status"] == "rejected"
 
     def requeue(self, *sent: int) -> None:
         """Put acknowledged messages back, as a re-run of their segment."""
@@ -300,7 +328,7 @@ def test_fake_extraction_commits_derivatives_with_provenance_and_acknowledges_on
     ask = chat.them("Could you send the pretend survey by tomorrow")
     decision = chat.them("We decided to use the synthetic fixture")
     prepared = chat.prepare()
-    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.prompt))
     assert chat.commit(prepared, output.model_dump()) == Written(1, 0, 1)
 
     [item] = chat.items()
@@ -639,7 +667,7 @@ def test_stale_input_or_a_lost_lease_commits_nothing(
     chat.them("We decided to use the synthetic fixture")
     sent = chat.them("Could you send the pretend survey")
     prepared = chat.prepare()
-    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.prompt))
     change(chat, prepared, sent)
     before, queued = chat.derived(), chat.pending()
     assert queued == {job.message_id for job in prepared.lease.jobs}
@@ -671,7 +699,7 @@ def test_a_late_failure_rolls_back_items_candidates_and_the_acknowledgement(
     chat.them("Could you send the pretend survey")
     chat.them("We decided to use the synthetic fixture")
     prepared = chat.prepare()
-    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
+    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.prompt))
 
     def fail(*args: Any) -> int:
         assert stage_proposals(*args) == 1
@@ -889,9 +917,15 @@ def test_open_item_summaries_carry_their_sources_into_later_results(database_url
     assert chat.message(origin) not in {
         source.message_id for source in prepared.window.sources.values()
     }
-    output = asyncio.run(ExtractionPipeline(FakeLLM()).extract(prepared.window.request))
-    assert chat.commit(prepared, output.model_dump()) == Written(1, 0, 0)
+    [alias] = prepared.window.new_sources
+    room = entry("ask", "p1", "Book the pretend room", alias)
+    assert chat.commit(prepared, answer([room], (), [decision("Use it", alias)])) == Written(
+        1, 0, 1
+    )
     second = chat.items()[1]
+    assert chat.message(origin) in {
+        row["message_id"] for row in chat.rows("SELECT * FROM knowledge.candidate_dependencies")
+    }
     for table in ("crm.item_dependencies", "crm.item_classification_sources"):
         assert chat.message(origin) in {
             row["message_id"]
@@ -908,6 +942,7 @@ def test_open_item_summaries_carry_their_sources_into_later_results(database_url
     assert chat.derived() == before
     chat.collect()
     assert all(row["source_redacted"] for row in chat.items())
+    assert chat.candidates() == [("", "retracted")]
 
 
 def test_group_items_need_a_clear_address(database_url: str) -> None:
@@ -1046,3 +1081,207 @@ def test_a_deferred_message_does_not_revive_an_item_dismissed_meanwhile(database
     reworded = {**invoice, "summary": "Send over the invoice", "sources": ["m1"]}
     assert chat.write(answer([reworded])) == Written(0, 0, 0)
     assert chat.summaries() == [("Send the invoice", "dismissed")]
+
+
+def test_a_quote_erasure_rebuilds_only_what_was_open(database_url: str) -> None:
+    chat = Chat(database_url)
+    origin = chat.them("About the pretend event")
+    chat.say(chat.contact, "Send the survey. The event moved", quote=(chat.contact, origin))
+    ask, fyi = {**SURVEY, "sources": ["m2"]}, entry("fyi", "p1", "Event moved", "m2")
+    assert chat.write(answer([ask, fyi])) == Written(2, 0, 0)
+    ItemStore(database_url).apply_owner_action(
+        chat.scope, chat.items()[0]["ref"], Action.NOT_A_TASK
+    )
+    chat.erase(origin)
+    chat.collect()
+    again = [{**ask, "sources": ["m1"]}, {**fyi, "sources": ["m1"]}]
+    assert chat.write(answer(again)) == Written(1, 0, 0)
+    assert chat.summaries() == [
+        ("Source deleted", "dismissed"),
+        ("Source deleted", "open"),
+        ("Event moved", "open"),
+    ]
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("cited", [("m1",), ("m1", "m2")], ids=["uncited", "cited"])
+def test_an_edited_request_does_not_replace_the_owners_commitment(
+    database_url: str, group: bool, cited: tuple[str, ...]
+) -> None:
+    chat = Chat(database_url, group=group)
+    request = chat.them("Could you send the deck")
+    promise = chat.me("Yes I will send the deck")
+    deck = entry("commitment", "p1", "Send the deck", "m1", "m2")
+    assert chat.write(answer([deck])) == Written(1, 0, 0)
+    [before] = chat.items()
+    chat.edit(request, "nothing")
+    if len(cited) > 1:
+        # The window shows no later messages, so the promise is only visible as new input.
+        chat.requeue(promise)
+    nothing = entry("commitment", "p1", "Nothing to do", *cited, same_as=1)
+    assert chat.write(answer([nothing])) == Written(1, 0, 0)
+    assert chat.items()[0] == before
+    # The owner can still change their own words.
+    chat.edit(promise, "Yes I will send the budget", author=str(OWNER))
+    budget = entry("commitment", "p1", "Send the budget", "m1", "m2", same_as=1)
+    assert chat.write(answer([budget])) == Written(1, 0, 0)
+    assert chat.summaries() == [("Send the budget", "open"), ("Nothing to do", "open")]
+
+
+def test_an_edit_may_replace_text_that_rests_only_on_its_author(database_url: str) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the survey")
+    chat.them("The blue one please")
+    blue = entry("ask", "p1", "Send the blue survey", "m1", "m2")
+    assert chat.write(answer([blue])) == Written(1, 0, 0)
+    chat.edit(sent, "Could you send the budget")
+    budget = entry("ask", "p1", "Send the budget", "m1", same_as=1)
+    assert chat.write(answer([budget])) == Written(1, 0, 0)
+    assert chat.summaries() == [("Send the budget", "open")]
+
+
+def test_a_reply_that_quotes_something_else_does_not_close_the_item(database_url: str) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    other = chat.them("Did you eat the plastic cake")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done", quote=(chat.contact, other))
+    assert chat.write(answer((), [settled(1, "m3")])) == Written(0, 1, 0)
+    [item] = chat.items()
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+    # One matching quote does not hide a quote that points elsewhere.
+    chat.me("Done too", quote=(chat.contact, survey))
+    assert chat.write(answer((), [settled(1, "m3", "m4")])) == Written(0, 0, 0)
+    chat.me("Sent", quote=(chat.contact, survey))
+    assert chat.write(answer((), [settled(1, "m5")])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
+def test_closing_one_item_does_not_clear_the_doubt_about_another(database_url: str) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    chat.them("Could you book the room")
+    assert chat.write(answer([SURVEY, {**ROOM, "sources": ["m2"]}])) == Written(2, 0, 0)
+    chat.me("Here it is", quote=(chat.contact, survey))
+    chat.me("Done")
+    assert chat.write(answer((), [settled(1, "m3"), settled(2, "m4")])) == Written(0, 2, 0)
+    assert [(row["status"], row["maybe_done"]) for row in chat.items()] == [
+        ("done", False),
+        ("open", True),
+    ]
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_a_dismissed_request_repeated_with_one_more_message_stays_dismissed(
+    database_url: str, edited: bool
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    thanks = chat.them("thankz") if edited else 0
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    ItemStore(database_url).apply_owner_action(
+        chat.scope, chat.items()[0]["ref"], Action.NOT_A_TASK
+    )
+    if edited:
+        chat.edit(thanks, "thanks")
+    else:
+        chat.them("thanks")
+    assert chat.write(answer([{**SURVEY, "sources": ["m1", "m2"]}])) == Written(0, 0, 0)
+    assert chat.summaries() == [("Send the survey", "dismissed")]
+
+
+def test_an_owner_action_waits_for_the_commit(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    ref = chat.items()[0]["ref"]
+    chat.me("I sent the survey")
+    prepared = chat.prepare()
+    store = ItemStore(database_url)
+    acting: list[Any] = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def race(*args: Any) -> Any:
+            # The items are loaded, but nothing has been written to them yet.
+            acting.append(pool.submit(store.apply_owner_action, chat.scope, ref, Action.NOT_A_TASK))
+            with pytest.raises(TimeoutError):
+                acting[0].result(timeout=0.5)
+            return lineage(*args)
+
+        lineage = materialize._lineage
+        monkeypatch.setattr(materialize, "_lineage", race)
+        assert chat.commit(prepared, answer((), [settled(1, "m2")])) == Written(0, 1, 0)
+        # The owner acted on an open item, so the late click is refused and not half applied.
+        with pytest.raises(InvalidTransition):
+            acting[0].result(timeout=5)
+    assert chat.items()[0]["status"] == "done"
+    assert chat.events(ref)[-1] == ("pipeline", "auto_done")
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_rewording_knowledge_on_a_rerun_adds_nothing(database_url: str, rejected: bool) -> None:
+    chat = Chat(database_url)
+    first = chat.them("We will use the synthetic fixture and the blue label")
+    second = chat.them("Agreed for the whole project")
+    both = [decision("Use the fixture", "m1"), decision("Use the blue label", "m1")]
+    assert chat.write(answer((), (), both[:1] if rejected else both)).candidates == (
+        1 if rejected else 2
+    )
+    if rejected:
+        chat.reject()
+    before = chat.derived()
+    for reworded in (
+        decision("The fixture was chosen", "m1"),
+        decision("The fixture was chosen", "m1", "m2", kind="reference"),
+        both[0],
+        decision("Use the fixture", "m2"),
+    ):
+        chat.requeue(first, second)
+        assert chat.write(answer((), (), [reworded])) == Written(0, 0, 0)
+        assert chat.derived() == before and chat.pending() == set()
+
+    # An edit and a new message are new evidence.
+    chat.edit(first, "We will use the other fixture")
+    assert chat.write(answer((), (), [decision("Use the other one", "m1")])).candidates == 1
+    chat.them("We also picked the green label")
+    assert chat.write(answer((), (), [decision("Use the green label", "m3")])).candidates == 1
+
+
+def test_a_deferred_message_does_not_revive_rejected_knowledge(database_url: str) -> None:
+    chat = Chat(database_url)
+    chat.them("We will use the synthetic fixture")
+    chat.defer()
+    chat.them("Agreed for the whole project")
+    assert chat.write(answer((), (), [decision("Use the fixture", "m1", "m2")])).candidates == 1
+    chat.reject()
+    chat.retry()
+    assert chat.write(answer((), (), [decision("The fixture was chosen", "m1")])).candidates == 0
+    assert chat.candidates() == [("Use the fixture", "rejected")]
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_a_quote_erasure_rebuilds_knowledge_unless_it_was_rejected(
+    database_url: str, rejected: bool
+) -> None:
+    chat = Chat(database_url)
+    origin = chat.them("About the pretend event")
+    chat.say(chat.contact, "We will use the fixture", quote=(chat.contact, origin))
+    assert chat.write(answer((), (), [decision("Use the fixture", "m2")])).candidates == 1
+    if rejected:
+        chat.reject()
+    chat.erase(origin)
+    chat.collect()
+    chat.write(answer((), (), [decision("Use the fixture", "m1")]))
+    assert chat.candidates() == (
+        [("", "rejected")] if rejected else [("", "retracted"), ("Use the fixture", "pending")]
+    )
+
+
+def test_a_vanishing_confidence_does_not_block_the_batch(database_url: str) -> None:
+    chat = Chat(database_url)
+    chat.them("We will use the synthetic fixture")
+    faint = decision("Use the fixture", "m1", confidence=1e-60)
+    assert chat.write(answer((), (), [faint])) == Written(0, 0, 1)
+    assert chat.rows("SELECT confidence FROM knowledge.candidates") == [{"confidence": 0.0}]

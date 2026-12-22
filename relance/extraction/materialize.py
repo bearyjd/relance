@@ -57,6 +57,8 @@ class Known:
     # A merge adds a citation without changing the summary.
     origin: frozenset[UUID] = field(repr=False)
     authors: frozenset[str | None] = field(repr=False)
+    # The origin messages that the owner wrote.
+    owned: frozenset[UUID] = field(repr=False)
 
     @property
     def active(self) -> bool:
@@ -91,12 +93,12 @@ class ProposalWriter:
             job.message_id for job in lease.jobs
         }:
             raise ValueError("The extraction window does not cover its leased work")
-        if window.request["examples"]:
+        if window.prompt["examples"]:
             # Example sources are not part of the window, so their erasure could not propagate.
             raise ValueError("Correction examples need source revisions before persistence")
-        conversation = window.request["conversation"]
+        conversation = window.prompt["conversation"]
         request: ExtractionInput = {
-            **window.request,
+            **window.prompt,
             "conversation": {
                 "type": conversation["type"],
                 "knowledge": conversation["knowledge"] and knowledge_enabled,
@@ -127,6 +129,7 @@ class ProposalWriter:
                 versions,
                 proposals.knowledge,
                 lineage.revisions,
+                [versions[alias] for alias in sorted(window.new_sources)],
             )
         return Written(items, resolutions, candidates)
 
@@ -173,7 +176,10 @@ def _load(connection: Connection, window: Window) -> list[Known]:
                                  WHEN NOT source.from_me THEN source.author_key END
                        FROM crm.item_sources cited
                        LEFT JOIN ingest.messages source ON source.id = cited.message_id
-                      WHERE cited.item_id = item.id AND cited.origin) AS authors
+                      WHERE cited.item_id = item.id AND cited.origin) AS authors,
+               ARRAY(SELECT source.id FROM crm.item_sources cited
+                       JOIN ingest.messages source ON source.id = cited.message_id
+                      WHERE cited.item_id = item.id AND cited.origin AND source.from_me) AS owned
           FROM crm.items item
          WHERE item.conversation_id = %s
            AND (item.status IN ('open', 'snoozed') OR item.ref = ANY(%s) OR EXISTS (
@@ -211,6 +217,7 @@ def _load(connection: Connection, window: Window) -> list[Known]:
             frozenset(row["edited"]),
             frozenset(row["origin"]),
             frozenset(row["authors"]),
+            frozenset(row["owned"]),
         )
         for row in rows
     ]
@@ -224,7 +231,7 @@ def _lineage(
         return Lineage(shown, shown)
     by_ref = {item.ref: item for item in known}
     prompted: list[UUID] = []
-    for entry in window.request["open_items"]:
+    for entry in window.prompt["open_items"]:
         item = by_ref.get(window.references[entry["ref"]])
         if (
             item is None
@@ -282,7 +289,7 @@ class _Batch:
         self._refreshed: set[int] = set()
         self._fresh = [versions[alias] for alias in sorted(window.new_sources)]
         self._messages = {
-            row["mid"]: row for row in window.request["context"] + window.request["new"]
+            row["mid"]: row for row in window.prompt["context"] + window.prompt["new"]
         }
 
     def items(self, items: list[Item]) -> int:
@@ -354,6 +361,17 @@ class _Batch:
             return False
         if choice.disposition == "merge":
             return self._merge(next(row for row in self._known if row.ref == choice.ref), item)
+        for prior in self._known:
+            if (
+                prior.state.status == "dismissed"
+                and not prior.redacted
+                and (prior.kind, prior.identity) == (item.kind, identity)
+                and prior.sources & cited
+                and _same_text(prior.summary, item.summary)
+            ):
+                # Citing one more message does not make a dismissed request a new one.
+                self._cover(prior.id)
+                return False
         self._insert(item, identity, cited)
         return True
 
@@ -379,34 +397,60 @@ class _Batch:
         ]
         if any(not prior.redacted for prior in covering):
             return True
-        # Redaction removed the texts, so a proposal cannot be matched to one of these items.
-        # If an open one lost its text, let the proposals through to rebuild it.
+        # Redaction removed the texts but not the kind and person, so those narrow the match.
+        # If an open item lost its text, let the proposals through to rebuild it.
+        alike = [
+            prior for prior in covering if (prior.kind, prior.identity) == (item.kind, identity)
+        ]
         return bool(covering) and all(
-            prior.state.status in {"done", "dismissed"} for prior in covering
+            prior.state.status in {"done", "dismissed"} for prior in alike or covering
         )
 
     def _authors(self, item: Item) -> frozenset[str | None]:
         authors = (self._window.sources[alias].author for alias in item.sources)
         return frozenset(None if author is None else str(author) for author in authors)
 
+    def _owned(self, item: Item) -> frozenset[UUID]:
+        return frozenset(
+            self._versions[alias].id
+            for alias in item.sources
+            if self._window.sources[alias].author is None
+        )
+
     def _third_party(self, identity: UUID | None, authors: frozenset[str | None]) -> bool:
         """Whether text rests on someone in a group other than the owner and the counterparty."""
-        return self._window.request["conversation"]["type"] != "direct" and bool(
+        return self._window.prompt["conversation"]["type"] != "direct" and bool(
             authors - {None, str(identity)}
         )
 
     def _rewrites(self, prior: Known, item: Item) -> bool:
-        """Whether a proposal reports an edit of the very text behind an item's summary."""
+        """Whether a proposal reports an edit of the very text behind an item's summary.
+
+        An edit changes only its author's words. The other side's unchanged origin messages still
+        support the old summary, so the new one must cite them too. The owner's unchanged words
+        keep a commitment whatever the proposal cites.
+        """
         cited = {self._versions[alias].id for alias in item.sources}
-        return bool(prior.edited & prior.origin & cited) and not self._third_party(
-            prior.identity, prior.authors | self._authors(item)
+        changed = prior.edited & prior.origin & cited
+        # A group's third person is refused below, so there are only two sides.
+        editors = {source in prior.owned for source in changed}
+        standing = {
+            source
+            for source in prior.origin - prior.edited
+            if (source in prior.owned) not in editors
+        }
+        return (
+            bool(changed)
+            and standing <= cited
+            and not (prior.kind == "commitment" and standing & prior.owned)
+            and not self._third_party(prior.identity, prior.authors | self._authors(item))
         )
 
     def _surfaces(self, item: Item) -> bool:
         if item.confidence < MIN_CONFIDENCE or not item.directed_at_me or not item.summary.strip():
             return False
         return (
-            self._window.request["conversation"]["type"] == "direct"
+            self._window.prompt["conversation"]["type"] == "direct"
             or item.confidence >= MIN_GROUP_CONFIDENCE
             or any(
                 self._messages[alias].get("mentions_me", False)
@@ -422,9 +466,9 @@ class _Batch:
             due = datetime.combine(
                 date.fromisoformat(item.due_date),
                 time(),
-                ZoneInfo(self._window.request["timezone"]),
+                ZoneInfo(self._window.prompt["timezone"]),
             )
-            distance = abs(due - datetime.fromisoformat(self._window.request["now"]))
+            distance = abs(due - datetime.fromisoformat(self._window.prompt["now"]))
         except OverflowError:
             return None
         # A model can return any calendar date. Extreme ones cannot be read back.
@@ -469,6 +513,7 @@ class _Batch:
                 frozenset(),
                 frozenset(cited),
                 self._authors(item),
+                self._owned(item),
             )
         )
 
@@ -483,6 +528,7 @@ class _Batch:
             prior.summary = item.summary.strip()
             prior.edited -= cited
             prior.origin, prior.authors = frozenset(cited), self._authors(item)
+            prior.owned = self._owned(item)
             self._refreshed.add(prior.ref)
             self._connection.execute(
                 "UPDATE crm.items SET summary = %s, due_at = %s, due_hint = %s, confidence = %s "
@@ -606,7 +652,9 @@ class _Batch:
             )
         }
         quoted = set(order["quoted"])
-        linked = item.id in quoted and not rivals & quoted if quoted else not rivals
+        linked = not order["astray"] and (
+            item.id in quoted and not rivals & quoted if quoted else not rivals
+        )
         if entry.confidence >= MIN_CLOSE_CONFIDENCE and linked and self._authorized(item, entry):
             action = Action.WITHDRAWN if advice == "maybe_withdrawn" else Action.AUTO_DONE
             item.state = record_transition(self._connection, item.id, item.state, action)
@@ -653,6 +701,16 @@ class _Batch:
                            (SELECT max(at) FROM crm.item_events
                              WHERE item_id = %(item)s AND actor = 'user'
                                AND event IN ('reopen', 'undo')), '-infinity'), false) AS later,
+                   -- A quote of anything but this item's own messages points elsewhere.
+                   EXISTS (SELECT 1 FROM evidence
+                            WHERE evidence.quote_author_key IS NOT NULL AND NOT EXISTS (
+                                SELECT 1 FROM ingest.messages source
+                                  JOIN crm.item_sources link ON link.message_id = source.id
+                                 WHERE source.conversation_id = %(conversation)s
+                                   AND source.author_key = evidence.quote_author_key
+                                   AND source.sent_ts_ms = evidence.quote_ts_ms
+                                   AND link.item_id = %(item)s
+                            )) AS astray,
                    ARRAY(SELECT DISTINCT link.item_id FROM evidence
                            JOIN ingest.messages source
                              ON source.conversation_id = %(conversation)s

@@ -47,7 +47,7 @@ class SourceVersion:
 class Window:
     conversation_id: UUID
     new_sources: frozenset[str]
-    request: ExtractionInput = field(repr=False)
+    prompt: ExtractionInput = field(repr=False)
     sources: dict[str, SourceVersion] = field(repr=False)
     participants: dict[str, UUID | None] = field(repr=False)
     references: dict[int, int] = field(repr=False)
