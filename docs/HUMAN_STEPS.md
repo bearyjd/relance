@@ -100,8 +100,9 @@ outside that mount. Configure these values locally before the first start.
   a literal value so Compose preserves its dollar signs.
 - `RELANCE_WEB_HOSTS` includes the Tailscale HTTPS hostname. Keep `localhost`
   in the list if you also use the loopback health probe.
-- `RELANCE_WEB_ORIGIN` is the origin used in links sent to Note to Self, such as
-  `https://` followed by the Tailscale hostname. The default is `http://localhost:8000`.
+- `RELANCE_WEB_ORIGIN` is the same address as an origin, such as
+  `https://` followed by that hostname, without a trailing slash. Highlights link
+  to it. The default, `http://localhost:8000`, does not open from your phone.
 
 Start with `podman compose -p relance-live -f compose.yaml -f compose.signal.yaml up -d --build`.
 The live gateway checks that the socket returns exactly the configured account
@@ -227,6 +228,9 @@ This is optional. The parser has not been checked against a real export, so try 
 Later exports of the same chat go into the same conversation and add only new messages. If you
 answered wrongly the first time, disable that conversation and create a new one. Delete the
 export from your computer yourself: Relance only drops its own copy.
+
+To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
+the conversations on both sides before you merge. You can undo a merge on the same page.
 
 ## Isolated subscription CLI worker
 

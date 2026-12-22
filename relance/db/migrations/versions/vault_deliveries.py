@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0018"
-down_revision = "0017"
+revision = "0020"
+down_revision = "0019"
 
 
 def upgrade() -> None:
@@ -125,4 +125,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0018 needs a forward fix to preserve vault delivery rules")
+    raise RuntimeError("Revision 0020 needs a forward fix to preserve vault delivery rules")

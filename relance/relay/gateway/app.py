@@ -22,7 +22,16 @@ from starlette.types import Receive, Scope, Send
 from relance.json_wire import decode_wire
 
 from .link_health import LinkHealth
-from .signal import MAX_TEXT, TIMEOUT, Json, SignalAdapter, SignalUnavailable, Stream
+from .signal import (
+    MAX_TEXT,
+    NOT_SENT,
+    TIMEOUT,
+    Json,
+    SignalAdapter,
+    SignalNotReached,
+    SignalUnavailable,
+    Stream,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +156,8 @@ def create_app(
         payload = await parse_body(request)
         try:
             return {"timestamp": await adapter.send_self(payload.text)}
+        except SignalNotReached:
+            raise HTTPException(503, "Signal unavailable", headers={NOT_SENT: "true"}) from None
         except SignalUnavailable:
             raise HTTPException(status_code=503, detail="Signal unavailable") from None
 

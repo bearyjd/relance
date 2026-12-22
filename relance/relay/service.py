@@ -22,6 +22,7 @@ from relance.ingest.store import timestamp
 from relance.json_wire import decode_wire
 
 from .commands import Command, Quoted, parse
+from .gateway.signal import NOT_SENT
 from .store import Ref, RelayStore
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,10 @@ ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
 
 class RelayUnavailable(RuntimeError):
     """The gateway did not confirm a message, so it may or may not have been sent."""
+
+
+class NotSent(RelayUnavailable):
+    """The message certainly never reached Signal, so sending it again cannot repeat it."""
 
 
 @dataclass(frozen=True)
@@ -106,9 +111,18 @@ class Relay:
         if len(text) > MAX_MESSAGE:
             raise ValueError("Relay message is too long")
         outbound = await asyncio.to_thread(self._store.begin, message.type, message.refs)
-        response = await self._client.post(
-            "/self-message", json={"text": text}, headers=self._headers
-        )
+        await self.transmit(outbound, message.text)
+
+    async def transmit(self, outbound: int, text: str) -> None:
+        """Send the text of an intent that is already committed. Never call it twice for one."""
+        try:
+            response = await self._client.post(
+                "/self-message", json={"text": TAG + text}, headers=self._headers
+            )
+        except (httpx2.ConnectError, httpx2.ConnectTimeout) as error:
+            raise NotSent("The gateway was not reached") from error
+        if response.status_code == 503 and response.headers.get(NOT_SENT) == "true":
+            raise NotSent("The gateway did not reach Signal")
         response.raise_for_status()
         try:
             body = decode_wire(response.content)

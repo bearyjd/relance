@@ -55,7 +55,7 @@ def relay_url() -> Iterator[str]:
     url = os.environ["DATABASE_URL"]
     migrate(url)
     password = token_hex(24)
-    clear = "TRUNCATE relay.outbound, relay.outbound_refs, relay.commands"
+    clear = "TRUNCATE relay.outbound, relay.outbound_refs, relay.commands, relay.highlights"
     with psycopg.connect(url) as connection:
         connection.execute(clear)
         connection.execute(
@@ -290,8 +290,30 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
         assert reachable == [
             ("core.compose_deployment",),
             ("relay.commands",),
+            ("relay.highlights",),
             ("relay.outbound",),
             ("relay.outbound_refs",),
+        ]
+        callable_ = connection.execute(
+            "SELECT n.nspname || '.' || p.proname FROM pg_proc p "
+            "JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname IN ('ingest', 'crm', 'knowledge', 'relay', 'core') "
+            "AND has_schema_privilege(n.oid, 'USAGE') "
+            # The ones that run as their owner. Trigger functions cannot be called directly.
+            "AND p.prosecdef AND p.prorettype <> 'trigger'::regtype "
+            "AND has_function_privilege(p.oid, 'EXECUTE') ORDER BY 1"
+        ).fetchall()
+        assert [name for (name,) in callable_] == [
+            "crm.relay_items",
+            "crm.relay_lock_item",
+            "crm.relay_save_item",
+            "crm.relay_toggle_ignored",
+            "ingest.relay_contacts",
+            "knowledge.relay_add_note",
+            "knowledge.relay_count_notes",
+            "knowledge.relay_decide_candidate",
+            "relay.open_items",
+            "relay.pending_candidates",
         ]
     for statement in (
         "SELECT body_enc FROM ingest.messages",
@@ -301,6 +323,7 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
         "DELETE FROM relay.outbound",
         "UPDATE relay.commands SET received_ts_ms = 1",
         "UPDATE relay.outbound_refs SET ref = 1",
+        "UPDATE relay.highlights SET claimed_at = now()",
         f"SELECT knowledge.candidate_source_problem('{uuid4()}', '{uuid4()}')",
     ):
         with (

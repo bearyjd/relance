@@ -239,6 +239,29 @@ def test_gateway_does_not_disclose_rpc_errors(tmp_path: Path, mode: str) -> None
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "mode,never_sent", [("second-account", True), ("bad-frame", True), ("send-error", False)]
+)
+def test_the_gateway_says_when_signal_was_never_asked_to_send(
+    tmp_path: Path, mode: str, never_sent: bool
+) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, mode=mode) as calls:
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://gateway"
+            ) as client:
+                response = await client.post(
+                    "/self-message", json={"text": "Synthetic"}, headers=authorization(TOKENS.send)
+                )
+            assert response.status_code == 503
+            assert (response.headers.get("relance-not-sent") == "true") is never_sent
+            assert ("send" not in [call["method"] for call in calls]) is never_sent
+
+    asyncio.run(run())
+
+
 def test_unavailable_gateway_returns_fixed_response(tmp_path: Path) -> None:
     async def run() -> None:
         app = create_app(SignalAdapter(tmp_path / "absent", OWNER), TOKENS)

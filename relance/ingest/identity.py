@@ -1,6 +1,7 @@
 """Resolve Signal identities by ACI and support explicit, reversible contact merges."""
 
 import re
+from contextlib import nullcontext
 from uuid import UUID, uuid4
 
 import psycopg
@@ -92,10 +93,16 @@ class ContactBook:
             options="-c statement_timeout=5000",
         )
 
-    def merge(self, source: UUID, target: UUID) -> int:
+    def merge(
+        self,
+        source: UUID,
+        target: UUID,
+        *,
+        transaction: psycopg.Connection[DictRow] | None = None,
+    ) -> int:
         if source == target:
             raise ContactConflict("Select two distinct contacts")
-        with self._connect() as connection:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             lock_contacts(connection, source, target)
             moved = connection.execute(
                 "UPDATE ingest.identities SET contact_id = %s WHERE contact_id = %s RETURNING id",
@@ -113,8 +120,10 @@ class ContactBook:
                 raise ContactConflict("The contact merge could not be recorded")
             return int(audit["id"])
 
-    def undo(self, merge_id: int) -> None:
-        with self._connect() as connection:
+    def undo(
+        self, merge_id: int, *, transaction: psycopg.Connection[DictRow] | None = None
+    ) -> None:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             entry = connection.execute(
                 "SELECT source_contact_id, target_contact_id, moved_identity_ids "
                 "FROM ingest.merge_log WHERE id = %s AND undone_at IS NULL FOR UPDATE",
