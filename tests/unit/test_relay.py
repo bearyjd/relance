@@ -496,7 +496,9 @@ def test_store_writes(connection: MagicMock) -> None:
     assert connection.execute.call_args.args[1] == (7, "item", 12, "v")
     store.confirm(7, 100)
     assert connection.execute.call_args.args[1] == (100, 7)
+    rows.fetchone.side_effect = [(100,), ([], None)]
     assert store.claim(100, "done", "received")
+    rows.fetchone.side_effect = None
     store.finish(100, "done")
     assert connection.execute.call_args.args[1] == ("done", 100)
     rows.fetchone.return_value = None
