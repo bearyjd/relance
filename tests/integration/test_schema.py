@@ -30,7 +30,7 @@ def test_schema_loads() -> None:
     migrate(database_url)
     with psycopg.connect(database_url) as connection:
         assert connection.execute("SELECT version_num FROM public.alembic_version").fetchone() == (
-            "0019",
+            "0020",
         )
         row = connection.execute(
             "SELECT count(*) FROM information_schema.tables "
