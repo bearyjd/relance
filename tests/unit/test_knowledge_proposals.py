@@ -210,6 +210,7 @@ def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
     cursor = AsyncMock()
     cursor.fetchone.return_value = {"knowledge_generation": 3}
     txn.execute.return_value = cursor
+    monkeypatch.setattr(proposals, "_session_held", lambda connection: True)
     with pytest.raises(StaleKnowledgeSources, match="consent changed"):
         asyncio.run(
             proposals.propose(
@@ -257,7 +258,22 @@ def test_permit_sends_once_and_never_after_closing_or_its_deadline() -> None:
         for refused in (permit, closed, expired):
             with pytest.raises(SubmissionRefused):
                 refused.send(lambda: sent.append("late"))
-        assert sent == ["first"]
+        lost = SubmissionPermit(clock() + 60, lambda: False)
+        with pytest.raises(SubmissionRefused):
+            lost.send(lambda: sent.append("late"))
+        assert sent == ["first"] and permit.sent_at > 0
+
+        late: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+
+        async def answer() -> Awaitable[object]:
+            return late
+
+        dispatch.abandon(asyncio.ensure_future(answer()))
+        finished = asyncio.ensure_future(answer())
+        await finished
+        dispatch.abandon(finished)
+        await asyncio.sleep(0)
+        assert late.cancelled()
 
     asyncio.run(exercise())
 
@@ -307,11 +323,10 @@ def test_submission_without_the_permit_and_late_responses_are_rejected(
             await proposals._acknowledged(asyncio.ensure_future(bypass()), permit)
         assert pending.cancelled()
 
-        monkeypatch.setattr(proposals, "RESPONSE_SECONDS", 0.01)
         monkeypatch.setattr(dispatch, "CANCEL_GRACE_SECONDS", 0.01)
         slow: asyncio.Future[object] = asyncio.get_running_loop().create_future()
         with pytest.raises(TimeoutError):
-            await proposals._receive(slow)
+            await proposals._receive(slow, clock() + 0.01)
         await dispatch.settle(slow)
         assert slow.cancelled()
 

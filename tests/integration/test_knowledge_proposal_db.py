@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 import httpx2
 import psycopg
 import pytest
+from psycopg import sql
+from psycopg.rows import dict_row
 
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
@@ -25,7 +27,7 @@ from relance.knowledge.candidates import (
     CandidateText,
     InvalidDecision,
 )
-from relance.knowledge.dispatch import SubmissionPermit
+from relance.knowledge.dispatch import SubmissionPermit, SubmissionRefused
 from relance.knowledge.proposals import StaleKnowledgeSources, propose
 
 
@@ -99,6 +101,21 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
             await asyncio.Event().wait()
             raise AssertionError("Expected the provider call to time out")
 
+    class SessionLosingProvider:
+        async def submit(
+            self, request: ExtractionInput, permit: SubmissionPermit
+        ) -> Awaitable[object]:
+            with psycopg.connect(url) as operator:
+                operator.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND state = 'idle in transaction'"
+                )
+                operator.execute("SELECT pg_sleep(0.2)")
+            permit.send(lambda: leaked.append(True))
+            raise AssertionError("A prompt was sent without the lock")
+
+    leaked: list[bool] = []
+
     async def exercise() -> None:
         reader = IngestReader("http://ingest", token, transport=transport)
         try:
@@ -117,6 +134,9 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
                 competing.execute(
                     "SELECT id FROM ingest.conversations WHERE id = %s FOR UPDATE NOWAIT", (scope,)
                 )
+            with pytest.raises((SubmissionRefused, psycopg.OperationalError)):
+                await propose(url, reader, SessionLosingProvider(), scope, {source}, timezone="UTC")
+            assert leaked == []
 
             commit = proposals._commit
 
@@ -171,6 +191,13 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
             )
             assert await propose(url, reader, FakeLLM(), scope, {stale}, timezone="UTC") == 1
             with psycopg.connect(url) as connection:
+                revisions = connection.execute(
+                    "SELECT count(*) FROM knowledge.candidate_offers offer "
+                    "WHERE offer.message_id = %s",
+                    (stale,),
+                ).fetchone()
+            assert revisions is not None and revisions[0] >= 2
+            with psycopg.connect(url) as connection:
                 row = connection.execute(
                     "SELECT id, ref FROM knowledge.candidates WHERE conversation_id = %s", (scope,)
                 ).fetchone()
@@ -217,9 +244,35 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
                     (candidate,),
                 ).fetchone()
             assert duplicate is not None
+            with psycopg.connect(url) as connection:
+                for table in ("candidate_sources", "candidate_dependencies"):
+                    connection.execute(
+                        sql.SQL(
+                            "INSERT INTO knowledge.{table} (candidate_id, message_id, "
+                            "source_version_set, source_edited_at, source_quote_author_key, "
+                            "source_quote_ts_ms) SELECT copy.id, link.message_id, "
+                            "link.source_version_set, link.source_edited_at, "
+                            "link.source_quote_author_key, link.source_quote_ts_ms "
+                            "FROM knowledge.{table} link, knowledge.candidates copy "
+                            "WHERE link.candidate_id = %s AND copy.ref = %s "
+                            "AND copy.conversation_id = %s"
+                        ).format(table=sql.Identifier(table)),
+                        (candidate, duplicate[0], scope),
+                    )
             with pytest.raises(InvalidDecision, match="was rejected"):
                 reviews.decide(scope, duplicate[0], Action.APPROVE, expected_revision=1)
             reviews.decide(scope, ref, Action.UNDO, expected_revision=4)
+            with psycopg.connect(url, row_factory=dict_row) as reviewer:
+                with reviewer.transaction():
+                    trial = reviews.decide(
+                        scope,
+                        duplicate[0],
+                        Action.APPROVE,
+                        expected_revision=1,
+                        transaction=reviewer,
+                    )
+                    assert trial.status == "approved"
+                    raise psycopg.Rollback()
             approved = reviews.decide(scope, ref, Action.APPROVE, expected_revision=5)
             assert approved.note is not None
             with psycopg.connect(url) as connection:

@@ -70,6 +70,34 @@ def upgrade() -> None:
             ADD COLUMN source_quote_author_key text,
             ADD COLUMN source_quote_ts_ms bigint
     """)
+    # A refresh replaces the approval proof. Keep every revision once offered for review,
+    # without content, so expiry cannot be undone by offering an earlier citation again.
+    op.execute("""
+        CREATE TABLE knowledge.candidate_offers (
+            candidate_id uuid NOT NULL REFERENCES knowledge.candidates ON DELETE CASCADE,
+            message_id uuid NOT NULL,
+            source_edited_at timestamptz
+        )
+    """)
+    op.execute(
+        "CREATE INDEX candidate_offers_candidate "
+        "ON knowledge.candidate_offers (candidate_id, message_id)"
+    )
+    op.execute("""
+        CREATE FUNCTION knowledge.record_candidate_offer() RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+        BEGIN
+            INSERT INTO knowledge.candidate_offers (candidate_id, message_id, source_edited_at)
+            VALUES (NEW.candidate_id, NEW.message_id, NEW.source_edited_at);
+            RETURN NEW;
+        END;
+        $$
+    """)
+    op.execute("""
+        CREATE TRIGGER candidate_offer AFTER INSERT ON knowledge.candidate_sources
+        FOR EACH ROW WHEN (NEW.source_version_set)
+        EXECUTE FUNCTION knowledge.record_candidate_offer()
+    """)
     op.execute("""
         WITH prior AS (
             SELECT DISTINCT entry.note_id, entry.sink, entry.target_ref

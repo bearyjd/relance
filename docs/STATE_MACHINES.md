@@ -57,10 +57,12 @@ An authenticated ingest snapshot carries the conversation's consent generation. 
 conversation lock used by ingest mutations, the knowledge worker verifies that generation
 and the current revision of every model-visible message, then hands the prompt to a
 transport through a single-use submission permit. The permit refuses once its four-second
-deadline passes or the worker closes it. The worker stops waiting at that deadline even if
+deadline passes, the worker closes it, or the locking session looks lost. The deadline
+starts before the last locked read, so it ends before the server's idle limit can release
+the lock. The worker stops waiting at that deadline even if
 the transport ignores cancellation, and PostgreSQL ends a transaction left idle for five
 seconds. The lock is released once submission is acknowledged, and the response has a
-separate 90-second budget. A later response is rejected. The writer checks the same
+separate 90-second budget counted from the handoff. A later response is rejected. The writer checks the same
 generation and source revisions before storing output, so turning knowledge off and on
 invalidates earlier snapshots.
 
@@ -73,5 +75,5 @@ source IDs remain available to erasure handling, and an erased historical source
 approval before the collector runs. An active rejection takes precedence over a pending
 match, and blocks approval of matching pending text until the owner undoes it. A pending
 candidate past its review deadline cannot be revived by extraction. A proposal whose sources
-were all cited by an expired candidate of the same kind is not staged again; a new or edited
+were all cited, at the same revision, by an expired candidate of the same kind is not staged again; a new or edited
 source counts as new evidence.

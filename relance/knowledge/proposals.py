@@ -1,13 +1,16 @@
 """Persist scoped knowledge candidates and the source versions reviewed by the model."""
 
 import asyncio
+import select
 from collections.abc import Awaitable
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from uuid import UUID
 
 import psycopg
+from psycopg.pq import TransactionStatus
 from psycopg.rows import DictRow, dict_row
 
 from relance.extraction.output import Knowledge, validate_output
@@ -17,6 +20,8 @@ from relance.knowledge.dispatch import (
     KnowledgeTransport,
     SubmissionPermit,
     SubmissionRefused,
+    abandon,
+    discard,
     settle,
 )
 
@@ -76,6 +81,7 @@ async def propose(
     by_id = {source.id: source for source in versions.values()}
     clock = asyncio.get_running_loop().time
     submission: asyncio.Future[Awaitable[object]] | None = None
+    pending: Awaitable[object] | None = None
     response: asyncio.Future[object] | None = None
     permit: SubmissionPermit | None = None
     try:
@@ -87,29 +93,48 @@ async def propose(
                 await connection.execute(CONSENT + " FOR NO KEY UPDATE", (conversation,))
             ).fetchone()
             _check_consent(scope, generation)
+            # Start the deadline before the last locked read. The server's idle limit starts
+            # after that read, so the permit always expires before the server can unlock.
+            deadline = clock() + SUBMIT_SECONDS
             actual = await (
                 await connection.execute(SOURCES, (conversation, list(by_id)))
             ).fetchall()
             _check_sources(actual, by_id)
-            permit = SubmissionPermit(clock() + SUBMIT_SECONDS)
+            permit = SubmissionPermit(deadline, partial(_session_held, connection))
             submission = asyncio.ensure_future(transport.submit(deepcopy(window.request), permit))
-            response = await _acknowledged(submission, permit)
-        output = await _receive(response)
+            pending = await _acknowledged(submission, permit)
+        # The response starts after the lock is released, on a deadline fixed at handoff.
+        response, pending = asyncio.ensure_future(pending), None
+        output = await _receive(response, permit.sent_at + RESPONSE_SECONDS)
     finally:
         if permit is not None:
             permit.close()
-        for task in (submission, response):
-            if task is not None and not task.done():
-                await settle(task)
+        if pending is not None:
+            discard(pending)
+        elif response is None and submission is not None:
+            abandon(submission)
+        if response is not None and not response.done():
+            await settle(response)
     proposals = validate_output(output, window.request, crm_enabled=False).knowledge
     if not proposals:
         return 0
     return await asyncio.to_thread(_commit, url, conversation, generation, versions, proposals)
 
 
+def _session_held(connection: "psycopg.AsyncConnection[DictRow]") -> bool:
+    """Whether the locking session still looks alive, without yielding to the event loop.
+
+    An idle session receives nothing unless the server is ending it, so readable data fails
+    closed.
+    """
+    if connection.closed or connection.info.transaction_status != TransactionStatus.INTRANS:
+        return False
+    return not select.select([connection.fileno()], [], [], 0)[0]
+
+
 async def _acknowledged(
     submission: "asyncio.Future[Awaitable[object]]", permit: SubmissionPermit
-) -> "asyncio.Future[object]":
+) -> Awaitable[object]:
     """Return once the handoff is acknowledged, or revoke the permit at its deadline.
 
     This never waits for cancellation, so the caller can release the lock on time.
@@ -119,19 +144,18 @@ async def _acknowledged(
         done, _ = await asyncio.wait({submission}, timeout=max(0, permit.deadline - clock()))
         if not done or clock() >= permit.deadline:
             raise TimeoutError("The knowledge prompt was not acknowledged in time")
-        response = asyncio.ensure_future(submission.result())
+        pending = submission.result()
         if not permit.used:
-            response.cancel()
+            discard(pending)
             raise SubmissionRefused("The transport did not send through its permit")
-        return response
+        return pending
     finally:
         permit.close()
 
 
-async def _receive(response: "asyncio.Future[object]") -> object:
+async def _receive(response: "asyncio.Future[object]", deadline: float) -> object:
     clock = asyncio.get_running_loop().time
-    deadline = clock() + RESPONSE_SECONDS
-    done, _ = await asyncio.wait({response}, timeout=RESPONSE_SECONDS)
+    done, _ = await asyncio.wait({response}, timeout=max(0, deadline - clock()))
     if not done or clock() >= deadline:
         raise TimeoutError("The knowledge response arrived too late")
     return response.result()
@@ -266,15 +290,21 @@ def _lapsed(
                AND (lapsed.status = 'expired' OR (lapsed.status = 'pending'
                     AND lapsed.updated_at <= clock_timestamp() - interval '30 days'))
                AND NOT EXISTS (
-                 SELECT 1 FROM unnest(%s::uuid[], %s::timestamptz[], %s::text[], %s::bigint[])
-                          AS offered(message_id, edited_at, quote_author, quote_at)
+                 SELECT 1 FROM unnest(%s::uuid[], %s::timestamptz[])
+                          AS offered(message_id, edited_at)
                   WHERE NOT EXISTS (
-                    SELECT 1 FROM knowledge.candidate_sources link
-                     WHERE link.candidate_id = lapsed.id AND link.source_version_set
-                       AND link.message_id = offered.message_id
-                       AND link.source_edited_at IS NOT DISTINCT FROM offered.edited_at
-                       AND link.source_quote_author_key IS NOT DISTINCT FROM offered.quote_author
-                       AND link.source_quote_ts_ms IS NOT DISTINCT FROM offered.quote_at
+                    SELECT 1 FROM knowledge.candidate_offers past
+                     WHERE past.candidate_id = lapsed.id
+                       AND past.message_id = offered.message_id
+                       AND past.source_edited_at IS NOT DISTINCT FROM offered.edited_at
+                  )
+                    -- A citation without a recorded revision needs a later edit to count.
+                    AND NOT EXISTS (
+                    SELECT 1 FROM knowledge.candidate_sources legacy
+                     WHERE legacy.candidate_id = lapsed.id
+                       AND legacy.message_id = offered.message_id
+                       AND NOT legacy.source_version_set
+                       AND (offered.edited_at IS NULL OR offered.edited_at <= lapsed.created_at)
                   )
                )
              LIMIT 1
@@ -284,8 +314,6 @@ def _lapsed(
                 kind,
                 [source.id for source in sources],
                 [source.edited_at for source in sources],
-                [source.quote_author_key for source in sources],
-                [source.quote_ts_ms for source in sources],
             ),
         ).fetchone()
         is not None
