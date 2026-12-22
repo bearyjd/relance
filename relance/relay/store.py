@@ -1,20 +1,28 @@
 """Record what the relay sent and which commands it has seen, without any message text."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import psycopg
 
 from relance.db.limits import LIMITS
+
+Kind = Literal["item", "candidate"]
 
 
 @dataclass(frozen=True)
 class Ref:
     """The number behind `done 12` or `approve 5`. The two sequences are separate."""
 
-    kind: Literal["item", "candidate"]
+    kind: Kind
     number: int
+    # The opaque version a message shows. Read it in the same query as the shown text.
+    version: str | None = field(default=None, compare=False)
+
+
+def connect(database_url: str, **options: Any) -> psycopg.Connection[Any]:
+    return psycopg.connect(database_url, **LIMITS, **options)
 
 
 class RelayStore:
@@ -22,7 +30,7 @@ class RelayStore:
         self._database_url = database_url
 
     def _connect(self) -> psycopg.Connection:
-        return psycopg.connect(self._database_url, **LIMITS)
+        return connect(self._database_url)
 
     def ready(self) -> bool:
         try:
@@ -46,9 +54,9 @@ class RelayStore:
             number = int(row[0])
             for ref in refs:
                 connection.execute(
-                    "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref) "
-                    "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                    (number, ref.kind, ref.number),
+                    "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref, version) "
+                    "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    (number, ref.kind, ref.number, ref.version),
                 )
         return number
 
@@ -63,14 +71,14 @@ class RelayStore:
         """Return what a relay message referred to, or None if the relay did not send it."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT r.ref_type, r.ref FROM relay.outbound o "
+                "SELECT r.ref_type, r.ref, r.version FROM relay.outbound o "
                 "LEFT JOIN relay.outbound_refs r ON r.outbound_id = o.id "
                 "WHERE o.sent_ts_ms = %s ORDER BY r.ref_type, r.ref",
                 (sent_ts_ms,),
             ).fetchall()
         if not rows:
             return None
-        return tuple(Ref(kind, number) for kind, number in rows if kind is not None)
+        return tuple(Ref(*row) for row in rows if row[0] is not None)
 
     def claim(self, received_ts_ms: int, verb: str, outcome: str) -> bool:
         """Record a command once. False means this timestamp was seen before."""
