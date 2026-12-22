@@ -121,12 +121,17 @@ def build_jobs(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) ->
     return jobs
 
 
-def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> FastAPI:
+def job_app(
+    worker: Worker,
+    report: Callable[[], tuple[bool, dict[str, Any]]],
+    *,
+    close: Callable[[], Awaitable[None]] | None = None,
+) -> FastAPI:
+    """Run the jobs and serve their health, with the service's own (healthy, details) report."""
     tasks: list[asyncio.Task[None]] = []
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        logger.warning("Extraction dispatch is disabled. Pending work is kept.")
         task = asyncio.create_task(worker.run())
         tasks.append(task)
         try:
@@ -135,7 +140,8 @@ def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> 
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-            await ingest.aclose()
+            if close is not None:
+                await close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -144,14 +150,14 @@ def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> 
         if not tasks or tasks[0].done():
             raise HTTPException(status_code=503, detail="Worker jobs are not running")
         try:
-            pending = queue.pending()
+            healthy, details = report()
         except psycopg.Error:
             raise HTTPException(status_code=503, detail="Worker database unavailable") from None
         overdue = worker.overdue()
         failing = overdue or any(state.failures for state in worker.states.values())
         return {
-            "status": "degraded" if failing else "ok",
-            "extraction": {"dispatch": EXTRACTION, "pending": pending},
+            "status": "degraded" if failing or not healthy else "ok",
+            **details,
             "jobs": {
                 name: {
                     "failures": state.failures,
@@ -163,6 +169,15 @@ def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> 
         }
 
     return app
+
+
+def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> FastAPI:
+    logger.warning("Extraction dispatch is disabled. Pending work is kept.")
+
+    def report() -> tuple[bool, dict[str, Any]]:
+        return True, {"extraction": {"dispatch": EXTRACTION, "pending": queue.pending()}}
+
+    return job_app(worker, report, close=ingest.aclose)
 
 
 def enabled(name: str) -> bool:
