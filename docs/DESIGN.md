@@ -45,7 +45,7 @@ flowchart LR
   RL --> DB
   WEB[web] --> DB
   WEB --> ING
-  RL --> NTFY[ntfy ping]
+  GW --> NTFY[ntfy: fixed text]
   DB --> VT[vault: approved notes as Markdown]
 ```
 
@@ -67,6 +67,7 @@ Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{f
 - It exposes `POST /self-message {text}`. There is **no recipient parameter anywhere**. It builds `send` with `noteToSelf: true` and nothing else addressable.
 - JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and `startLink`/`finishLink` from the runbook command only. Everything else raises.
 - Separate bearer tokens for the ingest stream, the self stream and `/self-message`.
+- `POST /ping` takes no input and uses the `/self-message` token. When the ping is enabled it publishes one fixed text to the owner's HTTPS ntfy topic, whose URL only the gateway holds.
 - A second guard rejects any outbound params carrying `recipient`, `groupId` or `username`.
 
 ### Delivery guarantee
@@ -298,11 +299,11 @@ Structured output is validated locally with one retry. Participants are sent as 
 
 ## Getting your attention
 
-Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: digest ready") that opens the web UI. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
+Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: new highlight", with no link), off by default. The relay asks the gateway for it after highlights are confirmed sent, once per scheduler pass and never in quiet hours; it is tried once and its failure changes nothing about a highlight. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
 
 ## Web UI
 
-Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 password set from the CLI, `Secure; HttpOnly; SameSite=Lax` session, CSRF token on every state change, Host header allowlist, strict CSP. Bound to `127.0.0.1`; reached through `tailscale serve`. Views: Today, Waiting on me, Waiting on them, Knowledge queue, Contacts, Search, Settings, and `/i/<n>` deep links.
+Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 password set from the CLI, `Secure; HttpOnly; SameSite=Lax` session, CSRF token on every state change, Host header allowlist, strict CSP. Password attempts are limited to 5 a minute, counted in PostgreSQL before the check, so a restart does not reset them; a browser that has signed in before has its own count, so a stranger filling the other does not lock it out. Bound to `127.0.0.1`; reached through `tailscale serve`. Views: Today, Waiting on me, Waiting on them, Knowledge queue, Contacts, Search, Settings, and `/i/<n>` deep links.
 
 ## Relay and commands
 
@@ -317,9 +318,10 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - A quote-reply resolves through the outbound timestamp; `N` may be omitted only if that highlight had one reference. An `N` the quoted message does not mention is refused, and so is any `N` when the relay does not recognise the quoted message, for example because Signal never confirmed it.
 - `done`, `snooze`, `approve` and `reject` apply to what the owner saw: the item or candidate as it was when the quoted message was sent, or when a typed command was written. If it, or a message behind an item, changed later, nothing happens and the reply says so. Each relay message records the version of every item and candidate it shows, read together with the text; a quote-reply needs that exact version. A typed command is compared with the time the last change was committed, not when it began. Editing a candidate's source blocks approval only, as on the web.
 - The relay has no access to tables outside its own. It calls database functions that check consent, sources and revisions; candidate decisions go through `knowledge.decide_candidate`. It cannot write the encrypted feedback that Done records on the web.
-- Every accepted command gets one line, sent like every other relay message. `open` lists numbers and names. `digest` lists the five oldest open items and those due by today. `find` searches summaries and counts matching notes, and links to message search on the web. `who` accepts part of a name.
+- Every command within the limit gets one line, sent like every other relay message. `open` lists numbers and names. `digest` lists the five oldest open items and those due by today. `find` searches summaries and counts matching notes, and links to message search on the web. `who` accepts part of a name.
 - `note TEXT` stores the note and its vault delivery together. `ignore CONTACT` needs the whole name of exactly one contact and only leaves that contact's items out of digests and other highlights; ingest, items, `open` and `find` are unaffected. Sending it again undoes it.
 - Replays are dropped by timestamp; commands older than 24 h are not executed.
+- At most 20 commands a minute run, counted in PostgreSQL. A command over the limit is recorded and never run; the first one in a minute is answered, the rest are not.
 - Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
 - The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.

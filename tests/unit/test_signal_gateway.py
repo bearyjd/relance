@@ -600,3 +600,92 @@ def test_routing_aliases_and_self_metadata_are_validated() -> None:
             "dataMessage": {"timestamp": 1, "message": "Fixture"},
         },
     )
+
+
+@pytest.mark.parametrize(
+    "topic,enabled,expected",
+    [
+        ("", None, []),
+        ("https://ntfy.example/topic", None, []),  # The topic alone only enables link alerts.
+        ("https://ntfy.example/topic", "false", []),
+        ("https://ntfy.example/topic", "true", [b"Relance: new highlight"]),
+    ],
+)
+def test_the_highlight_ping_is_off_until_enabled(
+    gateway_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    topic: str,
+    enabled: str | None,
+    expected: list[bytes],
+) -> None:
+    published: list[bytes] = []
+
+    def ntfy(request: httpx2.Request) -> httpx2.Response:
+        published.append(request.content)
+        return httpx2.Response(200)
+
+    monkeypatch.setenv("RELANCE_NTFY_TOPIC_URL", topic)
+    monkeypatch.delenv("RELANCE_NTFY_HIGHLIGHTS", raising=False)
+    if enabled is not None:
+        monkeypatch.setenv("RELANCE_NTFY_HIGHLIGHTS", enabled)
+    app = from_env()
+    client_type = httpx2.AsyncClient
+
+    async def run() -> None:
+        async with client_type(
+            transport=httpx2.ASGITransport(app=app), base_url="http://gateway"
+        ) as client:
+            monkeypatch.setattr(
+                httpx2,
+                "AsyncClient",
+                lambda **kwargs: client_type(transport=httpx2.MockTransport(ntfy), **kwargs),
+            )
+            for token in (TOKENS.ingest, TOKENS.self_stream):
+                denied = await client.post("/ping", headers=authorization(token))
+                assert denied.status_code == 401
+            assert (await client.post("/ping")).status_code == 401
+            assert not published
+            sent = await client.post("/ping", headers=authorization(TOKENS.send))
+            assert sent.status_code == 204
+
+    asyncio.run(run())
+    assert published == expected
+
+
+@pytest.mark.parametrize(
+    "topic,enabled,error",
+    [
+        ("", "true", "needs RELANCE_NTFY_TOPIC_URL"),
+        ("https://ntfy.example/topic", "yes", "must be true or false"),
+        ("http://ntfy.example/topic", "true", "HTTPS"),
+    ],
+)
+def test_an_unusable_ping_setting_is_refused(
+    gateway_env: Path, monkeypatch: pytest.MonkeyPatch, topic: str, enabled: str, error: str
+) -> None:
+    monkeypatch.setenv("RELANCE_NTFY_TOPIC_URL", topic)
+    monkeypatch.setenv("RELANCE_NTFY_HIGHLIGHTS", enabled)
+    with pytest.raises(ValueError, match=error):
+        from_env()
+
+
+@pytest.mark.parametrize("setting,notify", [(None, False), ("false", False), ("true", True)])
+def test_notify_self_reaches_signal_only_when_set(
+    gateway_env: Path, monkeypatch: pytest.MonkeyPatch, setting: str | None, notify: bool
+) -> None:
+    monkeypatch.delenv("RELANCE_SIGNAL_NOTIFY_SELF", raising=False)
+    if setting is not None:
+        monkeypatch.setenv("RELANCE_SIGNAL_NOTIFY_SELF", setting)
+
+    async def run() -> None:
+        async with daemon(gateway_env) as calls:
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=from_env()), base_url="http://gateway"
+            ) as client:
+                sent = await client.post(
+                    "/self-message", json={"text": "Example"}, headers=authorization(TOKENS.send)
+                )
+                assert sent.status_code == 200
+            assert calls[-1]["params"]["notifySelf"] is notify
+
+    asyncio.run(run())

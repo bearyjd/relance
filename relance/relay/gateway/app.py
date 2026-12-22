@@ -21,7 +21,7 @@ from starlette.types import Receive, Scope, Send
 
 from relance.json_wire import decode_wire
 
-from .link_health import LinkHealth
+from .link_health import PING, LinkHealth, publish
 from .signal import (
     MAX_TEXT,
     NOT_SENT,
@@ -128,6 +128,7 @@ def create_app(
     link_health: LinkHealth | None = None,
     *,
     verify_owner_on_startup: bool = False,
+    ping_topic: str = "",
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
@@ -160,6 +161,13 @@ def create_app(
             raise HTTPException(503, "Signal unavailable", headers={NOT_SENT: "true"}) from None
         except SignalUnavailable:
             raise HTTPException(status_code=503, detail="Signal unavailable") from None
+
+    @app.post("/ping", status_code=204)
+    async def ping(request: Request) -> None:
+        """Tell the owner's ntfy topic that a highlight is waiting. Takes no input."""
+        require_token(request, tokens.send)
+        if ping_topic:
+            await publish(ping_topic, PING, "Highlight ping delivery failed")
 
     @app.get("/conversations")
     async def conversations(request: Request, response: Response) -> list[Json]:
@@ -252,6 +260,9 @@ def from_env() -> FastAPI:
     notify = os.environ.get("RELANCE_SIGNAL_NOTIFY_SELF", "false")
     if notify not in {"false", "true"}:
         raise ValueError("RELANCE_SIGNAL_NOTIFY_SELF must be true or false")
+    pings = os.environ.get("RELANCE_NTFY_HIGHLIGHTS", "false")
+    if pings not in {"false", "true"}:
+        raise ValueError("RELANCE_NTFY_HIGHLIGHTS must be true or false")
     adapter = SignalAdapter(
         Path(os.environ["RELANCE_SIGNAL_SOCKET"]),
         UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
@@ -266,6 +277,12 @@ def from_env() -> FastAPI:
     )
     topic = os.environ.get("RELANCE_NTFY_TOPIC_URL", "")
     health = LinkHealth(float(os.environ.get("RELANCE_SIGNAL_SILENCE_SECONDS", "86400")), topic)
+    if pings == "true" and not topic:
+        raise ValueError("RELANCE_NTFY_HIGHLIGHTS needs RELANCE_NTFY_TOPIC_URL")
     return create_app(
-        adapter, tokens, health if topic else None, verify_owner_on_startup=mode == "live"
+        adapter,
+        tokens,
+        health if topic else None,
+        verify_owner_on_startup=mode == "live",
+        ping_topic=topic if pings == "true" else "",
     )

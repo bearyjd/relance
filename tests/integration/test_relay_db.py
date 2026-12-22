@@ -58,6 +58,7 @@ def relay_url() -> Iterator[str]:
     clear = "TRUNCATE relay.outbound, relay.outbound_refs, relay.commands, relay.highlights"
     with psycopg.connect(url) as connection:
         connection.execute(clear)
+        connection.execute("UPDATE relay.command_rate SET attempts = '{}', told_at = NULL")
         connection.execute(
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
@@ -289,6 +290,7 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
         ).fetchall()
         assert reachable == [
             ("core.compose_deployment",),
+            ("relay.command_rate",),
             ("relay.commands",),
             ("relay.highlights",),
             ("relay.outbound",),

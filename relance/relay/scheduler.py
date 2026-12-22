@@ -41,7 +41,18 @@ class Scheduler:
         self._stopping = asyncio.Event()
 
     async def tick(self) -> None:
-        """Send whatever is due now, each kind at most once."""
+        """Send whatever is due now, each kind at most once, then ping once if any arrived.
+
+        The ping comes last so that it never delays a highlight. Only a confirmed send counts.
+        """
+        confirmed: list[Highlight] = []
+        try:
+            await self._send_due(confirmed)
+        finally:
+            if confirmed and not self._stopping.is_set() and not self._rules.quiet(self._clock()):
+                await self._relay.ping()
+
+    async def _send_due(self, confirmed: list[Highlight]) -> None:
         for kind in ORDER:
             now = self._clock()  # Read again each time: the last send may have been slow.
             if self._stopping.is_set() or self._rules.quiet(now):
@@ -71,6 +82,8 @@ class Scheduler:
             except (httpx2.HTTPError, RelayUnavailable, psycopg.Error) as error:
                 # It may have been delivered, so it stays claimed.
                 logger.warning("A highlight was not confirmed: %s", type(error).__name__)
+            else:
+                confirmed.append(kind)
 
     async def run(self) -> None:
         while not self._stopping.is_set():

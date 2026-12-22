@@ -37,6 +37,7 @@ def test_host_sessions_and_csrf_on_every_browser_mutation() -> None:
     sessions.password_matches.side_effect = lambda password: password == fixture
     sessions.create.return_value = active_token
     sessions.csrf.return_value = "fixture-csrf"
+    sessions.device_token.return_value = "fixture-device"
     discovery.list_conversations = AsyncMock(
         return_value=[
             {"id": visible, "type": "direct", "name": "<untrusted contact>"},
@@ -198,6 +199,8 @@ def test_repeated_bad_passwords_are_rate_limited() -> None:
     sessions = MagicMock(spec=Sessions)
     sessions.active.return_value = False
     sessions.password_matches.return_value = False
+    sessions.device_token.return_value = "fixture-device"
+    sessions.take_attempt.side_effect = [True] * 5 + [False]
     app = create_app(MagicMock(spec=IngestStore), sessions, MagicMock(), ["relance.example.test"])
     with TestClient(app, base_url="https://relance.example.test") as client:
         response = client.get("/login")

@@ -257,6 +257,7 @@ def world(signal_socket: Path, sent: list[str]) -> Iterator[World]:
     password = token_hex(24)
     db(CLEAR)
     with psycopg.connect(url) as connection:
+        connection.execute("UPDATE relay.command_rate SET attempts = '{}', told_at = NULL")
         connection.execute(
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"

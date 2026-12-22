@@ -107,6 +107,8 @@ def run_script(
     world: World, sent: list[str], channel: str
 ) -> tuple[list[str], list[list[tuple[Any, ...]]]]:
     """Run every verb, and return the replies and the resulting state without identifiers."""
+    # The two runs together send more commands than one rate window admits.
+    db("UPDATE relay.command_rate SET attempts = '{}', told_at = NULL")
     # Numbers that cannot be mistaken for a count, so that they can be replaced by name.
     start = 7001 if channel == "signal" else 8001
     for table in ("crm.items", "knowledge.candidates"):
