@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+{% if messages %}
+<p>Choose the first and last message of a segment, up to 30 messages.</p>
+<form action="/label/{{ conversation }}/segment" method="get">
+  <ol class="messages">
+  {% for row in messages %}
+    <li class="{{ 'outgoing' if row.from_me else 'incoming' }}">
+      <time datetime="{{ row.sent_at.isoformat() }}">{{ row.sent_at.strftime('%d %b %Y, %H:%M UTC') }}</time>
+      <p>{{ row.text }}</p>
+      <label><input type="radio" name="start" value="{{ row.id }}" required> First</label>
+      <label><input type="radio" name="end" value="{{ row.id }}" required> Last</label>
+    </li>
+  {% endfor %}
+  </ol>
+  <button>Label this segment</button>
+</form>
+{% else %}<p>No messages to label.</p>{% endif %}
+{% endblock %}
