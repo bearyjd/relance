@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% macro marks(mark) %}
+  {% if mark %}
+    <small>Ref {{ mark.ref }}, first seen {{ mark.seen }}.
+      {% for id, title, messages in mark.conversations %}
+        {{ messages }} {{ "message" if messages == 1 else "messages" }} in
+        <a href="/conversations/{{ id }}"><bdi class="name">{{ title }}</bdi></a>{{ "," if not loop.last else "." }}
+      {% else %}
+        No messages in an enabled conversation.
+      {% endfor %}
+    </small>
+  {% endif %}
+{% endmacro %}
+{% macro side(label, person) %}
+  <p>{{ label }}: <a href="/contacts/{{ person.contact }}"><bdi class="name">{{ person.name }}</bdi></a></p>
+  {{ marks(person.mark) }}
+{% endmacro %}
+{% block content %}
+<p>These contacts have matching names. People choose their own names, so check each conversation
+before you merge. Nothing changes until you choose Merge.</p>
+<p>The reference and first-seen time are set by Relance, not by the sender. Being seen first does
+not prove who someone is.</p>
+{% if page.suggestions %}
+  <ul class="messages">
+  {% for pair in page.suggestions %}
+    <li>
+      {{ side("WhatsApp", pair.whatsapp) }}
+      {{ side("Signal", pair.signal) }}
+      {% if pair.namesakes > 1 %}
+        <p><strong>More than one Signal contact uses this name.</strong>
+        By first appearance, this one is number {{ pair.order }} of {{ pair.namesakes }}.</p>
+      {% endif %}
+      {% if pair.whatsapp.hidden or pair.signal.hidden %}
+        <p><strong>A name here holds hidden characters, shown as [U+…].</strong></p>
+      {% endif %}
+      {% if pair.whatsapp.contact in page.kept_apart %}
+        <p>The WhatsApp contact has notes or VIP status. They stay on its record, and are not shown
+        while merged.</p>
+      {% endif %}
+      {% for decision, label in [("confirm", "Merge"), ("dismiss", "Not the same person")] %}
+        <form class="item-actions" action="/contacts/suggestions/{{ decision }}" method="post">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="whatsapp" value="{{ pair.whatsapp.contact }}">
+          <input type="hidden" name="signal" value="{{ pair.signal.contact }}">
+          <button>{{ label }}</button>
+        </form>
+      {% endfor %}
+    </li>
+  {% endfor %}
+  </ul>
+  {% if page.waiting %}<p>{{ page.waiting }} more after you decide these.</p>{% endif %}
+{% else %}
+  <p>No suggestions.</p>
+{% endif %}
+{% if page.merges %}
+  <h2>Merged contacts</h2>
+  <ul class="messages">
+    {% for merge in page.merges %}
+      <li>
+        <p><bdi class="name">{{ merge.source_name }}</bdi> into
+          <a href="/contacts/{{ merge.target_id }}"><bdi class="name">{{ merge.target_name }}</bdi></a></p>
+        <p>Merged {{ merge.merged }}.</p>
+        <p>Moved:</p>
+        {{ marks(merge.source) }}
+        <p>Into:</p>
+        {{ marks(merge.target) }}
+        <form class="item-actions" action="/contacts/merges/{{ merge.id }}/undo" method="post">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button>Undo</button>
+        </form>
+      </li>
+    {% endfor %}
+  </ul>
+{% endif %}
+{% endblock %}

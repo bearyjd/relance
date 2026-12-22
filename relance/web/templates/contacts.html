@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
+{% if merges_enabled %}<p><a href="/contacts/suggestions">Merge suggestions</a></p>{% endif %}
 {% if contacts %}
   <ul class="rows">
   {% for contact in contacts %}

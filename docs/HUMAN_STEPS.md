@@ -212,6 +212,9 @@ Later exports of the same chat go into the same conversation and add only new me
 answered wrongly the first time, disable that conversation and create a new one. Delete the
 export from your computer yourself: Relance only drops its own copy.
 
+To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
+the conversations on both sides before you merge. You can undo a merge on the same page.
+
 ## Isolated subscription CLI worker
 
 `Containerfile.llm` builds the one-request worker for Linux AMD64. The worker

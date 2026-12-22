@@ -33,6 +33,7 @@ from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
 from relance.ingest.envelope import ConversationType, Json
+from relance.ingest.identity import ContactBook, ContactConflict
 from relance.ingest.store import IngestStore
 from relance.ingest.whatsapp_export import (
     MAX_BYTES,
@@ -77,6 +78,7 @@ from .labelling import (
     LabelUnavailable,
     SegmentChanged,
 )
+from .merges import Merges
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 from .uploads import Upload, Uploads, multipart
 
@@ -180,6 +182,7 @@ def create_app(
     candidates: CandidateStore | None = None,
     protector: FieldProtector | None = None,
     labelling: Labelling | None = None,
+    merges: Merges | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -245,6 +248,7 @@ def create_app(
                 "items_enabled": item_views is not None,
                 "search_enabled": search is not None,
                 "contacts_enabled": contacts is not None,
+                "merges_enabled": merges is not None,
                 "knowledge_enabled": knowledge_views is not None,
                 "labelling_enabled": labelling is not None,
                 **context,
@@ -592,6 +596,58 @@ def create_app(
             )
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None
+
+    def require_merges() -> Merges:
+        if merges is None:
+            raise HTTPException(status_code=404, detail="Merge suggestions unavailable")
+        return merges
+
+    # Declared before /contacts/{contact}, which would otherwise take the path.
+    @app.get("/contacts/suggestions")
+    async def merge_page(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        views = require_merges()
+
+        def render(tx: Connection) -> Response:
+            return display(
+                request,
+                "merges.html",
+                title="Merge suggestions",
+                csrf=sessions.csrf(token),
+                page=views.page(tx),
+            )
+
+        return await asyncio.to_thread(sessions.authorized_read, token, render)
+
+    async def change_merge(token: str, change: Callable[[Connection], None]) -> Response:
+        try:
+            await asyncio.to_thread(sessions.authorized_write, token, change)
+        except ContactConflict as refused:  # fixed messages: no names or message text
+            raise HTTPException(status_code=409, detail=str(refused)) from None
+        return RedirectResponse("/contacts/suggestions", 303)
+
+    @app.post("/contacts/suggestions/{decision}")
+    async def merge_decision(request: Request, decision: str) -> Response:
+        token, values = await authorized_form(request, {"whatsapp", "signal"})
+        views = require_merges()
+        decide = {"confirm": views.confirm, "dismiss": views.dismiss}.get(decision)
+        if decide is None:
+            raise HTTPException(status_code=404, detail="Unknown decision")
+        try:
+            whatsapp, signal = UUID(values["whatsapp"]), UUID(values["signal"])
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid contact") from None
+        return await change_merge(token, lambda tx: decide(tx, whatsapp, signal))
+
+    @app.post("/contacts/merges/{merge_id}/undo")
+    async def merge_undo(
+        request: Request, merge_id: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+    ) -> Response:
+        token, _ = await authorized_form(request, set())
+        views = require_merges()
+        return await change_merge(token, lambda tx: views.undo(tx, merge_id))
 
     @app.get("/contacts/by-item/{ref}")
     async def item_contact(request: Request, ref: int) -> Response:
@@ -1143,6 +1199,7 @@ def from_env() -> FastAPI:
         items=ItemStore(database),
         search=SearchStore(database, protector),
         contacts=Contacts(),
+        merges=Merges(ContactBook(database)),
         corrections=CorrectionStore(database, protector),
         knowledge_views=KnowledgeViews(),
         candidates=CandidateStore(database),
