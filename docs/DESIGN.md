@@ -275,6 +275,10 @@ The owner opens `/purge/contact/<id>` or `/purge/conversation/<id>` from Contact
 shows what goes, lists messages elsewhere that match the name (reading R4), and needs a confirmation of
 exactly the scope it showed. A scope that changed meanwhile is refused.
 
+The name search uses each part of the person's names and of the titles of their one-to-one
+conversations, and the page lists the parts it searched for and those it skipped. Counts and lists that
+take too long are replaced by a note, so a large history never blocks the purge.
+
 - **A contact** includes the contacts merged into it. Its one-to-one conversations go whole, with your
   own messages, unless someone else wrote there too. In groups only its messages and reactions go.
 - **A conversation** goes whole, with the people who appear nowhere else.

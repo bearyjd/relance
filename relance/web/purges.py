@@ -8,42 +8,80 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import Any, LiteralString
 from uuid import UUID
 
-from psycopg.errors import LockNotAvailable
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg.rows import DictRow
 
 from relance.db.fields import FieldProtector, InvalidProtectedField
 
 from .contacts import Connection
-from .merges import match_key, readable, when
+from .merges import folded, match_key, readable, when
 
 KINDS = ("contact", "conversation")
+DETAIL_MS = "2500"
+READ_MS = "5000"  # the limit of Sessions.authorized_read
 SCAN_SECONDS = 4
 SCAN_MESSAGES = 20_000
 SCAN_BATCH = 200
 SCAN_BODY_BYTES = 262_144
 MAX_NAMES = 50
 
+# Rows are found from the messages through an index, never by testing each row in Relance.
 COUNTS = """
     WITH source AS (SELECT id FROM ingest.messages WHERE conversation_id = ANY(%(chats)s)
-                       OR author_identity_id = ANY(%(identities)s))
+                       OR author_identity_id = ANY(%(identities)s)),
+    item AS (
+        SELECT id FROM crm.items WHERE conversation_id = ANY(%(chats)s)
+            OR identity_id = ANY(%(identities)s)
+        UNION
+        SELECT link.item_id FROM crm.item_source_privacy link
+          JOIN ingest.messages message ON message.id = link.message_id
+         WHERE message.conversation_id = ANY(%(chats)s)
+            OR message.author_identity_id = ANY(%(identities)s)
+        UNION
+        SELECT link.item_id FROM crm.item_classification_sources link
+          JOIN ingest.messages message ON message.id = link.message_id
+         WHERE message.conversation_id = ANY(%(chats)s)
+            OR message.author_identity_id = ANY(%(identities)s)),
+    candidate AS (
+        SELECT id FROM knowledge.candidates WHERE conversation_id = ANY(%(chats)s)
+            OR identity_id = ANY(%(identities)s)
+        UNION
+        SELECT link.candidate_id FROM knowledge.candidate_source_privacy link
+          JOIN ingest.messages message ON message.id = link.message_id
+         WHERE message.conversation_id = ANY(%(chats)s)
+            OR message.author_identity_id = ANY(%(identities)s))
     SELECT (SELECT count(*) FROM source) AS messages,
-           (SELECT count(*) FROM crm.items item
-             WHERE item.conversation_id = ANY(%(chats)s) OR item.identity_id = ANY(%(identities)s)
-                OR EXISTS (SELECT 1 FROM crm.item_source_privacy link
-                             JOIN source ON source.id = link.message_id
-                            WHERE link.item_id = item.id)) AS items,
-           (SELECT count(*) FROM knowledge.candidates candidate
-             WHERE candidate.conversation_id = ANY(%(chats)s)
-                OR candidate.identity_id = ANY(%(identities)s)
-                OR EXISTS (SELECT 1 FROM knowledge.candidate_source_privacy link
-                             JOIN source ON source.id = link.message_id
-                            WHERE link.candidate_id = candidate.id)) AS candidates,
+           (SELECT count(*) FROM item) AS items,
+           (SELECT count(*) FROM candidate) AS candidates,
            (SELECT count(*) FROM knowledge.notes note
              WHERE note.origin <> 'candidate' AND (note.conversation_id = ANY(%(chats)s)
                 OR note.contact_id = ANY(%(contacts)s))) AS notes
 """
+SHARED = """
+    SELECT chat.title, count(*) AS messages FROM ingest.messages message
+      JOIN ingest.conversations chat ON chat.id = message.conversation_id
+     WHERE message.author_identity_id = ANY(%(identities)s) AND chat.id <> ALL(%(chats)s)
+     GROUP BY chat.id ORDER BY chat.title, chat.id
+"""
+# Only people nobody would miss elsewhere go with a conversation.
+PEOPLE = """
+    SELECT contact.display_name FROM ingest.contacts contact
+     WHERE contact.id IN (
+         SELECT identity.contact_id FROM ingest.identities identity
+           JOIN ingest.messages message ON message.author_identity_id = identity.id
+          WHERE message.conversation_id = ANY(%(chats)s)
+     ) AND NOT EXISTS (
+         SELECT 1 FROM ingest.identities identity
+           JOIN ingest.messages message ON message.author_identity_id = identity.id
+          WHERE identity.contact_id = contact.id AND message.conversation_id <> ALL(%(chats)s))
+     ORDER BY contact.display_name, contact.id LIMIT %(limit)s
+"""
+# Parts of a name that are also common words. As a first name they are looked for all the same.
+PARTICLES = frozenset({"al", "da", "de", "di", "do", "du", "el", "la", "le"})
+APOSTROPHES = str.maketrans("\u2018\u2019\u02bc", "'''")
 
 
 class PurgeUnavailable(LookupError):
@@ -63,38 +101,72 @@ class PurgePage:
     kind: str
     name: str = field(repr=False)
     seen: str
-    counts: DictRow
+    counts: DictRow | None  # None when counting took too long
     whole: list[DictRow] = field(repr=False)  # conversations that go completely
-    shared: list[DictRow] = field(repr=False)  # conversations that keep other people's messages
-    people: list[str] = field(repr=False)  # names that go with a conversation
+    # Conversations that keep other people's messages, and names that go with a conversation.
+    # None when listing them took too long.
+    shared: list[DictRow] | None = field(repr=False)
+    people: list[str] | None = field(repr=False)
     terms: list[str] = field(repr=False)
+    skipped: list[str] = field(repr=False)  # parts of the names that were not looked for
     matches: list[DictRow] = field(repr=False)
     incomplete: bool
 
 
 def fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    """Text as names are compared: without case, invisible characters or spacing."""
+    text = text.casefold() if text.isascii() else folded(text)
+    return " ".join(text.split()).translate(APOSTROPHES)
 
 
-def name_terms(names: Iterable[str]) -> list[str]:
-    """What to look for: each part of a name, since people rarely write all of it."""
+def name_terms(names: Iterable[str]) -> tuple[list[str], list[str]]:
+    """What to look for, and what not: each part of a name, as people rarely write all of it."""
     terms: dict[str, None] = {}
+    skipped: dict[str, None] = {}
     for name in names:
-        key = match_key(name)
-        parts = [part.strip(".,'\"()") for part in key.split()]
-        long = [part for part in parts if len(part) > 2]
-        terms.update(dict.fromkeys(long or ([key] if key else [])))
-    return list(terms)
+        key = fold(name) if match_key(name) else ""
+        if not any(character.isalpha() for character in key):
+            terms.update({key: None} if key else {})  # a phone number or an emoji
+            continue
+        spaced = (c if c in ".'" or unicodedata.category(c)[0] in "LMN" else " " for c in key)
+        parts = [part for part in (p.strip(".'") for p in "".join(spaced).split()) if part]
+        used = [
+            part
+            for place, part in enumerate(parts)
+            if len(part) > 1 and (place == 0 or part not in PARTICLES)
+        ]
+        # Initials, or a name whose parts are one character each, only mean something together.
+        terms.update(dict.fromkeys(used or [key, "".join(parts)]))
+        skipped.update(dict.fromkeys(part for part in parts if part not in used))
+    return list(terms), [part for part in skipped if part not in terms]
 
 
 def matcher(terms: list[str]) -> re.Pattern[str]:
-    # Whole words, except in scripts that write names and other words without spaces.
+    # Whole words, except in scripts that write names and other words without spaces. Those
+    # start at U+0E00 here, and may also touch a name in another script.
+    letter = r"[^\W_\u0e00-\U0010ffff]"
     return re.compile(
         "|".join(
-            rf"(?<!\w){re.escape(term)}(?!\w)" if ord(max(term)) < 0x0E00 else re.escape(term)
+            rf"(?<!{letter}){re.escape(term)}(?!{letter})"
+            if ord(max(term)) < 0x0E00
+            else re.escape(term)
             for term in terms
         )
     )
+
+
+def attempt(
+    connection: Connection, query: LiteralString, values: dict[str, Any]
+) -> list[DictRow] | None:
+    """Read something the page can do without. None when it takes longer than DETAIL_MS."""
+    try:
+        with connection.transaction():
+            connection.execute("SELECT set_config('statement_timeout', %s, true)", (DETAIL_MS,))
+            rows = connection.execute(query, values).fetchall()
+            connection.execute("SELECT set_config('statement_timeout', %s, true)", (READ_MS,))
+            return rows
+    except QueryCanceled:  # the savepoint also restores the timeout
+        return None
 
 
 class Purges:
@@ -119,63 +191,40 @@ class Purges:
             "ORDER BY title, id",
             parameters,
         ).fetchall()
-        shared = connection.execute(
-            "SELECT chat.title, count(*) AS messages FROM ingest.messages message "
-            "JOIN ingest.conversations chat ON chat.id = message.conversation_id "
-            "WHERE message.author_identity_id = ANY(%(identities)s) "
-            "AND chat.id <> ALL(%(chats)s) GROUP BY chat.id ORDER BY chat.title, chat.id",
-            parameters,
-        ).fetchall()
-        counts = connection.execute(COUNTS, parameters).fetchone()
-        if counts is None:
-            raise RuntimeError("Could not count what a purge removes")
-        names = [
-            row["display_name"]
-            for row in connection.execute(
-                # Only people nobody would miss elsewhere go with a conversation.
-                """
-                SELECT contact.id, contact.display_name FROM ingest.contacts contact
-                 WHERE contact.id = ANY(%(contacts)s) OR (
-                     EXISTS (
-                         SELECT 1 FROM ingest.identities identity
-                           JOIN ingest.messages message
-                             ON message.author_identity_id = identity.id
-                          WHERE identity.contact_id = contact.id
-                            AND message.conversation_id = ANY(%(chats)s)
-                     ) AND NOT EXISTS (
-                         SELECT 1 FROM ingest.identities identity
-                           JOIN ingest.messages message
-                             ON message.author_identity_id = identity.id
-                          WHERE identity.contact_id = contact.id
-                            AND message.conversation_id <> ALL(%(chats)s)))
-                 ORDER BY contact.id = %(target)s DESC, contact.display_name, contact.id
-                 LIMIT %(limit)s
-                """,
-                {**parameters, "target": target, "limit": MAX_NAMES + 1},
-            ).fetchall()
-        ]
-        sought = names[:MAX_NAMES]
+        counts = attempt(connection, COUNTS, parameters)
+        shared = attempt(connection, SHARED, parameters) if kind == "contact" else []
+        titles = [chat["title"] for chat in whole if chat["type"] == "direct"]
+        people: list[str] | None = []
         if kind == "conversation":
             title = whole[0]["title"]
-            terms = name_terms(sought)
-            # A group's title is a phrase, not a person, so its words say nothing alone.
-            extra = name_terms([title]) if whole[0]["type"] == "direct" else [match_key(title)]
-            terms = list(dict.fromkeys([*filter(None, extra), *terms]))
+            found = attempt(connection, PEOPLE, {**parameters, "limit": MAX_NAMES + 1})
+            people = None if found is None else [row["display_name"] for row in found]
+            names = [*titles, *(people or [])[:MAX_NAMES]]
         else:
-            title = names[0]
-            terms = name_terms(sought)
+            owned = connection.execute(
+                "SELECT display_name FROM ingest.contacts WHERE id = ANY(%(contacts)s) "
+                "ORDER BY id = %(target)s DESC, display_name, id",
+                {**parameters, "target": target},
+            ).fetchall()
+            title = owned[0]["display_name"]
+            names = [*(row["display_name"] for row in owned), *titles]
+        terms, skipped = name_terms(names)
+        # A group's title is a phrase, not a person, so its words say nothing alone.
+        if kind == "conversation" and not titles and match_key(title):
+            terms = list(dict.fromkeys([fold(title), *terms]))
         matches, incomplete = self._mentions(connection, terms, parameters)
         return PurgePage(
             kind,
             readable(title).strip() or "Unnamed",
             scope["seen"],
-            counts,
+            counts[0] if counts else None,
             whole,
             shared,
-            [readable(name) for name in sought] if kind == "conversation" else [],
+            None if people is None else [readable(name) for name in people[:MAX_NAMES]],
             terms,
+            skipped,
             matches,
-            incomplete or len(names) > MAX_NAMES,
+            incomplete or people is None or len(people) > MAX_NAMES,
         )
 
     def _mentions(
@@ -201,7 +250,8 @@ class Purges:
                     incomplete = True
                     break
                 # Consent is read with each batch. The page shows no text, only a count.
-                rows = connection.execute(
+                rows = attempt(
+                    connection,
                     """
                     SELECT message.id, message.sent_ts_ms, message.key_version,
                            CASE WHEN octet_length(message.body_enc) <= %(bytes)s
@@ -223,7 +273,10 @@ class Purges:
                         "last": before[1] if before else None,
                         "batch": SCAN_BATCH,
                     },
-                ).fetchall()
+                )
+                if rows is None:
+                    incomplete = True
+                    break
                 for row in rows:
                     try:
                         if row["body"] is None:

@@ -988,6 +988,73 @@ def test_the_owner_sees_the_scope_and_must_confirm_exactly_that(world: World) ->
     assert world.client.get(f"/purge/contact/{target}").status_code == 303
 
 
+@pytest.mark.parametrize("analyzed", [False, True])
+def test_the_page_loads_for_a_large_purge_among_many_other_items(
+    world: World, analyzed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with psycopg.connect(world.admin) as connection:
+        for scope, author, first, count in (
+            (world.team, world.dana_identity, 1, 40_000),
+            (world.other, world.robin_identity, 100_001, 3_000),
+        ):
+            connection.execute(
+                "INSERT INTO ingest.messages (id, conversation_id, author_identity_id, "
+                "author_key, sent_ts_ms, sent_at, channel, from_me, kind, writer_revision) "
+                "SELECT gen_random_uuid(), %s, %s, %s, n, to_timestamp(n), 'signal', false, "
+                "'text', 1 FROM generate_series(%s::bigint, %s::bigint) n",
+                (scope, author, str(author), first, first + count - 1),
+            )
+        for made, linked in (
+            (
+                "INSERT INTO crm.items (kind, channel, summary, conversation_id, confidence) "
+                "SELECT 'ask', 'signal', 'x', %(chat)s, 0.9 FROM generate_series(1, 2000) "
+                "RETURNING id",
+                "INSERT INTO crm.item_dependencies (item_id, message_id) ",
+            ),
+            (
+                "INSERT INTO knowledge.candidates (kind, subject, body, original_subject, "
+                "original_body, conversation_id, confidence) "
+                "SELECT 'decision', 'x', 'x', 'x', 'x', %(chat)s, 0.9 "
+                "FROM generate_series(1, 2000) RETURNING id",
+                "INSERT INTO knowledge.candidate_dependencies (candidate_id, message_id) ",
+            ),
+        ):
+            connection.execute(
+                sql.SQL(
+                    "WITH made AS ({}), "
+                    "owner AS (SELECT id, row_number() OVER () AS place FROM made), "
+                    "source AS (SELECT id, row_number() OVER () AS place FROM ingest.messages "
+                    "WHERE conversation_id = %(chat)s) "
+                    "{} SELECT owner.id, source.id FROM owner JOIN source "
+                    "ON source.place BETWEEN owner.place AND owner.place + 9"
+                ).format(sql.SQL(made), sql.SQL(linked)),
+                {"chat": world.other},
+            )
+    if analyzed:
+        with psycopg.connect(world.admin, autocommit=True) as connection:
+            connection.execute("ANALYZE")
+    for kind, target in (("contact", world.dana_contact), ("conversation", world.team)):
+        page = world.page(kind, target)
+        # The counts are there, not the note that replaces them after a timeout.
+        assert re.search(r"<li>40\d\d\d messages, ", page) and "took too long" not in page
+    monkeypatch.setattr("relance.web.purges.DETAIL_MS", "1")
+    assert "Counting these took too long" in world.page("contact", world.dana_contact)
+    assert world.submit("contact", world.dana_contact, confirm="purge", seen="0" * 64) == 409
+    assert world.purge("contact", world.dana_contact) == 303
+
+
+def test_a_nameless_contact_is_looked_for_by_the_title_of_its_chat(world: World) -> None:
+    sender = str(uuid4())
+    world.ingest.enable(sender, "direct", "Quillon Example")
+    world.sent += 1
+    world.ingest.ingest(
+        {"sourceUuid": sender, "dataMessage": {"timestamp": world.sent, "message": "Hello"}}
+    )
+    world.say(world.robin, "Quillon and Jo told me something", group=None)
+    page = world.page("contact", world.identity(sender)[1])
+    assert "<bdi>quillon</bdi>" in page and "1 matching message" in page
+
+
 def test_a_purged_conversation_cannot_be_enabled_again_but_a_new_one_can(world: World) -> None:
     assert world.purge("conversation", world.whatsapp) == 303
     assert world.purge("conversation", world.direct) == 303

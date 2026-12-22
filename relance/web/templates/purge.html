@@ -3,26 +3,34 @@
 <p>This permanently removes <strong><bdi class="name">{{ page.name }}</bdi></strong> from Relance. It cannot be undone.</p>
 <h2>What goes</h2>
 <ul>
-  <li>{{ page.counts.messages }} messages, with their attachments' details and reactions</li>
+  {% if page.counts %}<li>{{ page.counts.messages }} messages, with their attachments' details and reactions</li>
   <li>{{ page.counts['items'] }} items, {{ page.counts.candidates }} knowledge suggestions with any note made from them, and {{ page.counts.notes }} notes of your own</li>
+  {% else %}<li>all messages in this purge, with their attachments' details and reactions</li>
+  <li>the items, knowledge suggestions and notes that belong to them. <strong>Counting these took too long, but the purge itself still works.</strong></li>{% endif %}
   <li>every vault file written from those notes</li>
 </ul>
 {% if page.whole %}
   <p>Whole conversations, including your own messages:</p>
   <ul>{% for chat in page.whole %}<li><bdi class="name">{{ chat.title }}</bdi></li>{% endfor %}</ul>
 {% endif %}
-{% if page.shared %}
-  <p>Only this person's messages, from conversations that stay:</p>
-  <ul>{% for chat in page.shared %}<li><bdi class="name">{{ chat.title }}</bdi>: {{ chat.messages }} {{ "message" if chat.messages == 1 else "messages" }}</li>{% endfor %}</ul>
+{% if page.shared is none %}<p>This person's messages in other conversations go too. Listing those conversations took too long.</p>{% endif %}
+{% if page.shared or page.shared is none %}
+  {% if page.shared %}<p>Only this person's messages, from conversations that stay:</p>
+  <ul>{% for chat in page.shared %}<li><bdi class="name">{{ chat.title }}</bdi>: {{ chat.messages }} {{ "message" if chat.messages == 1 else "messages" }}</li>{% endfor %}</ul>{% endif %}
   <p>An item or suggestion goes if any of this person's messages was used to make it, even if it is about somebody else.</p>
 {% endif %}
+{% if page.people is none %}<p>Contacts who wrote only here go too, unless one of your notes is about them. Listing them took too long.</p>{% endif %}
 {% if page.people %}
   <p>Contacts who wrote only here, unless one of your notes is about them:</p>
   <ul>{% for name in page.people %}<li><bdi class="name">{{ name }}</bdi></li>{% endfor %}</ul>
 {% endif %}
 <h2>What stays</h2>
+{% if page.terms %}
+  <p>Your other enabled conversations were searched for {% for term in page.terms %}&ldquo;<bdi>{{ term }}</bdi>&rdquo;{{ ", " if not loop.last }}{% endfor %}. Other spellings and nicknames are not found.</p>
+{% endif %}
+{% if page.skipped %}<p>Not searched for, because they are too short or too common: {% for term in page.skipped %}&ldquo;<bdi>{{ term }}</bdi>&rdquo;{{ ", " if not loop.last }}{% endfor %}.</p>{% endif %}
 {% if page.matches %}
-  <p>Other messages mention {% for term in page.terms %}&ldquo;<bdi>{{ term }}</bdi>&rdquo;{{ ", " if not loop.last }}{% endfor %}. Nothing links them to this person, so they stay until you purge that conversation.</p>
+  <p>These conversations have matching messages. Nothing links them to this person, so they stay until you purge that conversation.</p>
   <ul class="rows">
   {% for chat in page.matches %}
     <li>
@@ -31,8 +39,10 @@
     </li>
   {% endfor %}
   </ul>
+{% elif page.terms %}
+  <p>No name matches were found.</p>
 {% else %}
-  <p>No name matches were found in your other enabled conversations.</p>
+  <p><strong>No name was available to search for.</strong> Other people's messages may still mention this person.</p>
 {% endif %}
 {% if page.incomplete %}<p role="status"><strong>Not every message could be checked for the name.</strong> There may be more matches. Search looks through one conversation at a time.</p>{% endif %}
 <ul>

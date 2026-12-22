@@ -38,19 +38,38 @@ SEEN = "a" * 64
         ("Dana Example", "Danae is someone else", False),
         ("Dana Example", "for example", True),  # a listed match can be about someone else
         ("Dana Example", "\uff24\uff41\uff4e\uff41!", True),
-        ("Jo", "Jo said so", True),  # too short to look for unless it is the whole name
-        ("Jo Example", "Jo said so", False),
+        ("Jo", "Jo said so", True),
+        ("Jo Example", "Jo said so", True),
+        ("Example Jo", "jo said so", True),
+        ("Al Smith", "did you ask al about it", True),
+        ("Li Na", "na yesterday, li today", True),
+        ("Mary-Jane Watson", "mary jane called", True),
+        ("Mary\u2011Jane", "ask Jane", True),
+        ("Example_Dana", "ask Dana", True),
+        ("Dana\U0001f338", "ask Dana", True),
+        ("O\u2019Brien", "o'brien called", True),
+        ("Dana", "D\u00ada\u200bna called", True),
+        ("Dana", "Dana\u3055\u3093", True),
+        ("Dana Example", "ask _Dana_", True),
+        ("J P", "J.  P. or j  p", True),
+        ("Maria de la Cruz", "de la calle", False),
+        ("Dana B Example", "plan b", False),
+        ("+1 202 555 0101", "555 people", False),
+        ("+1 202 555 0101", "call +1 202 555 0101", True),
+        ("\u674e \u5a1c", "\u660e\u5929\u674e\u5a1c\u6765", True),
         ("a.b (c", "a.b", True),
         ("a.b (c", "aXb", False),
         ("\u7530\u4e2d", "\u660e\u65e5\u7530\u4e2d\u3055\u3093\u3068", True),
     ],
 )
 def test_names_are_matched_as_words(name: str, body: str, found: bool) -> None:
-    assert (matcher(name_terms([name])).search(fold(body)) is not None) is found
+    assert (matcher(name_terms([name])[0]).search(fold(body)) is not None) is found
 
 
-def test_an_empty_name_is_not_looked_for() -> None:
-    assert name_terms(["", " \u200b"]) == []
+def test_what_is_not_looked_for_is_reported() -> None:
+    assert name_terms(["", " \u200b", "Signal contact"]) == ([], [])
+    assert name_terms(["Maria de la Cruz J."]) == (["maria", "cruz"], ["de", "la", "j"])
+    assert name_terms(["Dana Al", "Al Example"]) == (["dana", "al", "example"], [])
 
 
 class Tables:
@@ -69,6 +88,10 @@ class Tables:
         self.chats = [{"id": uuid4(), "title": "Example team"}]
         self.bodies: list[dict[str, Any]] = []
         self.answer: str | None = "accepted"
+        self.slow: tuple[str, ...] = ()  # queries that run into their time limit
+
+    def transaction(self) -> nullcontext[None]:
+        return nullcontext()
 
     def add(self, body: str | None) -> None:
         key = uuid4()
@@ -83,7 +106,11 @@ class Tables:
 
     def execute(self, query: str, values: Any = None) -> MagicMock:
         result = MagicMock()
-        if "web_purge_scope" in query:
+        if any(part in query for part in self.slow):
+            raise psycopg.errors.QueryCanceled
+        if "set_config" in query:
+            pass
+        elif "web_purge_scope" in query:
             result.fetchone.return_value = self.scope
         elif "web_request_purge" in query:
             result.fetchone.return_value = {"answer": self.answer}
@@ -93,7 +120,7 @@ class Tables:
             result.fetchall.return_value = self.whole
         elif "count(*) AS messages" in query:
             result.fetchall.return_value = [{"title": "Example team", "messages": 2}]
-        elif "contact.display_name" in query:
+        elif "SELECT display_name" in query or "contact.display_name" in query:
             result.fetchall.return_value = [{"display_name": name} for name in self.names]
         elif "SELECT id, title FROM" in query:
             result.fetchall.return_value = self.chats
@@ -149,9 +176,48 @@ def test_the_page_says_when_it_could_not_check_everything(monkeypatch: pytest.Mo
     monkeypatch.setattr(purges, "SCAN_SECONDS", 0)
     assert tables.page().incomplete
     monkeypatch.undo()
+    tables.slow = ("message.body_enc",)
+    assert tables.page().incomplete
+    tables = Tables("conversation")
     monkeypatch.setattr(purges, "MAX_NAMES", 1)
     tables.names = ["Dana", "Robin"]
-    assert tables.page().incomplete
+    assert tables.page("conversation").incomplete
+
+
+def test_a_contact_is_also_looked_for_by_the_titles_of_its_own_chats() -> None:
+    tables = Tables()
+    tables.names = ["Signal contact"]
+    tables.whole[0]["title"] = "Quillon"
+    tables.add("Quillon told me something")
+    page = tables.page()
+    assert (page.terms, page.matches[0]["messages"]) == (["quillon"], 1)
+
+
+@pytest.mark.parametrize("kind", ["contact", "conversation"])
+def test_slow_details_never_keep_the_owner_from_purging(kind: str) -> None:
+    browser = Browser()
+    browser.tables = Tables(kind)
+    browser.tables.slow = ("WITH source", "count(*) AS messages", "contact.display_name")
+    page = browser.client.get(f"/purge/{kind}/{TARGET}")
+    assert page.status_code == 200
+    assert f'name="seen" value="{SEEN}"' in page.text and re_checkbox(page.text)
+    assert "Counting these took too long" in page.text
+    assert ("Listing those conversations took too long" in page.text) is (kind == "contact")
+    assert ("Listing them took too long" in page.text) is (kind == "conversation")
+    assert ("Not every message could be checked" in page.text) is (kind == "conversation")
+
+
+def test_the_screen_says_what_it_searched_for() -> None:
+    browser = Browser()
+    browser.tables.names = ["Dana B <i>Example</i>"]
+    page = browser.client.get(f"/purge/contact/{TARGET}").text
+    assert "were searched for &ldquo;<bdi>dana</bdi>&rdquo;" in page
+    assert "too short or too common: &ldquo;<bdi>b</bdi>&rdquo;" in page
+    assert "No name matches were found." in page
+    browser.tables.names, browser.tables.whole = ["Signal contact"], []
+    page = browser.client.get(f"/purge/contact/{TARGET}").text
+    assert "No name was available to search for." in page
+    assert "No name matches were found" not in page and "were searched for" not in page
 
 
 def test_a_conversation_is_looked_for_by_its_people_and_title() -> None:

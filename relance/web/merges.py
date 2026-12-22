@@ -48,11 +48,16 @@ def readable(name: str) -> str:
     return "".join(f"[U+{ord(c):04X}]" if _hidden(c) and c not in PRESENTATION else c for c in name)
 
 
+def folded(text: str) -> str:
+    """Text without case, compatibility forms, invisible characters or extra spacing."""
+    plain = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+    kept = "".join(" " if c.isspace() else c for c in plain if c.isspace() or not _hidden(c))
+    return " ".join(kept.split())
+
+
 def match_key(name: str) -> str:
     """What two names must share. Empty when the name cannot support a suggestion."""
-    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", name).casefold())
-    kept = "".join(" " if c.isspace() else c for c in folded if c.isspace() or not _hidden(c))
-    key = " ".join(kept.split())
+    key = folded(name)
     return "" if key == UNNAMED else key
 
 
