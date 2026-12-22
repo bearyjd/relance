@@ -99,6 +99,7 @@ services:
       RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE: /run/relance/gateway-discovery/value
       RELANCE_SIGNAL_NOTIFY_SELF: ${RELANCE_SIGNAL_NOTIFY_SELF:-false}
       RELANCE_NTFY_TOPIC_URL: ${RELANCE_NTFY_TOPIC_URL:-}
+      RELANCE_NTFY_HIGHLIGHTS: ${RELANCE_NTFY_HIGHLIGHTS:-false}
       RELANCE_SIGNAL_SILENCE_SECONDS: ${RELANCE_SIGNAL_SILENCE_SECONDS:-86400}
     volumes:
       - signal-socket:/run/relance/socket:ro

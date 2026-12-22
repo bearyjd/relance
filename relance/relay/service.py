@@ -31,6 +31,7 @@ TAG = "Relance: "
 MAX_MESSAGE = 1800
 MAX_AGE_MS = 24 * 60 * 60 * 1000
 RETRY_INTERVAL = 2.0
+PING_WITHIN = 5.0  # Longer than the gateway allows the ntfy server.
 FAILED = "That command failed. Check the web before sending it again."
 TOO_MANY = "Too many commands. Wait a minute, then send it again."
 ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
@@ -133,6 +134,15 @@ class Relay:
         if sent is None:
             raise RelayUnavailable("The gateway returned no timestamp")
         await asyncio.to_thread(self._store.confirm, outbound, sent)
+
+    async def ping(self) -> None:
+        """Ask the gateway for the optional content-free ping. Its failure changes nothing."""
+        try:
+            async with asyncio.timeout(PING_WITHIN):
+                response = await self._client.post("/ping", headers=self._headers)
+            response.raise_for_status()
+        except Exception as error:  # The highlight is already out.
+            logger.warning("A highlight ping was not requested: %s", type(error).__name__)
 
     async def handle(self, frame: Json) -> None:
         """Run the command in one self-stream frame, at most once ever."""
