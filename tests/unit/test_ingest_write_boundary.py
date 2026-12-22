@@ -310,6 +310,7 @@ def test_snapshot_distinguishes_oversized_sources_and_keeps_the_quote_in_scope()
         "type": "direct",
         "knowledge_enabled": True,
         "captured_at": captured,
+        "knowledge_generation": 2,
     }
     new.fetchall.return_value = [
         row(fresh, 2, "a" * 13_000, quote_author_key=SENDER, quote_ts_ms=1)
@@ -324,5 +325,6 @@ def test_snapshot_distinguishes_oversized_sources_and_keeps_the_quote_in_scope()
     assert result["messages"][0]["text"] == "Synthetic context"
     assert result["messages"][1]["text"] is None
     assert result["oversized_ids"] == [fresh]
+    assert result["knowledge_generation"] == 2
     assert result["quote_targets"] == {fresh: earlier}
     assert scope.fetchone.call_count == 1

@@ -1,0 +1,345 @@
+import asyncio
+from contextlib import suppress
+from datetime import UTC, datetime
+from functools import partial
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from relance.extraction.fake import FakeLLM
+from relance.extraction.output import validate_output
+from relance.extraction.provider import ExtractionInput
+from relance.extraction.reader import ConversationPolicy, IngestReader, Message, Snapshot
+from relance.knowledge import dispatch, proposals
+from relance.knowledge.dispatch import (
+    Deferred,
+    KnowledgeTransport,
+    PendingResponse,
+    SubmissionPermit,
+    SubmissionRefused,
+)
+from relance.knowledge.proposals import SourceRevision, StaleKnowledgeSources
+
+
+def fetch_one(value: object) -> MagicMock:
+    cursor = MagicMock()
+    cursor.fetchone.return_value = value
+    return cursor
+
+
+def fetch_all(rows: list[dict[str, object]]) -> MagicMock:
+    cursor = MagicMock()
+    cursor.fetchall.return_value = rows
+    return cursor
+
+
+def fixture() -> tuple[ExtractionInput, object]:
+    request: ExtractionInput = {
+        "now": "2026-02-03T10:00:00+00:00",
+        "timezone": "UTC",
+        "conversation": {"type": "direct", "knowledge": True},
+        "participants": ["me", "p1"],
+        "open_items": [],
+        "examples": [],
+        "context": [],
+        "new": [
+            {
+                "mid": "m1",
+                "from": "p1",
+                "ts": "2026-02-03T09:00:00+00:00",
+                "text": "We decided to test synthetic output",
+            }
+        ],
+    }
+    return request, asyncio.run(FakeLLM().extract(request))
+
+
+def test_staged_candidate_writes_versions_and_always_checks_current_consent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request, output = fixture()
+    connection = MagicMock()
+    manager = MagicMock()
+    manager.__enter__.return_value = connection
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: manager)
+    scope, message, candidate = uuid4(), uuid4(), uuid4()
+    source: dict[str, object] = {
+        "id": message,
+        "edited_at": None,
+        "quote_author_key": None,
+        "quote_ts_ms": None,
+    }
+    versions = {"m1": SourceRevision(message, None, None, None)}
+    candidates = validate_output(output, request, crm_enabled=False).knowledge
+    current = fetch_one({"transaction_isolation": "read committed"})
+    enabled = fetch_one({"knowledge_generation": 1})
+    connection.execute.side_effect = [
+        current,
+        enabled,
+        fetch_all([source]),
+        fetch_one(None),
+        fetch_one(None),
+        fetch_one({"id": candidate}),
+        MagicMock(),
+        MagicMock(),
+    ]
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 1
+    record_sources = connection.cursor.return_value.__enter__.return_value.executemany
+    assert record_sources.call_args.args[1] == [(candidate, message, None, None, None)]
+
+    connection.reset_mock()
+    connection.execute.side_effect = [current, fetch_one(None)]
+    with pytest.raises(StaleKnowledgeSources, match="consent changed"):
+        proposals._commit("fixture", scope, 1, versions, candidates)
+    assert connection.execute.call_count == 2
+
+    connection.reset_mock()
+    connection.execute.side_effect = [current, enabled, fetch_all([])]
+    with pytest.raises(StaleKnowledgeSources, match="source changed"):
+        proposals._commit("fixture", scope, 1, versions, candidates)
+    assert connection.execute.call_count == 3
+
+
+def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPatch) -> None:
+    request, output = fixture()
+    connection = MagicMock()
+    manager = MagicMock()
+    manager.__enter__.return_value = connection
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: manager)
+    scope, source, candidate = uuid4(), uuid4(), uuid4()
+    versions = {"m1": SourceRevision(source, None, None, None)}
+    candidates = validate_output(output, request, crm_enabled=False).knowledge
+    row: dict[str, object] = {
+        "id": source,
+        "edited_at": None,
+        "quote_author_key": None,
+        "quote_ts_ms": None,
+    }
+    opening = [
+        fetch_one({"transaction_isolation": "read committed"}),
+        fetch_one({"knowledge_generation": 1}),
+        fetch_all([row]),
+        fetch_one({"id": candidate, "status": "pending"}),
+        fetch_one(None),
+        fetch_one({"current": True}),
+    ]
+    connection.execute.side_effect = [
+        *opening,
+        fetch_all([row]),
+        fetch_one({"count": 1}),
+        fetch_all([row]),
+    ]
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 0
+    connection.cursor.assert_not_called()
+    connection.execute.side_effect = [
+        *opening,
+        fetch_all([]),
+        fetch_one({"count": 1}),
+        fetch_all([row]),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+    ]
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 1
+    connection.cursor.assert_called_once()
+
+    connection.reset_mock()
+    connection.execute.side_effect = [*opening[:4], fetch_one({"?column?": 1})]
+    assert proposals._commit("fixture", scope, 1, versions, candidates) == 0
+    assert connection.execute.call_count == 5
+    connection.cursor.assert_not_called()
+
+
+def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversation, message, author = uuid4(), uuid4(), uuid4()
+    source_text = "We decided to use the synthetic fixture"
+    reader = MagicMock(spec=IngestReader)
+    provider = MagicMock(spec=KnowledgeTransport)
+    now = datetime(2026, 2, 3, tzinfo=UTC)
+    row = Message(
+        id=message,
+        from_me=False,
+        author_key=str(author),
+        sent_at=now,
+        sent_ts_ms=10,
+        kind="text",
+        quote_author_key=None,
+        quote_ts_ms=None,
+        mentions_me=False,
+        expires_in_seconds=None,
+        edited_at=None,
+        text=source_text,
+    )
+    captured = Snapshot(
+        conversation_id=conversation,
+        captured_at=now,
+        quote_targets={},
+        policy=ConversationPolicy(channel="signal", type="direct", knowledge_enabled=True),
+        messages=[row],
+        knowledge_generation=2,
+    )
+    commit = MagicMock(return_value=1)
+    monkeypatch.setattr(proposals, "_commit", commit)
+
+    async def respond(request: ExtractionInput) -> object:
+        assert request["new"][0]["text"] == source_text
+        assert request["open_items"] == [] and request["examples"] == []
+        output = await FakeLLM().extract(request)
+        request["new"][0]["text"] = "Synthetic provider mutation"
+        return output
+
+    async def mutate(request: ExtractionInput, permit: SubmissionPermit) -> Deferred:
+        permit.send(lambda: None)
+        return Deferred(partial(respond, request))
+
+    provider.submit.side_effect = mutate
+    reader.snapshot.return_value = None
+    assert (
+        asyncio.run(
+            proposals.propose(
+                "fixture",
+                reader,
+                provider,
+                conversation,
+                {message},
+                timezone="UTC",
+            )
+        )
+        == 0
+    )
+    provider.submit.assert_not_called()
+
+    reader.snapshot.return_value = captured
+    txn = AsyncMock()
+    manager = AsyncMock()
+    manager.__aenter__.return_value = txn
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", AsyncMock(return_value=manager))
+    cursor = AsyncMock()
+    cursor.fetchone.return_value = {"knowledge_generation": 3}
+    txn.execute.return_value = cursor
+    monkeypatch.setattr(proposals, "_session_held", lambda connection: True)
+    with pytest.raises(StaleKnowledgeSources, match="consent changed"):
+        asyncio.run(
+            proposals.propose(
+                "fixture",
+                reader,
+                provider,
+                conversation,
+                {message},
+                timezone="UTC",
+            )
+        )
+    provider.submit.assert_not_called()
+
+    cursor.fetchone.return_value = {"knowledge_generation": 2}
+    cursor.fetchall.return_value = [
+        {"id": message, "edited_at": None, "quote_author_key": None, "quote_ts_ms": None}
+    ]
+    assert (
+        asyncio.run(
+            proposals.propose(
+                "fixture",
+                reader,
+                provider,
+                conversation,
+                {message},
+                timezone="UTC",
+            )
+        )
+        == 1
+    )
+    _, scope, generation, revisions, candidates = commit.call_args.args
+    assert scope == conversation and generation == 2
+    assert revisions["m1"].id == message
+    assert candidates[0].text == source_text
+
+
+def test_permit_sends_once_and_never_after_closing_or_its_deadline() -> None:
+    async def exercise() -> None:
+        clock = asyncio.get_running_loop().time
+        sent: list[str] = []
+        permit = SubmissionPermit(clock() + 60)
+        permit.send(lambda: sent.append("first"))
+        closed, expired = SubmissionPermit(clock() + 60), SubmissionPermit(clock())
+        closed.close()
+        for refused in (permit, closed, expired):
+            with pytest.raises(SubmissionRefused):
+                refused.send(lambda: sent.append("late"))
+        lost = SubmissionPermit(clock() + 60, lambda: False)
+        with pytest.raises(SubmissionRefused):
+            lost.send(lambda: sent.append("late"))
+        assert sent == ["first"] and permit.sent_at > 0
+
+        late = Deferred(partial(asyncio.sleep, 0))
+
+        async def answer() -> PendingResponse:
+            return late
+
+        finished = asyncio.ensure_future(answer())
+        await finished
+        dispatch.abandon(finished)
+        await asyncio.sleep(0)
+        assert late.closed and not dispatch._retained
+
+    asyncio.run(exercise())
+
+
+def test_a_transport_that_ignores_cancellation_cannot_send_after_its_deadline() -> None:
+    async def exercise() -> None:
+        clock = asyncio.get_running_loop().time
+        release = asyncio.Event()
+        sent: list[str] = []
+        refused: list[bool] = []
+
+        async def stubborn(permit: SubmissionPermit) -> PendingResponse:
+            while not release.is_set():
+                with suppress(asyncio.CancelledError):
+                    await release.wait()
+            try:
+                permit.send(lambda: sent.append("late"))
+            except SubmissionRefused:
+                refused.append(True)
+            return Deferred(partial(asyncio.sleep, 0))
+
+        permit = SubmissionPermit(clock() + 0.05)
+        task = asyncio.ensure_future(stubborn(permit))
+        started = clock()
+        with pytest.raises(TimeoutError):
+            await proposals._acknowledged(task, permit)
+        assert clock() - started < 1 and not task.done()
+        release.set()
+        await task
+        assert sent == [] and refused == [True]
+
+    asyncio.run(exercise())
+
+
+def test_submission_without_the_permit_and_late_responses_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        clock = asyncio.get_running_loop().time
+        unused = Deferred(partial(asyncio.sleep, 0))
+
+        async def bypass() -> PendingResponse:
+            return unused
+
+        permit = SubmissionPermit(clock() + 60)
+        with pytest.raises(SubmissionRefused):
+            await proposals._acknowledged(asyncio.ensure_future(bypass()), permit)
+        assert unused.closed
+
+        monkeypatch.setattr(dispatch, "CANCEL_GRACE_SECONDS", 0.01)
+        slow: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        with pytest.raises(TimeoutError):
+            await proposals._receive(slow, clock() + 0.01)
+        await dispatch.settle(slow)
+        assert slow.cancelled()
+
+    asyncio.run(exercise())

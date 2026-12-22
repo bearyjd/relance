@@ -57,6 +57,7 @@ class ConversationPolicy(Record):
 class Snapshot(Record):
     conversation_id: UUID
     captured_at: AwareDatetime
+    knowledge_generation: Annotated[int, Field(ge=1)] | None = None
     quote_targets: Annotated[dict[UUID, UUID], Field(max_length=50)]
     oversized_ids: Annotated[list[UUID], Field(max_length=30)] = Field(default_factory=list)
     policy: ConversationPolicy

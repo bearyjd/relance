@@ -39,8 +39,48 @@ stateDiagram-v2
   rejected --> pending: undo (user)
 ```
 
-- `approved` creates one note and queues one `upsert` per sink.
+- `approved` creates one note and queues one vault `upsert`. Approval checks the candidate
+  revision the owner saw and the exact revisions of its linked messages. The transaction holds
+  the conversation row through this check and the write. Ingest mutations take the same row
+  exclusively, including remote erasures and edits. Future retention and purge writers must use
+  the same ordering before changing the source rows.
+- A pending candidate older than 30 days cannot be approved or edited. Candidates created before
+  source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
 - Retention ageing out a body does **not** retract: the sender did not ask for that.
 - `rejected` text is kept 30 days so it is not proposed again.
 - Manual notes (`note <text>`, web) skip the candidate machine.
+
+### Knowledge dispatch and consent
+
+An authenticated ingest snapshot carries the conversation's consent generation. Under the
+conversation lock used by ingest mutations, the knowledge worker verifies that generation
+and the current revision of every model-visible message, then hands the prompt to a
+transport through a single-use submission permit. The permit refuses once its four-second
+deadline passes, the worker closes it, or the locking session looks lost. The deadline
+starts before the last locked read, so it ends before the server's idle limit can release
+the lock. The worker stops waiting at that deadline even if
+the transport ignores cancellation, and PostgreSQL ends a transaction left idle for five
+seconds. The lock is released once submission is acknowledged, and the response has a
+separate 90-second budget counted from the handoff. A later response is rejected. The writer checks the same
+generation and source revisions before storing output, so turning knowledge off and on
+invalidates earlier snapshots.
+
+Reading the response starts only after the lock is released, and every handle is closed.
+
+Known limit: a PostgreSQL lock cannot be made atomic with a write to an external process. The
+session check reads client-side state, so a lock lost just before the write may not be seen,
+and a process paused between the check and the write is not detected. Production dispatch
+stays unwired while this is open.
+
+The handoff point is the permitted write: withdrawing consent afterwards cannot recall a
+prompt already sent. A transport's write must not block. The subscription transports do not
+implement this boundary yet, so they cannot be used for knowledge extraction.
+
+A refreshed candidate can replace the revisions used for approval. All previously visible
+source IDs remain available to erasure handling, and an erased historical source prevents
+approval before the collector runs. An active rejection takes precedence over a pending
+match, and blocks approval of matching pending text until the owner undoes it. A pending
+candidate past its review deadline cannot be revived by extraction. A proposal whose sources
+were all cited, at the same revision, by an expired candidate of the same kind is not staged again; a new or edited
+source counts as new evidence.
