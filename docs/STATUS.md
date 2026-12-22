@@ -22,6 +22,10 @@ handoff, so do not wire production knowledge dispatch until the handoff has an e
 consent boundary or the owner accepts this risk. No subscription transport implements the
 submission interface yet.
 
+The owner knowledge review page (`/knowledge`, with saved notes at `/notes`) offers Approve,
+Reject, Undo and Edit for each candidate, with its sources and confidence. It renders under the
+conversations' consent locks and runs as the restricted web role.
+
 The sections below record the overnight run as it stood at the time.
 
 ## Overnight handoff

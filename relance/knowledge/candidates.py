@@ -2,7 +2,6 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import timedelta
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
@@ -24,6 +23,10 @@ class Action(StrEnum):
 
 class InvalidDecision(ValueError):
     """The candidate action or text is invalid."""
+
+    def __init__(self, message: str, *, code: str = "invalid") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class CandidateNotFound(LookupError):
@@ -93,161 +96,27 @@ class CandidateStore:
                 options="-c statement_timeout=5000",
             )
         )
+        content = text.normalized() if text is not None else None
         with context as connection, connection.transaction():
-            isolation = connection.execute("SHOW transaction_isolation").fetchone()
-            if isolation is None or isolation["transaction_isolation"] != "read committed":
-                raise InvalidDecision("Candidate decisions require read committed isolation")
-            # Every ingest mutation takes this conversation row FOR UPDATE before touching
-            # messages. Keep the approval and source version check inside this lock, which
-            # also serializes decisions so a rejection cannot race a duplicate's approval.
-            policy = connection.execute(
-                "SELECT 1 FROM ingest.conversations WHERE id = %s "
-                "AND enabled AND knowledge_enabled FOR NO KEY UPDATE",
-                (conversation,),
-            ).fetchone()
-            if policy is None:
-                raise CandidateNotFound("No candidate matches this conversation and reference")
             row = connection.execute(
-                "SELECT id, subject, body, status, source_redacted, "
-                "updated_at, decided_at, revision "
-                "FROM knowledge.candidates "
-                "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
-                (conversation, ref),
-            ).fetchone()
-            if row is None:
-                raise CandidateNotFound("No candidate matches this conversation and reference")
-            if row["source_redacted"]:
-                raise InvalidDecision("The candidate source has been deleted")
-            previous = row["status"]
-            if row["revision"] != expected_revision:
-                raise InvalidDecision("The candidate changed since its review")
-            stamp = connection.execute("SELECT clock_timestamp() AS checked_at").fetchone()
-            if stamp is None:
-                raise RuntimeError("Could not read the knowledge review clock")
-            cutoff = stamp["checked_at"] - timedelta(days=30)
-            if previous == "pending" and row["updated_at"] <= cutoff:
-                raise InvalidDecision("The candidate has expired")
-            if previous == "rejected" and (
-                row["decided_at"] is None or row["decided_at"] <= cutoff
-            ):
-                raise InvalidDecision("The rejected candidate is outside its review window")
-            status = target_status(previous, action)
-            content = (
-                text.normalized()
-                if text is not None
-                else CandidateText(row["subject"], row["body"])
-            )
-            candidate = row["id"]
-            if status == "approved":
-                self._verify_not_rejected(connection, candidate)
-                self._verify_sources(connection, conversation, candidate)
-            connection.execute(
-                "UPDATE knowledge.candidates SET subject = %s, body = %s, status = %s, "
-                "updated_at = %s, revision = revision + 1, "
-                "decided_at = CASE WHEN %s IN ('approved', 'rejected') THEN %s ELSE NULL END "
-                "WHERE id = %s",
+                "SELECT status, note_id, code, refusal "
+                "FROM knowledge.decide_candidate(%s, %s, %s, %s, %s, %s)",
                 (
-                    content.subject,
-                    content.body,
-                    status,
-                    stamp["checked_at"],
-                    status,
-                    stamp["checked_at"],
-                    candidate,
+                    conversation,
+                    ref,
+                    action.value,
+                    expected_revision,
+                    content.subject if content is not None else None,
+                    content.body if content is not None else None,
                 ),
-            )
-            connection.execute(
-                "INSERT INTO knowledge.candidate_events "
-                "(candidate_id, actor, event, from_status, to_status) "
-                "VALUES (%s, 'user', %s, %s, %s)",
-                (candidate, action.value, previous, status),
-            )
-            note = None
-            if status == "approved":
-                record = connection.execute(
-                    "INSERT INTO knowledge.notes "
-                    "(candidate_id, conversation_id, origin, subject, body) "
-                    "VALUES (%s, %s, 'candidate', %s, %s) RETURNING id",
-                    (candidate, conversation, content.subject, content.body),
-                ).fetchone()
-                if record is None:
-                    raise RuntimeError("Could not create the candidate note")
-                note = record["id"]
-                connection.execute(
-                    "INSERT INTO knowledge.sink_deliveries (note_id, sink, op) "
-                    "VALUES (%s, 'vault', 'upsert')",
-                    (note,),
-                )
-            return Decision(status, note)
-
-    @staticmethod
-    def _verify_not_rejected(connection: psycopg.Connection[DictRow], candidate: UUID) -> None:
-        rejected = connection.execute(
-            """
-            SELECT 1 FROM knowledge.candidates chosen
-              JOIN knowledge.candidates other
-                ON other.conversation_id = chosen.conversation_id AND other.kind = chosen.kind
-               AND other.id <> chosen.id
-             WHERE chosen.id = %s AND other.status = 'rejected' AND NOT other.source_redacted
-               AND other.decided_at > clock_timestamp() - interval '30 days'
-               AND ((chosen.subject, chosen.body) IN
-                        ((other.subject, other.body),
-                         (other.original_subject, other.original_body))
-                    OR (chosen.original_subject, chosen.original_body) IN
-                        ((other.subject, other.body),
-                         (other.original_subject, other.original_body)))
-             LIMIT 1
-            """,
-            (candidate,),
-        ).fetchone()
-        if rejected is not None:
-            raise InvalidDecision("Matching text was rejected. Undo that rejection first")
-
-    @staticmethod
-    def _verify_sources(
-        connection: psycopg.Connection[DictRow], conversation: UUID, candidate: UUID
-    ) -> None:
-        total = connection.execute(
-            """
-            SELECT count(*) FILTER (WHERE proof.source_version_set) AS linked,
-                   count(*) FILTER (
-                       WHERE source.body_enc IS NULL
-                          OR (citation.message_id IS NOT NULL
-                              AND proof.source_version_set IS DISTINCT FROM true)
-                   ) AS unavailable
-              FROM knowledge.candidate_source_privacy history
-              LEFT JOIN knowledge.candidate_dependencies proof
-                ON proof.candidate_id = history.candidate_id
-               AND proof.message_id = history.message_id
-              LEFT JOIN knowledge.candidate_sources citation
-                ON citation.candidate_id = history.candidate_id
-               AND citation.message_id = history.message_id
-              LEFT JOIN ingest.messages source
-                ON source.id = history.message_id AND source.conversation_id = %s
-             WHERE history.candidate_id = %s
-            """,
-            (conversation, candidate),
-        ).fetchone()
-        if total is None or not total["linked"]:
-            raise InvalidDecision("The candidate has no available sources")
-        if total["unavailable"]:
-            raise InvalidDecision("The candidate has unavailable sources")
-        available = connection.execute(
-            """
-            SELECT source.id
-              FROM knowledge.candidate_dependencies link
-              JOIN ingest.messages source ON source.id = link.message_id
-               AND source.conversation_id = %s AND source.body_enc IS NOT NULL
-             WHERE link.candidate_id = %s AND link.source_version_set
-               AND source.edited_at IS NOT DISTINCT FROM link.source_edited_at
-               AND source.quote_author_key IS NOT DISTINCT FROM link.source_quote_author_key
-               AND source.quote_ts_ms IS NOT DISTINCT FROM link.source_quote_ts_ms
-             ORDER BY source.id
-            """,
-            (conversation, candidate),
-        ).fetchall()
-        if len(available) != total["linked"]:
-            raise InvalidDecision("The candidate has unavailable sources")
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("The candidate decision returned no result")
+        if row["code"] == "not_found":
+            raise CandidateNotFound(row["refusal"])
+        if row["code"] is not None:
+            raise InvalidDecision(row["refusal"], code=row["code"])
+        return Decision(row["status"], row["note_id"])
 
     def expire(self, *, limit: int = 100) -> int:
         if type(limit) is not int or not 1 <= limit <= 500:

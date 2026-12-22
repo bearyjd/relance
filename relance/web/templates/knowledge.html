@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<nav aria-label="Knowledge views">
+  <a {% if current_view == "pending" %}aria-current="page" {% endif %}href="/knowledge">Review</a>
+  <a {% if current_view == "rejected" %}aria-current="page" {% endif %}href="/knowledge?view=rejected">Rejected</a>
+  <a href="/notes">Saved notes</a>
+</nav>
+{% if candidates %}
+  <ol class="messages">
+    {% for row in candidates %}
+      <li>
+        <small><a href="/conversations/{{ row.conversation_id }}">{{ row.title }}</a>
+          · {{ row.kind | replace('_', ' ') | capitalize }}
+          · {{ (row.confidence * 100) | round | int }}% confidence
+          {% if row.status == "rejected" %} · Rejected{% endif %}
+        </small>
+        {% if row.current %}
+        <h2>{{ row.subject }}</h2>
+        <p>{{ row.body }}</p>
+        <nav aria-label="Sources">
+          {% for source in row.source_ids[:10] %}
+          <a href="/conversations/{{ row.conversation_id }}/messages/{{ source }}">Source {{ loop.index }}</a>
+          {% endfor %}
+        </nav>
+        {% else %}
+        <p>A source changed after this was proposed. Its text is hidden until the next extraction.</p>
+        {% endif %}
+        <form class="enable item-actions" action="/knowledge/{{ row.conversation_id }}/{{ row.ref }}/decision" method="post">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="version" value="{{ row.revision }}">
+          {% if row.status == "pending" %}
+            {% if row.current %}<button name="action" value="approve">Approve</button>{% endif %}
+            <button class="quiet" name="action" value="reject">Reject</button>
+          {% else %}
+            <button class="quiet" name="action" value="undo">Undo rejection</button>
+          {% endif %}
+        </form>
+        {% if row.status == "pending" and row.current %}
+          <details class="item-actions">
+            <summary>Edit</summary>
+            <form class="candidate-edit" action="/knowledge/{{ row.conversation_id }}/{{ row.ref }}/edit" method="post">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="version" value="{{ row.revision }}">
+              <label>Subject <input name="subject" maxlength="200" value="{{ row.subject }}" required></label>
+              <label>Note <textarea name="body" maxlength="4000" rows="4" required>{{ row.body }}</textarea></label>
+              <button>Save edit</button>
+            </form>
+          </details>
+        {% endif %}
+      </li>
+    {% endfor %}
+  </ol>
+  {% if overflow %}<p>Showing the first 100 candidates.</p>{% endif %}
+{% else %}
+  <p>{% if current_view == "rejected" %}No rejected candidates in the last 30 days.{% else %}No candidates to review.{% endif %}</p>
+{% endif %}
+{% endblock %}

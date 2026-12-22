@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<nav aria-label="Knowledge views"><a href="/knowledge">Review</a><a aria-current="page" href="/notes">Saved notes</a></nav>
+{% if notes %}
+  <ol class="messages">
+    {% for row in notes %}
+      <li>
+        {% if row.title %}<small><a href="/conversations/{{ row.conversation_id }}">{{ row.title }}</a></small>{% endif %}
+        <h2>{{ row.subject }}</h2>
+        <p>{{ row.body }}</p>
+      </li>
+    {% endfor %}
+  </ol>
+  {% if overflow %}<p>Showing the 100 most recent notes.</p>{% endif %}
+{% else %}
+  <p>No saved notes.</p>
+{% endif %}
+{% endblock %}
