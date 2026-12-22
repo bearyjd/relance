@@ -6,6 +6,7 @@ from dataclasses import fields
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from unittest.mock import MagicMock
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import httpx2
@@ -13,6 +14,7 @@ import psycopg
 import pytest
 
 from relance.relay import scheduler as scheduling
+from relance.relay import service
 from relance.relay.highlights import Composer, Rules, plain, web_origin
 from relance.relay.scheduler import Scheduler
 from relance.relay.service import MAX_MESSAGE, TAG, NotSent, Relay
@@ -299,6 +301,105 @@ def test_only_a_highlight_that_never_left_is_released(caplog: pytest.LogCaptureF
     unknown.store.release_highlight.assert_not_called()
     assert len(unknown.texts()) == 5
     assert len(caplog.records) == 3 and "text" not in caplog.text
+
+
+def test_one_ping_follows_the_highlights_of_a_tick() -> None:
+    bench, order = Bench(), []
+    bench.relay.transmit.side_effect = lambda *_: order.append("highlight")
+    bench.relay.ping.side_effect = lambda: order.append("ping")
+    asyncio.run(bench.scheduler.tick())
+    assert order == ["highlight"] * 5 + ["ping"]
+
+
+@pytest.mark.parametrize(
+    "failures",
+    [
+        (NotSent("synthetic"),),
+        (httpx2.ReadTimeout("synthetic"),) * 5,
+    ],
+)
+def test_no_ping_without_a_confirmed_highlight(failures: tuple[Exception, ...]) -> None:
+    bench = Bench(*failures)
+    asyncio.run(bench.scheduler.tick())
+    bench.relay.ping.assert_not_called()
+
+
+def test_a_confirmed_highlight_is_pinged_even_if_the_tick_then_fails() -> None:
+    unsent = Bench(None, NotSent("synthetic"))
+    asyncio.run(unsent.scheduler.tick())
+    unsent.relay.ping.assert_awaited_once()
+    broken = Bench()
+    broken.store.claim_highlight.side_effect = [(7, Draft("Example")), psycopg.OperationalError()]
+    with pytest.raises(psycopg.OperationalError):
+        asyncio.run(broken.scheduler.tick())
+    broken.relay.ping.assert_awaited_once()
+
+
+def test_no_ping_when_there_is_nothing_to_say_or_in_quiet_hours() -> None:
+    silent = Bench()
+    silent.store.claim_highlight.side_effect = lambda *_, **__: None
+    asyncio.run(silent.scheduler.tick())
+    silent.relay.ping.assert_not_called()
+    late = Bench()
+    late.now = datetime(2026, 3, 8, 20, 59, 59, tzinfo=UTC)
+
+    async def slow(*_: object) -> None:
+        late.now += timedelta(seconds=1)
+
+    late.relay.transmit.side_effect = slow
+    asyncio.run(late.scheduler.tick())
+    assert late.texts() == ["digest"]
+    late.relay.ping.assert_not_called()
+
+
+def test_no_ping_once_the_relay_is_stopping() -> None:
+    bench, started = Bench(), asyncio.Event()
+
+    async def slow(*_: object) -> None:
+        started.set()
+        await asyncio.sleep(0.05)
+
+    bench.relay.transmit.side_effect = slow
+
+    async def run() -> None:
+        task = asyncio.create_task(bench.scheduler.run())
+        await started.wait()
+        await bench.scheduler.stop(task)
+
+    asyncio.run(run())
+    bench.relay.ping.assert_not_called()
+
+
+@pytest.mark.parametrize("answer", ["ok", "error", "unreachable", "stall"])
+def test_a_ping_request_is_empty_bounded_and_never_raises(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, answer: str
+) -> None:
+    monkeypatch.setattr(service, "PING_WITHIN", 0.05)
+    requests: list[tuple[str, bytes, str]] = []
+
+    async def gateway(request: httpx2.Request) -> httpx2.Response:
+        requests.append((request.url.path, request.content, request.headers["authorization"]))
+        if answer == "stall":
+            await asyncio.Event().wait()
+        if answer == "unreachable":
+            raise httpx2.ConnectError("private fixture")
+        return httpx2.Response(204 if answer == "ok" else 500)
+
+    async def run() -> None:
+        async with (
+            asyncio.timeout(5),
+            httpx2.AsyncClient(
+                transport=httpx2.MockTransport(gateway), base_url="http://gateway"
+            ) as client,
+        ):
+            store = MagicMock(spec=RelayStore)
+            await Relay(store, client, "example", UUID(int=1)).ping()
+            assert not store.method_calls
+
+    asyncio.run(run())
+    assert requests == [("/ping", b"", "Bearer example")]
+    assert bool(caplog.records) is (answer != "ok")
+    assert "private fixture" not in caplog.text
 
 
 def test_the_schedule_survives_a_failed_tick(

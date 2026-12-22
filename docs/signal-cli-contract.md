@@ -90,5 +90,5 @@ Sources are classified by account and envelope identity. While no self consumer
 is attached, or a slow one falls behind, the gateway keeps the newest 64 self
 messages in memory. It logs each older one it drops, without its content, and
 loses them all when it restarts. The send token enables
-`POST /self-message` with a JSON object containing only `text`. The relay service
-holds the self and send tokens.
+`POST /self-message` with a JSON object containing only `text`, and `POST /ping`,
+which takes no input. The relay service holds the self and send tokens.

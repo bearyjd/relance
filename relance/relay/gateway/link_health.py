@@ -1,5 +1,9 @@
-"""Content-free link alerts, with at most one attempt per incident."""
+"""Content-free ntfy notices: link alerts and the optional highlight ping.
 
+The topic URL is a secret, so it is never logged.
+"""
+
+import asyncio
 import logging
 from urllib.parse import urlsplit
 
@@ -7,6 +11,26 @@ import httpx2
 
 logger = logging.getLogger(__name__)
 ALERT = "Relance: check Signal link"
+PING = "Relance: new highlight"
+PUBLISH_WITHIN = 3.0
+
+# httpx2 logs every request URL at INFO.
+for name in ("httpx2", "httpcore2"):
+    logging.getLogger(name).setLevel(logging.WARNING)
+
+
+async def publish(endpoint: str, text: str, failed: str) -> None:
+    """Post a fixed text to the topic once. A failure is logged as `failed` and nothing else."""
+    try:
+        # The client's timeout is per read and write, so the whole attempt is bounded too.
+        async with (
+            asyncio.timeout(PUBLISH_WITHIN),
+            httpx2.AsyncClient(timeout=PUBLISH_WITHIN, trust_env=False) as client,
+        ):
+            response = await client.post(endpoint, content=text.encode())
+            response.raise_for_status()
+    except Exception:  # Some errors are not HTTPError, and their text may hold the URL.
+        logger.warning(failed)
 
 
 class LinkHealth:
@@ -27,9 +51,4 @@ class LinkHealth:
         if not self._endpoint or self._incident:
             return
         self._incident = True
-        try:
-            async with httpx2.AsyncClient(timeout=3, trust_env=False) as client:
-                response = await client.post(self._endpoint, content=ALERT.encode())
-                response.raise_for_status()
-        except httpx2.HTTPError:
-            logger.warning("Signal link alert delivery failed")
+        await publish(self._endpoint, ALERT, "Signal link alert delivery failed")

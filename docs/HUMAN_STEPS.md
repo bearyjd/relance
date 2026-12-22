@@ -200,6 +200,29 @@ failure is recorded as a generic service warning. The health timer observes
 the active receive stream, so it measures event silence only while ingest is
 connected. An ntfy alert does not interrupt that receive stream.
 
+## Getting notified of highlights
+
+Signal may not notify you about a message in Note to Self. Two settings can help.
+Both are off by default. Set them in `.env`, then recreate the gateway with your
+usual `up -d` command.
+
+- `RELANCE_SIGNAL_NOTIFY_SELF=true` makes signal-cli send each relay message,
+  command answers included, as a normal message to yourself, which Signal may
+  notify you about.
+- `RELANCE_NTFY_HIGHLIGHTS=true` publishes the fixed text `Relance: new highlight`
+  to `RELANCE_NTFY_TOPIC_URL` after highlights are posted. It needs that HTTPS
+  topic URL, and the gateway refuses to start without it. Subscribe to the topic
+  in the ntfy app on your phone.
+
+The ping holds no names, counts, message text or links. It is sent once for the
+highlights posted together, never in quiet hours (21:00 to 07:00 UTC) and not
+for command answers. It is best effort: it is tried once, so a failure loses that
+ping, never the highlight, and logs a warning without the URL. A highlight whose
+delivery was not confirmed gets no ping.
+
+After linking, turn on one setting at a time and see which reaches your lock
+screen.
+
 ## Import a WhatsApp export
 
 This is optional. The parser has not been checked against a real export, so try a short chat first.

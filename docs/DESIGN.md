@@ -45,7 +45,7 @@ flowchart LR
   RL --> DB
   WEB[web] --> DB
   WEB --> ING
-  RL --> NTFY[ntfy ping]
+  GW --> NTFY[ntfy: fixed text]
   WK --> SINKS[vault, webhook]
 ```
 
@@ -66,6 +66,7 @@ Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{f
 - It exposes `POST /self-message {text}`. There is **no recipient parameter anywhere**. It builds `send` with `noteToSelf: true` and nothing else addressable.
 - JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and `startLink`/`finishLink` from the runbook command only. Everything else raises.
 - Separate bearer tokens for the ingest stream, the self stream and `/self-message`.
+- `POST /ping` takes no input and uses the `/self-message` token. When the ping is enabled it publishes one fixed text to the owner's HTTPS ntfy topic, whose URL only the gateway holds.
 - A second guard rejects any outbound params carrying `recipient`, `groupId` or `username`.
 
 ### Delivery guarantee
@@ -296,7 +297,7 @@ Structured output is validated locally with one retry. Participants are sent as 
 
 ## Getting your attention
 
-Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: digest ready") that opens the web UI. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
+Note to Self stays the content and command channel, but a notification from it is not guaranteed. So: send with `notifySelf` (configurable), and offer an **ntfy ping with no content** ("Relance: new highlight", with no link), off by default. The relay asks the gateway for it after highlights are confirmed sent, once per scheduler pass and never in quiet hours; it is tried once and its failure changes nothing about a highlight. You test which one reaches your lock screen after linking. No second Signal number is used; that would break invariant 1.
 
 ## Web UI
 
