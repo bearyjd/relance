@@ -16,7 +16,8 @@ after the eighth review passed and every required check succeeded on
 
 A follow-up fixes three of that review's four medium findings: response cleanup under repeated
 cancellation, the expiry boundary between suppression and refresh, and quote metadata in expiry
-suppression. One remains open. The database lock cannot guarantee consent at the external
+suppression. A second follow-up decides expiry after the candidate row lock, backfills quote
+digests for legacy offers whose revision is known, and tests that upgrade. One finding remains open. The database lock cannot guarantee consent at the external
 handoff, so do not wire production knowledge dispatch until the handoff has an enforceable
 consent boundary or the owner accepts this risk. No subscription transport implements the
 submission interface yet.

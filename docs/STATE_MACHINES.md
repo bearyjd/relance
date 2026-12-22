@@ -83,4 +83,7 @@ approval before the collector runs. An active rejection takes precedence over a 
 match, and blocks approval of matching pending text until the owner undoes it. A pending
 candidate past its review deadline cannot be revived by extraction. A proposal whose sources
 were all cited, at the same edit and quote revision, by an expired candidate of the same kind is not staged again; a new or edited
-source counts as new evidence.
+source counts as new evidence. Offers recorded before quote digests existed match on
+edit time alone where their quote revision cannot be established, so a quote-only change to such
+a source does not count as new evidence. Expiry is decided after the candidate row is locked. If the locked
+row aged out while matching waited, matching runs again with the later cutoff.
