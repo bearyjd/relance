@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any, Literal
 
 import psycopg
@@ -16,8 +15,8 @@ class Ref:
 
     kind: Kind
     number: int
-    # When the owner was shown it, for references read back from a sent message.
-    shown_at: datetime | None = field(default=None, compare=False)
+    # The opaque version a message shows. Read it in the same query as the shown text.
+    version: str | None = field(default=None, compare=False)
 
 
 def connect(database_url: str, **options: Any) -> psycopg.Connection[Any]:
@@ -62,9 +61,9 @@ class RelayStore:
             number = int(row[0])
             for ref in refs:
                 connection.execute(
-                    "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref) "
-                    "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                    (number, ref.kind, ref.number),
+                    "INSERT INTO relay.outbound_refs (outbound_id, ref_type, ref, version) "
+                    "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    (number, ref.kind, ref.number, ref.version),
                 )
         return number
 
@@ -79,14 +78,14 @@ class RelayStore:
         """Return what a relay message referred to, or None if the relay did not send it."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT r.ref_type, r.ref, o.created_at FROM relay.outbound o "
+                "SELECT r.ref_type, r.ref, r.version FROM relay.outbound o "
                 "LEFT JOIN relay.outbound_refs r ON r.outbound_id = o.id "
                 "WHERE o.sent_ts_ms = %s ORDER BY r.ref_type, r.ref",
                 (sent_ts_ms,),
             ).fetchall()
         if not rows:
             return None
-        return tuple(Ref(kind, number, at) for kind, number, at in rows if kind is not None)
+        return tuple(Ref(*row) for row in rows if row[0] is not None)
 
     def claim(self, received_ts_ms: int, verb: str, outcome: str) -> bool:
         """Record a command once. False means this timestamp was seen before."""

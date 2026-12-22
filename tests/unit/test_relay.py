@@ -17,7 +17,7 @@ from relance.ingest import pull
 from relance.ingest.store import IngestStore
 from relance.relay import app as relay_app
 from relance.relay import service
-from relance.relay.commands import Command, Verb
+from relance.relay.commands import Command, Quoted, Verb
 from relance.relay.gateway.app import GatewayTokens
 from relance.relay.gateway.app import create_app as create_gateway
 from relance.relay.gateway.signal import SignalAdapter, Stream
@@ -191,6 +191,22 @@ def test_a_quote_passes_the_references_of_a_known_relay_message_only() -> None:
         frame("done"),
     )
     assert harness.executed == [(Command(Verb.DONE), (Ref("item", 12),))]
+
+
+def test_a_numbered_quote_reply_is_never_taken_for_a_typed_command() -> None:
+    harness = Harness()
+    harness.store.sent_refs.side_effect = lambda stamp: () if stamp == SENT else None
+    owner = str(OWNER)
+    harness.run(
+        frame("done 12", id=SENT, authorUuid=owner),
+        frame("done 12", id=SENT + 1, authorUuid=owner),
+        frame("done 12", id=SENT, authorUuid=OTHER),
+        frame("done 12", id="unreadable", authorUuid=owner),
+        frame("done 12"),
+    )
+    lost = Quoted.UNKNOWN
+    states = [command.quoted for command, _ in harness.executed]
+    assert states == [Quoted.RELAY, lost, lost, lost, Quoted.NOTHING]
 
 
 @pytest.mark.parametrize(
@@ -380,9 +396,9 @@ def test_a_command_written_during_an_outage_arrives_when_ingest_reconnects_first
     ]
 
 
-def test_health_follows_the_database_and_the_follower(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Set what the deployed relay reads, and return its store."""
     for name in ("SELF", "SEND"):
         path = tmp_path / name
         path.write_text(f"{name}\n")
@@ -391,13 +407,48 @@ def test_health_follows_the_database_and_the_follower(
     monkeypatch.setenv("RELANCE_GATEWAY_ORIGIN", "http://gateway")
     monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", str(OWNER))
     store = make_store()
+    monkeypatch.setattr(relay_app, "RelayStore", lambda url: store)
+    return store
+
+
+def test_the_deployed_relay_runs_commands_and_answers(
+    environment: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posted: list[tuple[str, str, object, object]] = []
+
+    async def post(self: httpx2.AsyncClient, url: str, **options: Any) -> httpx2.Response:
+        posted.append((str(self.base_url), url, options["json"], options["headers"]))
+        request = httpx2.Request("POST", "http://gateway")
+        return httpx2.Response(200, json={"timestamp": NOW_MS}, request=request)
+
+    async def one_frame(relay: Relay, *_: object) -> None:
+        await relay.handle(frame("draft 12", int(datetime.now(UTC).timestamp() * 1000)))
+        handled.set()
+        await asyncio.Event().wait()
+
+    handled = threading.Event()
+    monkeypatch.setattr(httpx2.AsyncClient, "post", post)
+    monkeypatch.setattr(relay_app, "follow", one_frame)
+    with TestClient(relay_app.from_env()):
+        assert handled.wait(5)
+    [(origin, url, body, headers)] = posted
+    assert origin.rstrip("/") == "http://gateway" and url == "/self-message"
+    assert body == {"text": f"{TAG}Drafts are unavailable."}
+    assert headers == {"Authorization": "Bearer SEND"}
+    assert environment.claim.call_args.args[1:] == ("draft", "received")
+    assert environment.finish.call_args.args[1] == "done"
+
+
+def test_health_follows_the_database_and_the_follower(
+    environment: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = environment
     stopped = asyncio.Event()
 
     async def idle(*args: object) -> None:
         assert args[-1] == "SELF"
         await stopped.wait()
 
-    monkeypatch.setattr(relay_app, "RelayStore", lambda url: store)
     monkeypatch.setattr(relay_app, "follow", idle)
     with TestClient(relay_app.from_env()) as client:
         store.ready.return_value = True
@@ -423,12 +474,12 @@ def test_store_reads(connection: MagicMock) -> None:
     rows = connection.execute.return_value
     rows.fetchall.return_value = []
     assert store.sent_refs(1) is None
-    rows.fetchall.return_value = [(None, None, NOW)]
+    rows.fetchall.return_value = [(None, None, None)]
     assert store.sent_refs(1) == ()
-    rows.fetchall.return_value = [("candidate", 5, NOW), ("item", 12, NOW)]
+    rows.fetchall.return_value = [("candidate", 5, "2"), ("item", 12, None)]
     refs = store.sent_refs(1)
     assert refs == (Ref("candidate", 5), Ref("item", 12))
-    assert [ref.shown_at for ref in refs] == [NOW, NOW]
+    assert [ref.version for ref in refs] == ["2", None]
     rows.fetchone.return_value = (True,)
     assert store.ready()
     rows.fetchone.return_value = (False,)
@@ -441,8 +492,8 @@ def test_store_writes(connection: MagicMock) -> None:
     store = RelayStore("postgresql://unused")
     rows = connection.execute.return_value
     rows.fetchone.return_value = (7,)
-    assert store.begin("digest", [Ref("item", 12)]) == 7
-    assert connection.execute.call_args.args[1] == (7, "item", 12)
+    assert store.begin("digest", [Ref("item", 12, "v")]) == 7
+    assert connection.execute.call_args.args[1] == (7, "item", 12, "v")
     store.confirm(7, 100)
     assert connection.execute.call_args.args[1] == (100, 7)
     assert store.claim(100, "done", "received")

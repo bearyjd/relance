@@ -146,10 +146,11 @@ GRANTS = (
     # consent, return names and summaries, and can finish, snooze, decide, note and ignore.
     "GRANT USAGE ON SCHEMA core, relay, ingest, crm, knowledge TO relance_relay",
     "GRANT EXECUTE ON FUNCTION ingest.relay_contacts(text), crm.relay_items(bigint, text), "
-    "crm.relay_lock_item(bigint, timestamptz), crm.relay_save_item(bigint, timestamptz), "
+    "crm.relay_lock_item(bigint, timestamptz, text), "
+    "crm.relay_save_item(bigint, timestamptz), "
     "crm.relay_toggle_ignored(uuid), knowledge.relay_add_note(text, text), "
     "knowledge.relay_count_notes(text), "
-    "knowledge.relay_decide_candidate(bigint, text, timestamptz) TO relance_relay",
+    "knowledge.relay_decide_candidate(bigint, text, timestamptz, text) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",

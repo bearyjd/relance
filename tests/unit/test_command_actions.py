@@ -1,6 +1,7 @@
 import re
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -8,13 +9,13 @@ from uuid import UUID
 
 import pytest
 
-from relance.relay.actions import CommandRunner, Refused, clean, resolve, web_origin
-from relance.relay.commands import Command, Verb
+from relance.relay.actions import CommandRunner, Refused, clean, resolve, seen, web_origin
+from relance.relay.commands import Command, Quoted, Verb
 from relance.relay.service import MAX_MESSAGE, TAG
 from relance.relay.store import Ref
 
 NOW = datetime(2027, 2, 3, 10, tzinfo=UTC)
-SHOWN = NOW - timedelta(hours=1)
+SHOWN = "example-version"
 SCOPE = UUID("00000000-0000-4000-8000-000000000003")
 ORIGIN = "https://relance.example"
 
@@ -36,6 +37,7 @@ def item(ref: int, **changes: object) -> dict[str, Any]:
         "created_at": NOW,
         "ignored": False,
         "hidden": False,
+        "version": SHOWN,
         **changes,
     }
 
@@ -47,7 +49,7 @@ def person(name: str, *, exact: bool = True, ignored: bool = False) -> dict[str,
 LOCKED = {
     "status": "open",
     "kind": "ask",
-    "created_at": SHOWN,
+    "created_at": NOW,
     "snoozed_until": None,
     "resolution": None,
     "dismiss_reason": None,
@@ -76,6 +78,8 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Run:
         connect.return_value.__enter__.return_value.execute = execute
         connect.return_value.__exit__.return_value = False
         monkeypatch.setattr("relance.relay.actions.connect", connect)
+        if refs:
+            command = replace(command, quoted=Quoted.RELAY)
         reply = CommandRunner("unused", ORIGIN, clock=lambda: NOW).run(command, refs)
         assert reply.type == "ack" and "\n" not in reply.text
         assert len(TAG + reply.text) <= MAX_MESSAGE
@@ -88,13 +92,13 @@ def test_done_and_snooze_save_what_the_state_machine_planned(run: Run) -> None:
     answers = {"relay_lock_item": [LOCKED], "relay_items": [item(12)]}
     text, refs, calls = run(Command(Verb.DONE, ref=12, written=NOW), answers)
     assert text == "Done: 12 Dana Fictive: Send the example draft"
-    assert refs == (Ref("item", 12),)
-    assert calls[:2] == [("relay_lock_item", (12, NOW)), ("relay_save_item", (12, None))]
+    assert refs == (Ref("item", 12),) and refs[0].version == SHOWN
+    assert calls[:2] == [("relay_lock_item", (12, NOW, None)), ("relay_save_item", (12, None))]
     until = NOW + timedelta(days=1)
     snooze = Command(Verb.SNOOZE, until=until, written=NOW)
     text, _, calls = run(snooze, answers, Ref("item", 12, SHOWN))
     assert text.startswith("Snoozed until 4 Feb 2027, 10:00 UTC: 12")
-    assert calls[:2] == [("relay_lock_item", (12, SHOWN)), ("relay_save_item", (12, until))]
+    assert calls[:2] == [("relay_lock_item", (12, None, SHOWN)), ("relay_save_item", (12, until))]
 
 
 @pytest.mark.parametrize(
@@ -142,12 +146,14 @@ def test_a_refused_item_command_saves_nothing(
 def test_candidate_answers(run: Run, code: str | None, answer: str) -> None:
     text, refs, calls = run(
         Command(Verb.APPROVE, written=NOW),
-        {"relay_decide_candidate": [{"code": code}]},
+        {"relay_decide_candidate": [{"code": code, "version": "8"}]},
         Ref("candidate", 5, SHOWN),
     )
     assert text.startswith(answer)
-    assert calls == [("relay_decide_candidate", (5, "approve", SHOWN))]
-    assert refs == ((Ref("candidate", 5),) if code is None else ())
+    assert calls == [("relay_decide_candidate", (5, "approve", None, SHOWN))]
+    assert [(ref, ref.version) for ref in refs] == (
+        [(Ref("candidate", 5), "8")] if code is None else []
+    )
 
 
 def test_why_says_who_when_and_how_sure_with_a_link(run: Run) -> None:
@@ -211,20 +217,35 @@ def test_contacts_by_name(run: Run) -> None:
         assert run(ignore, rows)[0] == answer
 
 
-def test_a_reference_needs_one_match_and_a_known_time() -> None:
+def test_a_reference_needs_one_match_and_one_way_to_tell_if_it_is_stale() -> None:
     typed = Command(Verb.DONE, ref=12, written=NOW)
+    numbered = replace(typed, quoted=Quoted.RELAY)
+    bare = Command(Verb.DONE, written=NOW, quoted=Quoted.RELAY)
+    lost = Quoted.UNKNOWN
     one, two = Ref("item", 12, SHOWN), Ref("item", 13, SHOWN)
-    assert resolve(typed, "item", ()) == (12, NOW)
-    assert resolve(typed, "item", (one, two)) == (12, SHOWN)
-    bare = Command(Verb.DONE, written=NOW)
-    assert resolve(bare, "item", (one,)) == (12, SHOWN)
-    for refs in ((), (one, two), (Ref("candidate", 12, SHOWN),)):
+    assert seen(typed, "item", ()) == (12, NOW, None)
+    assert seen(numbered, "item", (one, two)) == (12, None, SHOWN)
+    assert seen(bare, "item", (one,)) == (12, None, SHOWN)
+    refused: list[tuple[Command, tuple[Ref, ...]]] = [
+        (Command(Verb.DONE, written=NOW), ()),
+        (bare, ()),
+        (bare, (one, two)),
+        (bare, (Ref("candidate", 12, SHOWN),)),
+        (replace(bare, quoted=lost), ()),
+        # A number does not turn a quote-reply into a typed command.
+        (numbered, ()),
+        (numbered, (two,)),
+        (replace(typed, quoted=lost), ()),
+    ]
+    for command, refs in refused:
         with pytest.raises(Refused):
-            resolve(bare, "item", refs)
-    with pytest.raises(Refused):
-        resolve(typed, "item", (two,))
+            resolve(command, "item", refs)
+    unversioned = (Ref("item", 12),)
+    assert resolve(numbered, "item", unversioned) == Ref("item", 12)
+    with pytest.raises(Refused, match="which version"):
+        seen(numbered, "item", unversioned)
     with pytest.raises(ValueError):
-        resolve(Command(Verb.DONE, ref=12), "item", ())
+        seen(Command(Verb.DONE, ref=12), "item", ())
 
 
 @pytest.mark.parametrize(
@@ -237,6 +258,15 @@ def test_a_reference_needs_one_match_and_a_known_time() -> None:
         ("htt\u200bps://example.com", "[link]"),
         ("\u202ereversed", "reversed"),
         ("Pay 3.50 by 10.30", "Pay 3.50 by 10.30"),
+        ("look...evil.com/x", "[link]"),
+        (".evil.com", "[link]"),
+        ("-evil.com", "[link]"),
+        ("(evil.com:80/x", "([link]"),
+        ("@.evil.com/x", "@[link]"),
+        ("Write to dana@example.com", "Write to dana@example.com"),
+        ("x" * 70 + ".evil.com", "[link]"),
+        ("a." * 12 + "evil.com/x", "[link]"),
+        ("Well...and so on... e.g. this", "Well...and so on... e.g. this"),
     ],
 )
 def test_other_peoples_text_becomes_one_line_without_links(text: str, shown: str) -> None:
@@ -246,7 +276,14 @@ def test_other_peoples_text_becomes_one_line_without_links(text: str, shown: str
 def test_cleaning_is_bounded() -> None:
     assert clean("a" * 100, 10) == "a" * 9 + "…"
     start = time.monotonic()
-    for text in ("a." * 5000, "-a" * 5000, "a-" * 5000 + ".", "a.b-" * 3000):
+    for text in (
+        "a." * 5000,
+        "-a" * 5000,
+        "a-" * 5000 + ".",
+        "a.b-" * 3000,
+        "." * 9999,
+        "a.bc" * 3000,
+    ):
         clean(text, 80)
     assert time.monotonic() - start < 2
 

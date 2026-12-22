@@ -16,7 +16,7 @@ from psycopg.rows import DictRow, dict_row
 
 from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
 
-from .commands import Command, Verb
+from .commands import Command, Quoted, Verb
 from .service import MAX_MESSAGE, TAG, ZONE, Message, utc_now
 from .store import Kind, Ref, connect
 
@@ -28,11 +28,11 @@ MAX_NAME = 60
 MAX_SUMMARY = 120
 MAX_TITLE = 80
 MIN_TERM = 2
-URL = re.compile(
-    r"(?:[a-z][a-z0-9+.-]{0,23}://|www\.)\S+"
-    r"|(?<![\w@.-])\w[\w-]{0,62}(?:\.[\w-]{1,63}){0,8}\.[^\W\d_]{2,63}(?::\d+)?(?:[/?#]\S*)?(?!\w)",
-    re.IGNORECASE,
-)
+URL = re.compile(r"(?:[a-z][a-z0-9+.-]{0,23}://|www\.)\S+", re.IGNORECASE)
+# A whole run of name characters with what follows it, so punctuation in front cannot hide a
+# domain. The part after the @ of an email address stays.
+HOST = re.compile(r"(?<![\w.-])(?<!@(?=\w))([\w.-]++)(?::\d+)?(?:[/?#]\S*)?")
+DOMAIN = re.compile(r"[\w-]\.[^\W\d_]{2,63}(?!\w)")
 REFUSALS = {
     "not_found": "There is no candidate {ref} to review.",
     "deleted": "A source of candidate {ref} was deleted, so it can no longer be changed.",
@@ -54,7 +54,10 @@ def clean(text: str, limit: int) -> str:
         for char in text[:4000]
         if unicodedata.category(char) not in {"Cf", "Cs"}
     )
-    line = " ".join(URL.sub("[link]", flat).split())
+    bare = HOST.sub(
+        lambda found: "[link]" if DOMAIN.search(found[1]) else found[0], URL.sub("[link]", flat)
+    )
+    line = " ".join(bare.split())
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
@@ -72,26 +75,43 @@ def web_origin(value: str) -> str:
     return value
 
 
-def resolve(command: Command, kind: Kind, refs: Sequence[Ref]) -> tuple[int, datetime]:
-    """Return the number a command means, and when the owner last saw what is behind it.
-
-    A quoted message shows its references as they were when it was sent. A typed number
-    stands for the state at the moment the owner wrote it.
-    """
+def resolve(command: Command, kind: Kind, refs: tuple[Ref, ...]) -> Ref:
+    """Return what a command means, with the version its quoted message showed."""
+    if command.quoted == Quoted.NOTHING:
+        if command.ref is None:
+            raise Refused(f"Which {kind}? Add its number.")
+        return Ref(kind, command.ref)
+    if command.quoted == Quoted.UNKNOWN:
+        raise Refused("I cannot tell which message you quoted. Send the command without quoting.")
     if command.ref is None:
         if len(refs) != 1 or refs[0].kind != kind:
             raise Refused(f"That message does not refer to exactly one {kind}. Add its number.")
-        chosen = refs[0]
-    elif refs:
-        named = [ref for ref in refs if ref == Ref(kind, command.ref)]
-        if not named:
-            raise Refused(f"That message does not mention {kind} {command.ref}.")
-        chosen = named[0]
-    else:
-        chosen = Ref(kind, command.ref, command.written)
-    if chosen.shown_at is None:
-        raise ValueError("A command needs the time its reference was seen")
-    return chosen.number, chosen.shown_at
+        return refs[0]
+    named = [ref for ref in refs if ref == Ref(kind, command.ref)]
+    if not named:
+        raise Refused(f"That message does not mention {kind} {command.ref}.")
+    return named[0]
+
+
+def seen(
+    command: Command, kind: Kind, refs: tuple[Ref, ...]
+) -> tuple[int, datetime | None, str | None]:
+    """Return the number to change, with exactly one way to tell whether it is stale.
+
+    A quoted message showed one version. A typed number stands for the state at the moment the
+    owner wrote it.
+    """
+    chosen = resolve(command, kind, refs)
+    if command.quoted == Quoted.NOTHING:
+        if command.written is None:
+            raise ValueError("A typed command needs the time it was written")
+        return chosen.number, command.written, None
+    if chosen.version is None:
+        raise Refused(
+            f"That message does not say which version of {kind} {chosen.number} it showed. "
+            "Send the command without quoting."
+        )
+    return chosen.number, None, chosen.version
 
 
 def label(row: DictRow) -> str:
@@ -110,6 +130,10 @@ def day(moment: datetime) -> str:
     return f"{local.day} {local:%b %Y}"
 
 
+def shown_item(row: DictRow) -> Ref:
+    return Ref("item", row["ref"], row["version"])
+
+
 def one_line(head: str, rows: Sequence[DictRow], show: Callable[[DictRow], str]) -> Message:
     """List as many items as fit. Only those shown can be meant by a quote-reply."""
     text, shown = head, 0
@@ -120,7 +144,7 @@ def one_line(head: str, rows: Sequence[DictRow], show: Callable[[DictRow], str])
         text, shown = text + part, shown + 1
     if shown < len(rows):
         text += f"; and {len(rows) - shown} more"
-    return Message("ack", text, tuple(Ref("item", row["ref"]) for row in rows[:shown]))
+    return Message("ack", text, tuple(shown_item(row) for row in rows[:shown]))
 
 
 class CommandRunner:
@@ -153,7 +177,7 @@ class CommandRunner:
             case Verb.SNOOZE:
                 return self._change_item(connection, command, refs, Action.SNOOZE)
             case Verb.WHY:
-                return self._why(connection, resolve(command, "item", refs)[0])
+                return self._why(connection, resolve(command, "item", refs).number)
             case Verb.APPROVE | Verb.REJECT:
                 return self._decide(connection, command, refs)
             case Verb.OPEN:
@@ -184,14 +208,14 @@ class CommandRunner:
     def _change_item(
         self, connection: Connection, command: Command, refs: tuple[Ref, ...], action: Action
     ) -> Message:
-        ref, seen = resolve(command, "item", refs)
+        ref, written, version = seen(command, "item", refs)
         row = connection.execute(
-            "SELECT * FROM crm.relay_lock_item(%s, %s)", (ref, seen)
+            "SELECT * FROM crm.relay_lock_item(%s, %s, %s)", (ref, written, version)
         ).fetchone()
         if row is None:
             raise Refused(f"There is no item {ref}.")
         if row.pop("changed"):
-            raise Refused(changed("Item", ref, refs))
+            raise Refused(changed("Item", ref, command))
         state = ItemState(**row)
         now = self._clock()
         if action == Action.SNOOZE and (command.until is None or command.until <= now):
@@ -227,23 +251,23 @@ class CommandRunner:
         return Message(
             "ack",
             f"Item {ref}: {kind}, {person(row)}, {when}, {confidence}, {link}",
-            (Ref("item", ref),),
+            (shown_item(row),),
         )
 
     def _decide(self, connection: Connection, command: Command, refs: tuple[Ref, ...]) -> Message:
-        ref, seen = resolve(command, "candidate", refs)
+        ref, written, version = seen(command, "candidate", refs)
         row = connection.execute(
-            "SELECT knowledge.relay_decide_candidate(%s, %s, %s) AS code",
-            (ref, command.verb.value, seen),
+            "SELECT * FROM knowledge.relay_decide_candidate(%s, %s, %s, %s)",
+            (ref, command.verb.value, written, version),
         ).fetchone()
         if row is None:
             raise RuntimeError("The candidate decision returned no result")
         if row["code"] == "changed":
-            raise Refused(changed("Candidate", ref, refs))
+            raise Refused(changed("Candidate", ref, command))
         if row["code"] is not None:
             raise Refused(REFUSALS[row["code"]].format(ref=ref))
         done = "Approved" if command.verb == Verb.APPROVE else "Rejected"
-        return Message("ack", f"{done} candidate {ref}.", (Ref("candidate", ref),))
+        return Message("ack", f"{done} candidate {ref}.", (Ref("candidate", ref, row["version"]),))
 
     def _open(self, connection: Connection) -> Message:
         rows = self._items(connection)
@@ -342,8 +366,8 @@ class CommandRunner:
         return self._origin + path
 
 
-def changed(kind: str, ref: int, refs: Sequence[Ref]) -> str:
-    if refs:
+def changed(kind: str, ref: int, command: Command) -> str:
+    if command.quoted != Quoted.NOTHING:
         return (
             f"{kind} {ref} changed after that message. Check it, then send the command "
             "without quoting."

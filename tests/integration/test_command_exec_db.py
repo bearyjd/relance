@@ -11,8 +11,10 @@ import string
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
@@ -35,7 +37,7 @@ from relance.relay.commands import parse
 from relance.relay.gateway.app import GatewayTokens, create_app
 from relance.relay.gateway.signal import SignalAdapter, SignalConnection, classify
 from relance.relay.service import TAG, ZONE, Message, Relay
-from relance.relay.store import Ref, RelayStore
+from relance.relay.store import Kind, Ref, RelayStore
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "tools" / "fake-signal" / "server.py"
@@ -94,7 +96,6 @@ class World:
         self.scope = self.ingest.enable(self.contact, "direct", "Dana Fictive", knowledge=True)
         self.source = self.receive("Synthetic body text")
         db("UPDATE ingest.contacts SET display_name = 'Dana Fictive'")
-        db("UPDATE ingest.events SET created_at = now() - interval '1 day'")
 
     def receive(self, text: str, contact: str | None = None) -> UUID:
         data = {"timestamp": next(self.stamps), "message": text}
@@ -159,14 +160,51 @@ class World:
         asyncio.run(self._handle(list(frames)))
 
     def highlight(self, *refs: Ref) -> int:
-        """Post a relay message and return the timestamp a quote-reply would name."""
-        asyncio.run(self._handle([], (Message("digest", "Synthetic highlight", refs),)))
+        """Post what is visible now, and return the timestamp a quote-reply would name."""
+        shown = tuple(replace(ref, version=visible_version(ref)) for ref in refs)
+        asyncio.run(self._handle([], (Message("digest", "Synthetic highlight", shown),)))
         [(stamp,)] = db("SELECT sent_ts_ms FROM relay.outbound ORDER BY id DESC LIMIT 1")
         return int(stamp)
 
     def say(self, text: str, quoting: int | None = None, *, ago: float = 0) -> None:
         stamp = int((time.time() - ago) * 1000)
         self.handle(note_to_self(text, stamp, quoting))
+
+
+def visible_version(ref: Ref) -> str | None:
+    query = (
+        "SELECT version FROM crm.relay_items(%s, NULL)"
+        if ref.kind == "item"
+        else "SELECT revision::text FROM knowledge.candidates WHERE ref = %s"
+    )
+    rows = db(query, ref.number)
+    return rows[0][0] if rows else None
+
+
+@contextmanager
+def held_before_commit(change: Callable[[], None]) -> Iterator[Callable[[], None]]:
+    """Start a real ingest write and stop it before its event. Yields what lets it commit."""
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+        holder.execute("SELECT pg_advisory_xact_lock(72, 2)")
+        writing: Future[None] = pool.submit(change)
+        wait_for_blocked("advisory")
+
+        def release() -> None:
+            holder.commit()
+            writing.result(timeout=5)
+
+        try:
+            yield release
+        finally:
+            holder.rollback()
+
+
+def wait_for_blocked(kind: str) -> None:
+    for _ in range(200):
+        if db("SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = %s", kind):
+            return
+        time.sleep(0.02)
+    raise AssertionError("Nothing waited")
 
 
 def note_to_self(text: str, stamp: int, quoting: int | None = None) -> dict[str, Any]:
@@ -402,6 +440,9 @@ def test_ambiguous_references_change_nothing(world: World, sent: list[str]) -> N
         ("approve", mixed, exactly),
         ("approve", single, exactly),
         ("snooze tomorrow", bare, exactly),
+        (f"done {items[0]}", bare, f"That message does not mention item {items[0]}."),
+        (f"approve {candidate}", bare, "That message does not mention candidate"),
+        (f"done {items[0]}", bare + 10_000_000, "I cannot tell which message you quoted."),
         (f"done {items[1]}", single, f"That message does not mention item {items[1]}."),
         (f"approve {candidate}", single, "That message does not mention candidate"),
         ("done 999999", None, "There is no item 999999."),
@@ -536,24 +577,94 @@ def test_simultaneous_commands_act_once(world: World) -> None:
     assert db("SELECT count(*) FROM knowledge.notes") == [(1,)]
 
 
-def test_an_erasure_that_commits_while_a_command_waits_wins(world: World) -> None:
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize("quoted", [False, True])
+@pytest.mark.parametrize("change", ["edit", "erase"])
+def test_a_source_change_that_overlaps_a_command_wins(
+    world: World, sent: list[str], change: str, quoted: bool, waits: bool
+) -> None:
+    """The change starts before the owner looks or types, and commits after."""
     ref = world.item()
-    command = parse(f"done {ref}", now=datetime.now(UTC), zone=ZONE)
-    assert command is not None
-    object.__setattr__(command, "written", datetime.now(UTC))
-    with ThreadPoolExecutor(1) as pool, psycopg.connect(os.environ["DATABASE_URL"]) as writer:
-        writer.execute("SELECT 1 FROM ingest.conversations FOR UPDATE")
-        waiting = pool.submit(world.runner.run, command, ())
-        time.sleep(0.5)
-        assert not waiting.done()
-        writer.execute(
-            "INSERT INTO ingest.events (type, conversation_id, message_id, created_at) "
-            "VALUES ('message.erased', %s, %s, clock_timestamp())",
-            (world.scope, world.source),
-        )
+    before = state()["crm.items"]
+    with held_before_commit(getattr(world, change)) as release, ThreadPoolExecutor(1) as pool:
+        shown = world.highlight(Ref("item", ref)) if quoted else None
+        frame = note_to_self("done" if quoted else f"done {ref}", int(time.time() * 1000), shown)
+        if waits:
+            running = pool.submit(world.handle, frame)
+            wait_for_blocked("transactionid")
+            release()
+            running.result(timeout=5)
+        else:
+            release()
+            world.handle(frame)
+    assert "changed after" in sent[-1]
+    assert state()["crm.items"] == before
+    world.say(f"done {ref}")  # Sent after the change, the command applies.
+    assert sent[-1].startswith(f"{TAG}Done:")
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+@pytest.mark.parametrize("kind", ["item", "candidate"])
+def test_a_row_change_that_overlaps_a_command_wins(
+    world: World, sent: list[str], kind: Kind, quoted: bool
+) -> None:
+    ref = world.item() if kind == "item" else world.candidate()
+    verb = "done" if kind == "item" else "approve"
+    change = (
+        "UPDATE crm.items SET summary = 'UNSEEN TEXT', updated_at = now()"
+        if kind == "item"
+        else "UPDATE knowledge.candidates SET subject = 'UNSEEN TEXT', revision = revision + 1, "
+        "updated_at = clock_timestamp()"
+    )
+    with psycopg.connect(os.environ["DATABASE_URL"]) as writer:
+        writer.execute(change.encode())
+        shown = world.highlight(Ref(kind, ref)) if quoted else None
+        text = verb if quoted else f"{verb} {ref}"
+        frame = note_to_self(text, int(time.time() * 1000), shown)
+        time.sleep(0.05)
         writer.commit()
-        assert "changed after" in waiting.result(timeout=5).text
-    assert db("SELECT status FROM crm.items") == [("open",)]
+    before = state()
+    world.handle(frame)
+    assert "changed after" in sent[-1] and state() == before
+
+
+def test_an_unconfirmed_message_cannot_be_quoted_past_the_stale_check(
+    world: World, sent: list[str]
+) -> None:
+    ref = world.item()
+    shown = world.highlight(Ref("item", ref))
+    db("UPDATE relay.outbound SET sent_ts_ms = NULL")  # As after a gateway timeout.
+    db("UPDATE crm.items SET summary = 'Something else', updated_at = clock_timestamp()")
+    before = state()
+    world.say(f"done {ref}", shown)
+    assert sent[-1].startswith(f"{TAG}I cannot tell which message you quoted.")
+    unversioned = world.highlight(Ref("item", ref))
+    db("UPDATE relay.outbound_refs SET version = NULL")  # As recorded before versions existed.
+    world.say("done", unversioned)
+    assert "which version of item" in sent[-1]
+    assert state() == before
+
+
+def test_an_answer_can_be_quoted_for_the_next_command(world: World, sent: list[str]) -> None:
+    """The answers record the version they show, including the change they report."""
+    ref, candidate = world.item(), world.candidate()
+
+    def last() -> int:
+        [(stamp,)] = db("SELECT sent_ts_ms FROM relay.outbound ORDER BY id DESC LIMIT 1")
+        return int(stamp)
+
+    for text in ("why", "digest", "open", "find example", "who Dana"):
+        world.say(f"why {ref}" if text == "why" else text)
+        assert db("SELECT version FROM relay.outbound_refs ORDER BY outbound_id DESC LIMIT 1") == [
+            (visible_version(Ref("item", ref)),)
+        ]
+    world.say("snooze 3d", last())
+    assert sent[-1].startswith(f"{TAG}Snoozed until")
+    world.say("done", last())
+    assert sent[-1].startswith(f"{TAG}Done:")
+    world.say(f"reject {candidate}")
+    world.say("approve", last())
+    assert sent[-1] == f"{TAG}Candidate {candidate} was already decided."
 
 
 def test_no_adversarial_corpus_message_runs(world: World, sent: list[str]) -> None:
@@ -642,9 +753,9 @@ def test_the_relay_functions_refuse_what_no_command_needs(world: World) -> None:
     for statement, error in [
         (f"SELECT crm.relay_save_item({ref}, now() - interval '1 day')", "22023"),
         ("SELECT crm.relay_save_item(999999, NULL)", "22023"),
-        (f"SELECT crm.relay_lock_item({ref}, NULL)", "22023"),
-        (f"SELECT knowledge.relay_decide_candidate({candidate}, 'edit', now())", "22023"),
-        (f"SELECT knowledge.relay_decide_candidate({candidate}, 'approve', NULL)", "22023"),
+        (f"SELECT crm.relay_lock_item({ref}, NULL, NULL)", "22023"),
+        (f"SELECT knowledge.relay_decide_candidate({candidate}, 'edit', now(), NULL)", "22023"),
+        (f"SELECT knowledge.relay_decide_candidate({candidate}, 'approve', now(), '1')", "22023"),
         ("SELECT knowledge.relay_add_note(' ', 'x')", "22023"),
         (
             "SELECT * FROM knowledge.decide_candidate(gen_random_uuid(), 1, 'undo', 1, NULL, NULL)",
