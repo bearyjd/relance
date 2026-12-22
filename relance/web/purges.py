@@ -296,7 +296,7 @@ class Purges:
                 found.append({**chat, "messages": count})
         return found, incomplete
 
-    def request(self, connection: Connection, kind: str, target: UUID, seen: str) -> None:
+    def record(self, connection: Connection, kind: str, target: UUID, seen: str) -> None:
         try:
             row = connection.execute(
                 "SELECT core.web_request_purge(%s, %s, %s) AS answer", (kind, target, seen)

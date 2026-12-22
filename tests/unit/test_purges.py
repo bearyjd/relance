@@ -237,7 +237,7 @@ def test_missing_targets_and_refused_requests() -> None:
     tables = Tables()
     view = Purges(PROTECTOR)
     connection: Any = tables
-    view.request(connection, "contact", TARGET, SEEN)
+    view.record(connection, "contact", TARGET, SEEN)
     for answer, error in (
         ("gone", PurgeUnavailable),
         ("changed", PurgeChanged),
@@ -245,14 +245,14 @@ def test_missing_targets_and_refused_requests() -> None:
     ):
         tables.answer = answer
         with pytest.raises(error):
-            view.request(connection, "contact", TARGET, SEEN)
+            view.record(connection, "contact", TARGET, SEEN)
     tables.scope = None
     with pytest.raises(PurgeUnavailable):
         tables.page()
     busy = MagicMock()
     busy.execute.side_effect = psycopg.errors.LockNotAvailable
     with pytest.raises(PurgeBusy):
-        view.request(busy, "contact", TARGET, SEEN)
+        view.record(busy, "contact", TARGET, SEEN)
     assert view.running(connection)[0]["requested_at"].startswith("2026-02-03")
 
 

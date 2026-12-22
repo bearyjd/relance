@@ -1090,7 +1090,7 @@ def create_app(
             await asyncio.to_thread(
                 sessions.authorized_write,
                 token,
-                lambda tx: views.request(tx, kind, target, values["seen"]),
+                lambda tx: views.record(tx, kind, target, values["seen"]),
             )
         except PurgeUnavailable:
             raise HTTPException(status_code=404, detail="Nothing here to purge") from None
