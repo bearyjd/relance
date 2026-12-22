@@ -1,6 +1,7 @@
 """Server-rendered owner UI. Network access is limited to the private discovery route."""
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -33,6 +34,22 @@ from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
+from relance.ingest.whatsapp_export import (
+    MAX_BYTES,
+    AmbiguousDateOrder,
+    DateOrder,
+    Export,
+    ExportError,
+    parse_export,
+)
+from relance.ingest.whatsapp_import import (
+    MAX_PARTICIPANTS,
+    ImportRefused,
+    ImportUnavailable,
+    import_export,
+    last_import,
+    participants,
+)
 from relance.knowledge.candidates import Action as KnowledgeAction
 from relance.knowledge.candidates import (
     CandidateNotFound,
@@ -61,11 +78,14 @@ from .labelling import (
     SegmentChanged,
 )
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
+from .uploads import Upload, Uploads, multipart
 
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
 LOGIN_CSRF = "__Host-relance-login"
 MAX_FORM = 8192
+UPLOAD_SECONDS = 300
+DATE_ORDERS: dict[str, DateOrder] = {"dmy": "dmy", "mdy": "mdy"}
 CORRECTIONS: dict[Action, tuple[Feedback, str]] = {
     Action.DONE: ("done", "Completed by the owner"),
     Action.NOT_A_TASK: ("not_a_task", "Not a task"),
@@ -158,6 +178,7 @@ def create_app(
     corrections: CorrectionStore | None = None,
     knowledge_views: KnowledgeViews | None = None,
     candidates: CandidateStore | None = None,
+    protector: FieldProtector | None = None,
     labelling: Labelling | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
@@ -191,6 +212,8 @@ def create_app(
     templates = Jinja2Templates(directory=ROOT / "templates")
     login_lock = asyncio.Lock()
     failures: deque[float] = deque()
+    uploads = Uploads()
+    upload_lock = asyncio.Lock()
 
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts, www_redirect=False)
 
@@ -312,6 +335,7 @@ def create_app(
     @app.post("/logout")
     async def logout(request: Request) -> Response:
         token, _ = await authorized_form(request, set())
+        uploads.clear()
         await asyncio.to_thread(sessions.revoke, token)
         response = RedirectResponse("/login", 303)
         response.delete_cookie(SESSION, secure=True, httponly=True, samesite="lax")
@@ -850,6 +874,9 @@ def create_app(
             title="Settings",
             csrf=sessions.csrf(token),
             configured=[row for row in configured if row["enabled"]],
+            whatsapp_off=[
+                row for row in configured if not row["enabled"] and row["channel"] == "whatsapp"
+            ],
             available=[row for row in available if row["id"] not in enabled],
             discovery_unavailable=unavailable,
         )
@@ -907,6 +934,7 @@ def create_app(
     @app.post("/settings/{conversation}/disable")
     async def disable(request: Request, conversation: UUID) -> Response:
         token, _ = await authorized_form(request, set())
+        uploads.clear()
         if not await asyncio.to_thread(
             sessions.authorized_write,
             token,
@@ -914,6 +942,184 @@ def create_app(
         ):
             raise HTTPException(status_code=404, detail="Conversation unavailable")
         return RedirectResponse("/settings", 303)
+
+    @app.post("/settings/whatsapp")
+    async def create_whatsapp(request: Request) -> Response:
+        token, values = await authorized_form(request, {"title", "kind", "knowledge"})
+        if values["knowledge"] not in {"yes", "no"}:
+            raise HTTPException(status_code=422, detail="Invalid knowledge setting")
+        try:
+            created = await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda transaction: store.create_whatsapp(
+                    cast(ConversationType, values["kind"]),
+                    values["title"],
+                    knowledge=values["knowledge"] == "yes",
+                    transaction=transaction,
+                ),
+            )
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid conversation") from None
+        return RedirectResponse(f"/conversations/{created}/import", 303)
+
+    @app.post("/settings/{conversation}/enable")
+    async def enable_whatsapp(request: Request, conversation: UUID) -> Response:
+        token, values = await authorized_form(request, {"knowledge"})
+        if values["knowledge"] not in {"yes", "no"}:
+            raise HTTPException(status_code=422, detail="Invalid knowledge setting")
+        if not await asyncio.to_thread(
+            sessions.authorized_write,
+            token,
+            lambda transaction: store.enable_whatsapp(
+                conversation, knowledge=values["knowledge"] == "yes", transaction=transaction
+            ),
+        ):
+            raise HTTPException(status_code=404, detail="Conversation unavailable")
+        return RedirectResponse("/settings", 303)
+
+    async def import_scope(conversation: UUID) -> Json:
+        rows = await asyncio.to_thread(store.configured_conversations)
+        for row in rows:
+            if row["id"] == conversation and row["enabled"] and row["channel"] == "whatsapp":
+                return row
+        raise HTTPException(status_code=404, detail="Conversation unavailable")
+
+    async def import_page(
+        request: Request,
+        token: str,
+        scope: Json,
+        *,
+        error: str | None = None,
+        upload: Upload | None = None,
+        order: DateOrder | None = None,
+    ) -> Response:
+        """The upload form, or the questions about a held upload."""
+        parsed: Export | AmbiguousDateOrder | None = None
+        if upload is not None:
+            try:
+                parsed = await asyncio.to_thread(parse_export, upload.data, date_order=order)
+                if isinstance(parsed, Export) and len(participants(parsed)) > MAX_PARTICIPANTS:
+                    raise ExportError("the file has too many participants")
+            except ExportError as refused:
+                uploads.clear()
+                error, upload, parsed = f"Not imported: {refused}.", None, None
+        latest = await asyncio.to_thread(
+            sessions.authorized_read, token, lambda tx: last_import(tx, scope["id"])
+        )
+        return display(
+            request,
+            "import.html",
+            status=422 if error else 200,
+            title=f"Import into {scope['title']}",
+            csrf=sessions.csrf(token),
+            conversation=scope["id"],
+            error=error,
+            upload=upload,
+            question=parsed if isinstance(parsed, AmbiguousDateOrder) else None,
+            export=parsed if isinstance(parsed, Export) else None,
+            names=participants(parsed) if isinstance(parsed, Export) else [],
+            latest=latest,
+        )
+
+    @app.get("/conversations/{conversation}/import")
+    async def import_start(request: Request, conversation: UUID) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        return await import_page(request, token, await import_scope(conversation))
+
+    @app.post("/conversations/{conversation}/import")
+    async def import_upload(request: Request, conversation: UUID) -> Response:
+        token = await session(request)
+        if token is None:
+            raise HTTPException(status_code=401, detail="Sign in first")
+        # Checked before the body is read: nothing from another conversation is accepted.
+        scope = await import_scope(conversation)
+        if upload_lock.locked():
+            raise HTTPException(status_code=429, detail="Another upload is in progress")
+        async with upload_lock:
+            body = bytearray()
+            try:
+                async with asyncio.timeout(UPLOAD_SECONDS):
+                    async for chunk in request.stream():
+                        if len(body) + len(chunk) > MAX_BYTES + MAX_FORM:
+                            raise HTTPException(status_code=413, detail="File too large")
+                        body.extend(chunk)
+            except TimeoutError:
+                raise HTTPException(status_code=408, detail="Upload timed out") from None
+            try:
+                values = await asyncio.to_thread(
+                    multipart,
+                    request.headers.get("content-type", ""),
+                    bytes(body),
+                    {"csrf", "file"},
+                )
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Invalid form") from None
+            if not equivalent(values["csrf"].decode("latin-1"), sessions.csrf(token)):
+                raise HTTPException(status_code=403, detail="Invalid form token")
+            # A long upload can outlast the owner's consent.
+            scope = await import_scope(conversation)
+            upload = uploads.hold(token, conversation, values["file"])
+        return await import_page(request, token, scope, upload=upload)
+
+    async def held_upload(token: str, conversation: UUID, identifier: str) -> tuple[Json, Upload]:
+        scope = await import_scope(conversation)
+        upload = uploads.get(token, conversation, identifier)
+        if upload is None:
+            raise HTTPException(status_code=409, detail="The upload is gone. Choose the file again")
+        return scope, upload
+
+    @app.post("/conversations/{conversation}/import/{identifier}/dates")
+    async def import_dates(request: Request, conversation: UUID, identifier: str) -> Response:
+        token, values = await authorized_form(request, {"order"})
+        order = DATE_ORDERS.get(values["order"])
+        if order is None:
+            raise HTTPException(status_code=422, detail="Invalid date order")
+        scope, upload = await held_upload(token, conversation, identifier)
+        return await import_page(request, token, scope, upload=upload, order=order)
+
+    @app.post("/conversations/{conversation}/import/{identifier}")
+    async def import_commit(request: Request, conversation: UUID, identifier: str) -> Response:
+        token, values = await authorized_form(request, {"order", "owner"})
+        order = DATE_ORDERS.get(values["order"])
+        if order is None or re.fullmatch(r"none|[0-9]{1,4}", values["owner"]) is None:
+            raise HTTPException(status_code=422, detail="Invalid import answers")
+        if protector is None:
+            raise HTTPException(status_code=404, detail="Import unavailable")
+        scope, upload = await held_upload(token, conversation, identifier)
+        # Dropped before the write, so a second click cannot import it again.
+        uploads.clear()
+
+        def store_export() -> None:
+            export = parse_export(upload.data, date_order=order)
+            if not isinstance(export, Export):
+                raise ExportError("the date order is not settled")
+            names = participants(export)
+            if values["owner"] != "none" and int(values["owner"]) >= len(names):
+                raise ImportRefused("Choose one of the participants in the file.")
+            sessions.authorized_write(
+                token,
+                lambda transaction: import_export(
+                    transaction,
+                    protector,
+                    conversation,
+                    export,
+                    digest=hashlib.sha256(upload.data).hexdigest(),
+                    owner=None if values["owner"] == "none" else names[int(values["owner"])],
+                ),
+            )
+
+        try:
+            await asyncio.to_thread(store_export)
+        except ImportUnavailable:
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from None
+        except ImportRefused as refused:
+            return await import_page(request, token, scope, error=f"Not imported. {refused}")
+        except ExportError as refused:
+            return await import_page(request, token, scope, error=f"Not imported: {refused}.")
+        return RedirectResponse(f"/conversations/{conversation}/import", 303)
 
     return app
 
@@ -940,6 +1146,7 @@ def from_env() -> FastAPI:
         corrections=CorrectionStore(database, protector),
         knowledge_views=KnowledgeViews(),
         candidates=CandidateStore(database),
+        protector=protector,
         # Off unless the owner asks for it. The file goes under this checkout's data/eval/.
         labelling=Labelling(database, protector, LabelFile(ROOT.resolve().parents[1]))
         if os.environ.get("RELANCE_LABELLING") == "true"

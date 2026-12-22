@@ -5,8 +5,9 @@
 <ul class="rows">
 {% for row in configured %}
   <li>
-    <div>{{ row.title }}<small>{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small></div>
+    <div>{{ row.title }}<small>{{ 'WhatsApp · ' if row.channel == 'whatsapp' }}{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small></div>
     <div class="enable">
+      {% if row.channel == 'whatsapp' %}<a href="/conversations/{{ row.id }}/import">Import</a>{% endif %}
       <form action="/settings/{{ row.id }}/knowledge" method="post" class="enable">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <label>Knowledge
@@ -43,6 +44,35 @@
         <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
       </label>
       <button aria-label="Enable {{ row.name or 'conversation' }}">Enable</button>
+    </form>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+<h2>WhatsApp exports</h2>
+<p>Create a conversation here, then import its exported chat into it. Enabling it stores the messages and participant names from the files you import.</p>
+<form action="/settings/whatsapp" method="post" class="enable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Name <input name="title" maxlength="200" required></label>
+  <label>Type
+    <select name="kind"><option value="direct">Direct</option><option value="group">Group</option></select>
+  </label>
+  <label>Knowledge
+    <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+  </label>
+  <button>Create and enable</button>
+</form>
+{% if whatsapp_off %}
+<ul class="rows">
+{% for row in whatsapp_off %}
+  <li>
+    <div>{{ row.title }}<small>Disabled</small></div>
+    <form action="/settings/{{ row.id }}/enable" method="post" class="enable">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Knowledge
+        <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+      </label>
+      <button aria-label="Enable {{ row.title }}">Enable</button>
     </form>
   </li>
 {% endfor %}
