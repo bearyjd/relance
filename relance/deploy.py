@@ -137,13 +137,17 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
     "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
     "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
-    # The relay sees its own records only: no message, item, candidate or note.
+    # The relay sees its own records only: no message, item, candidate or note. The two functions
+    # return the names and summaries a highlight may carry.
     "GRANT USAGE ON SCHEMA core, relay TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",
     "GRANT SELECT, INSERT (received_ts_ms, verb, outcome), UPDATE (outcome) "
     "ON relay.commands TO relance_relay",
+    "GRANT SELECT, INSERT, DELETE ON relay.highlights TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz), "
+    "relay.pending_candidates(timestamptz) TO relance_relay",
 )
 
 

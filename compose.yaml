@@ -134,6 +134,7 @@ services:
       RELANCE_GATEWAY_SELF_TOKEN_FILE: /run/relance/gateway-self/value
       RELANCE_GATEWAY_SEND_TOKEN_FILE: /run/relance/gateway-send/value
       RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+      RELANCE_WEB_ORIGIN: ${RELANCE_WEB_ORIGIN:-http://localhost:8000}
     volumes:
       - relay-db:/run/relance/relay-db:ro
       - gateway-self:/run/relance/gateway-self:ro

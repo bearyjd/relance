@@ -20,6 +20,13 @@ class ItemViews:
     def list_rows(self, view: str) -> list[DictRow]:
         if view not in VIEWS:
             raise ValueError("Unknown item view")
+        return self._rows(view, None)
+
+    def find(self, ref: int) -> list[DictRow]:
+        """The numbered item in any state, or nothing if its conversation is not enabled."""
+        return self._rows(None, ref)
+
+    def _rows(self, view: str | None, ref: int | None) -> list[DictRow]:
         with psycopg.connect(
             self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
         ) as connection:
@@ -60,7 +67,8 @@ class ItemViews:
                         ) source
                   ) src ON NOT item.source_redacted AND NOT safety.hidden
                  WHERE conversation.enabled AND (
-                       (%(view)s = 'today' AND item.status = 'open')
+                       item.ref = %(ref)s::bigint
+                    OR (%(view)s = 'today' AND item.status = 'open')
                     OR (%(view)s = 'waiting-on-me'
                         AND item.kind IN ('ask', 'commitment', 'question')
                         AND item.status IN ('open', 'snoozed'))
@@ -73,7 +81,7 @@ class ItemViews:
                           item.score DESC, item.created_at, item.ref
                  LIMIT 101
                 """,
-                {"view": view},
+                {"view": view, "ref": ref},
             ).fetchall()
             revisions = source_revisions(connection, [row["id"] for row in rows])
             for row in rows:

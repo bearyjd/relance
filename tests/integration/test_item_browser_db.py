@@ -54,6 +54,8 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
         assert row["summary"] == "Synthetic item" and row["source_ids"] == [message]
         old_sources = row["source_revision"]
         ref = row["ref"]
+        assert [found["summary"] for found in views.find(ref)] == ["Synthetic item"]
+        assert views.find(2**63 - 1) == []
         assert ingest.messages(conversation, 1, only=uuid4()) == []
         source = ingest.messages(conversation, 1, only=message)
         assert source is not None and source[0]["text"] == "Fixture"
@@ -70,6 +72,7 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
             row for row in views.list_rows("today") if row["conversation_id"] == conversation
         )
         assert row["summary"] == "Source deleted" and row["source_ids"] == []
+        assert [found["summary"] for found in views.find(ref)] == ["Source deleted"]
         assert row["source_revision"] != old_sources
         assert ingest.messages(conversation, 1, only=context) == []
         remaining = ingest.messages(conversation, 1, only=message)
@@ -87,6 +90,7 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
                 "SELECT status FROM crm.items WHERE id = %s", (item,)
             ).fetchone() == {"status": "open"}
         assert ingest.disable(conversation)
+        assert views.find(ref) == []
         assert not [
             row for row in views.list_rows("today") if row["conversation_id"] == conversation
         ]

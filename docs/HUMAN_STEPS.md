@@ -100,6 +100,9 @@ outside that mount. Configure these values locally before the first start.
   a literal value so Compose preserves its dollar signs.
 - `RELANCE_WEB_HOSTS` includes the Tailscale HTTPS hostname. Keep `localhost`
   in the list if you also use the loopback health probe.
+- `RELANCE_WEB_ORIGIN` is the same address as an origin, such as
+  `https://` followed by that hostname, without a trailing slash. Highlights link
+  to it. The default, `http://localhost:8000`, does not open from your phone.
 
 Start with `podman compose -p relance-live -f compose.yaml -f compose.signal.yaml up -d --build`.
 The live gateway checks that the socket returns exactly the configured account

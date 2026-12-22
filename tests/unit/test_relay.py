@@ -21,7 +21,16 @@ from relance.relay.commands import Command, Verb
 from relance.relay.gateway.app import GatewayTokens
 from relance.relay.gateway.app import create_app as create_gateway
 from relance.relay.gateway.signal import SignalAdapter, Stream
-from relance.relay.service import MAX_MESSAGE, TAG, Message, Relay, RelayUnavailable, follow
+from relance.relay.scheduler import Scheduler
+from relance.relay.service import (
+    MAX_MESSAGE,
+    TAG,
+    Message,
+    NotSent,
+    Relay,
+    RelayUnavailable,
+    follow,
+)
 from relance.relay.store import Ref, RelayStore
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
@@ -41,6 +50,7 @@ def make_store() -> MagicMock:
     store = MagicMock(spec=RelayStore)
     store.begin.return_value = 7
     store.claim.return_value = True
+    store.claim_highlight.return_value = None
     store.sent_refs.side_effect = lambda stamp: (Ref("item", 12),) if stamp == SENT else None
     return store
 
@@ -118,6 +128,28 @@ def test_an_unconfirmed_post_is_neither_recorded_as_sent_nor_repeated(
     with pytest.raises(error):
         harness.run(post=Message("digest", "Example"))
     assert len(harness.posted) == 1
+    harness.store.confirm.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx2.ConnectError("synthetic"),
+        httpx2.ConnectTimeout("synthetic"),
+        httpx2.Response(503, headers={"relance-not-sent": "true"}),
+    ],
+)
+def test_a_message_that_never_left_is_told_apart(failure: Exception | httpx2.Response) -> None:
+    harness = Harness()
+
+    def respond() -> httpx2.Response:
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    harness.respond = respond
+    with pytest.raises(NotSent):
+        harness.run(post=Message("digest", "Example"))
     harness.store.confirm.assert_not_called()
 
 
@@ -379,6 +411,7 @@ def test_health_follows_the_database_and_the_follower(
     monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
     monkeypatch.setenv("RELANCE_GATEWAY_ORIGIN", "http://gateway")
     monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", str(OWNER))
+    monkeypatch.setenv("RELANCE_WEB_ORIGIN", "https://relance.example")
     store = make_store()
     stopped = asyncio.Event()
 
@@ -396,6 +429,29 @@ def test_health_follows_the_database_and_the_follower(
         store.ready.return_value = True
         assert client.portal is not None
         client.portal.call(stopped.set)
+        assert client.get("/healthz").status_code == 503
+
+
+def test_health_follows_the_scheduler(monkeypatch: pytest.MonkeyPatch) -> None:
+    store, forever = make_store(), asyncio.Event()
+
+    async def idle(*_: object) -> None:
+        await forever.wait()
+
+    async def ended(_: object) -> None:
+        return None
+
+    monkeypatch.setattr(relay_app, "follow", idle)
+    monkeypatch.setattr(Scheduler, "run", ended)
+    app = relay_app.create_app(
+        store,
+        gateway_origin="http://gateway",
+        self_token="example",  # noqa: S106 - synthetic
+        send_token="example",  # noqa: S106 - synthetic
+        owner=OWNER,
+        origin="https://relance.example",
+    )
+    with TestClient(app) as client:
         assert client.get("/healthz").status_code == 503
 
 

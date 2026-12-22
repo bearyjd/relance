@@ -1,4 +1,7 @@
-"""Process entry point for the relay. Its only route is a health check."""
+"""Process entry point for the relay: the self stream and the highlights scheduler.
+
+Its only route is a health check.
+"""
 
 import asyncio
 import os
@@ -12,35 +15,49 @@ from fastapi import FastAPI, HTTPException
 
 from relance.ingest.pull import stop_follower
 
-from .service import Relay, follow
+from .highlights import Rules, web_origin
+from .scheduler import Scheduler
+from .service import ZONE, Relay, follow
 from .store import RelayStore
 
 
 def create_app(
-    store: RelayStore, *, gateway_origin: str, self_token: str, send_token: str, owner: UUID
+    store: RelayStore,
+    *,
+    gateway_origin: str,
+    self_token: str,
+    send_token: str,
+    owner: UUID,
+    origin: str,
 ) -> FastAPI:
     follower: asyncio.Task[None] | None = None
+    scheduled: asyncio.Task[None] | None = None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal follower
+        nonlocal follower, scheduled
         # The gateway may take three five-second steps to confirm one send.
         async with httpx2.AsyncClient(
             base_url=gateway_origin, timeout=httpx2.Timeout(20.0, connect=5.0), trust_env=False
         ) as client:
             # Commands are recorded but not run until a dispatcher is passed here.
             relay = Relay(store, client, send_token, owner)
+            scheduler = Scheduler(relay, store, Rules(ZONE), origin)
             follower = asyncio.create_task(follow(relay, store, client, self_token))
+            scheduled = asyncio.create_task(scheduler.run())
             try:
                 yield
             finally:
-                await stop_follower(follower)
+                try:
+                    await scheduler.stop(scheduled)
+                finally:
+                    await stop_follower(follower)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.get("/healthz")
     def health() -> dict[str, str]:
-        if follower is None or follower.done() or not store.ready():
+        if any(task is None or task.done() for task in (follower, scheduled)) or not store.ready():
             raise HTTPException(status_code=503, detail="Relay unavailable")
         return {"status": "ok"}
 
@@ -54,4 +71,5 @@ def from_env() -> FastAPI:
         self_token=Path(os.environ["RELANCE_GATEWAY_SELF_TOKEN_FILE"]).read_text().strip(),
         send_token=Path(os.environ["RELANCE_GATEWAY_SEND_TOKEN_FILE"]).read_text().strip(),
         owner=UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]),
+        origin=web_origin(os.environ["RELANCE_WEB_ORIGIN"]),
     )
