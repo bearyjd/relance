@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% macro choose(name, values, blank) %}
+<select name="{{ name }}">
+  {% if blank %}<option value="">{{ blank }}</option>{% endif %}
+  {% for value in values %}<option value="{{ value }}">{{ value }}</option>{% endfor %}
+</select>
+{% endmacro %}
+{% block content %}
+<ol class="messages">
+{% for row in view.messages %}
+  <li class="{{ 'outgoing' if row['from'] == 'me' else 'incoming' }}">
+    <time datetime="{{ row.ts }}">{{ row.mid }} · {{ row['from'] }} · {{ row.sent_at.strftime('%d %b %Y, %H:%M UTC') }}{% if row.quote %} · quotes {{ row.quote }}{% endif %}</time>
+    <p>{{ row.text }}</p>
+  </li>
+{% endfor %}
+</ol>
+<form action="/label/{{ view.conversation.id }}/segment?start={{ view.start }}&amp;end={{ view.end }}" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="digest" value="{{ view.digest }}">
+  <p>Cite messages by ID, such as <code>m1 m3</code>. Leave unused rows without a kind. Saving a segment again replaces its earlier labels.</p>
+  <h2>Items this segment should produce</h2>
+  <p>Only loops directed at you. "who" is the other person involved.</p>
+  {% for row in item_rows %}
+  <fieldset class="label-row">
+    <legend>Item {{ row + 1 }}</legend>
+    <label>Kind {{ choose("item_%d_kind" % row, kinds, "none") }}</label>
+    <label>Who {{ choose("item_%d_who" % row, others, "") }}</label>
+    <label>Sources <input name="item_{{ row }}_src" maxlength="200"></label>
+    <label>Due <input name="item_{{ row }}_due" maxlength="10" placeholder="YYYY-MM-DD"></label>
+  </fieldset>
+  {% endfor %}
+  <h2>Knowledge</h2>
+  {% if not view.conversation.knowledge_enabled %}<p>Knowledge is off for this conversation; leave these rows empty.</p>{% endif %}
+  {% for row in note_rows %}
+  <fieldset class="label-row">
+    <legend>Knowledge {{ row + 1 }}</legend>
+    <label>Kind {{ choose("note_%d_kind" % row, knowledge_kinds, "none") }}</label>
+    <label>Sources <input name="note_{{ row }}_src" maxlength="200"></label>
+  </fieldset>
+  {% endfor %}
+  <h2>Items already open before this segment</h2>
+  <p>Set an outcome and sources only if these messages close the item.</p>
+  {% for row in open_rows %}
+  <fieldset class="label-row">
+    <legend>Open item {{ row + 1 }}</legend>
+    <label>Kind {{ choose("open_%d_kind" % row, kinds, "none") }}</label>
+    <label>Who {{ choose("open_%d_who" % row, others, "") }}</label>
+    <label>Summary <input name="open_{{ row }}_summary" maxlength="160"></label>
+    <label>Outcome {{ choose("open_%d_outcome" % row, outcomes, "still open") }}</label>
+    <label>Sources <input name="open_{{ row }}_src" maxlength="200"></label>
+  </fieldset>
+  {% endfor %}
+  <p><label>Tags <input name="tags" maxlength="300" placeholder="noise adversarial deadline"></label></p>
+  <button>Save labels</button>
+</form>
+{% endblock %}

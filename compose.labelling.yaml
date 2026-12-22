@@ -1,0 +1,7 @@
+# Optional: turns on the labelling page. See docs/HUMAN_STEPS.md before using it.
+services:
+  web:
+    environment:
+      RELANCE_LABELLING: "true"
+    volumes:
+      - ./data/eval:/app/data/eval:Z

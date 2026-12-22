@@ -111,6 +111,53 @@ Run the owner-operated read-only contract check documented in
 The live overlay has not been tested with a linked account.
 [Signal CLI v0.14.11 manual](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
 
+## Label your evaluation set
+
+The labelling page is off by default. It lets you turn stored messages from
+enabled conversations into the eval set described in [EVAL.md](EVAL.md). It
+writes only `data/eval/labelled.jsonl` in this checkout, which git ignores.
+
+For a host-side web process, set `RELANCE_LABELLING=true` and restart it. For
+rootless Podman, create the directory, hand it to the container user, and add the
+overlay to the command you already use to start the stack:
+
+```sh
+mkdir -p data/eval && podman unshare chown -R 10001:10001 data/eval
+podman compose -p relance-live -f compose.yaml -f compose.signal.yaml \
+  -f compose.labelling.yaml up -d
+```
+
+Open `/label`, pick a conversation, mark the first and last message of a segment,
+and fill in what extraction should produce. When you are done, restart without the
+overlay, take the files back with `podman unshare chown -R 0:0 data/eval`, and
+score the set. The overlay has not been tested with rootful Docker.
+
+```sh
+uv run python scripts/eval.py --baseline eval/baseline.json \
+  --corpus data/eval/labelled.jsonl --report data/eval/report.json
+```
+
+The scorer only runs the offline `FakeLLM`. Exit status 1 is expected, because
+the committed thresholds describe the synthetic corpus. Exit status 2 means the
+set was refused. It needs at least one `ask`, one `commitment`, one due date, one
+knowledge label and one resolution before it can be scored.
+
+The file holds real message text in the clear. While the page is turned on, a
+segment is removed within about a minute of one of its messages being deleted,
+edited or erased by retention. While it is off nothing re-checks the file, so
+delete it when you no longer need it, along with any copy you made. Editing message
+text in the file by hand removes that segment at the next check.
+
+Keep one JSON object per line. A line that is not one cannot be traced to its
+messages, so it is never checked or removed, even if it holds text you have since
+deleted. The other lines are still checked, but `/label` answers "Relance storage
+unavailable", saving is refused and the web log repeats "Could not re-check the
+labelled set". Repair or delete the line.
+
+Disabling a conversation does not remove segments you already labelled. Starting
+the page against a different or restored database removes segments it cannot
+match, including any whose stored message can no longer be decrypted.
+
 ## Signal link alerts
 
 Set `RELANCE_NTFY_TOPIC_URL` to your HTTPS topic URL to enable alerts. Each
