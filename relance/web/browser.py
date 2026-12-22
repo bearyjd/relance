@@ -184,6 +184,7 @@ def create_app(
     protector: FieldProtector | None = None,
     labelling: Labelling | None = None,
     merges: Merges | None = None,
+    bridge: bool = False,
     queue: ExtractionQueue | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
@@ -948,6 +949,7 @@ def create_app(
             ],
             available=[row for row in available if row["id"] not in enabled],
             discovery_unavailable=unavailable,
+            bridge_enabled=bridge,
             waiting=waiting,
         )
 
@@ -1048,10 +1050,38 @@ def create_app(
             raise HTTPException(status_code=404, detail="Conversation unavailable")
         return RedirectResponse("/settings", 303)
 
+    @app.post("/settings/bridge")
+    async def enable_bridged(request: Request) -> Response:
+        if not bridge:
+            raise HTTPException(status_code=404, detail="The bridge adapter is off")
+        token, values = await authorized_form(request, {"room", "title", "kind", "knowledge"})
+        if values["knowledge"] not in {"yes", "no"}:
+            raise HTTPException(status_code=422, detail="Invalid knowledge setting")
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda transaction: store.enable_bridged(
+                    values["room"],
+                    cast(ConversationType, values["kind"]),
+                    values["title"],
+                    knowledge=values["knowledge"] == "yes",
+                    transaction=transaction,
+                ),
+            )
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid bridged room") from None
+        return RedirectResponse("/settings", 303)
+
     async def import_scope(conversation: UUID) -> Json:
         rows = await asyncio.to_thread(store.configured_conversations)
         for row in rows:
-            if row["id"] == conversation and row["enabled"] and row["channel"] == "whatsapp":
+            if (
+                row["id"] == conversation
+                and row["enabled"]
+                and row["channel"] == "whatsapp"
+                and not row["external_id"].startswith("!")
+            ):
                 return row
         raise HTTPException(status_code=404, detail="Conversation unavailable")
 
@@ -1218,6 +1248,7 @@ def from_env() -> FastAPI:
         knowledge_views=KnowledgeViews(),
         candidates=CandidateStore(database),
         protector=protector,
+        bridge=os.environ.get("RELANCE_MATRIX_BRIDGE") == "true",
         queue=ExtractionQueue(database),
         # Off unless the owner asks for it. The file goes under this checkout's data/eval/.
         labelling=Labelling(database, protector, LabelFile(ROOT.resolve().parents[1]))

@@ -158,6 +158,10 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
     "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
     "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
+    # Read and written only while the Matrix bridge adapter is on. The cursor row comes from the
+    # migration.
+    "GRANT SELECT, INSERT ON ingest.bridge_events TO relance_ingest",
+    "GRANT SELECT, UPDATE (since) ON ingest.bridge_cursor TO relance_ingest",
     # The worker writes queue state, system transitions and redactions, and cannot create items,
     # candidates or notes. It reads message revisions to drop stale corrections. A body counts
     # only as present or erased there: the worker holds no key to decrypt it. Candidate text is

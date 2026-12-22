@@ -249,6 +249,33 @@ WhatsApp says an account [may be temporarily or permanently banned](https://faq.
 
 **Recommendation:** (a) first; (b) behind a flag, off; not (c). Our adapter only reads Matrix events, as a user whose room power level cannot send. The bridge itself can still send if another Matrix client posts in the room, and it emits receipts, so the homeserver must be private and yours.
 
+**Bridge adapter (untested against the live service).** Off by default: `compose.bridge.yaml` turns
+it on inside `ingest`, which then gets a network out to your homeserver. It is tested only against an
+in-process simulator.
+
+- **Reads only.** `GET` on `/sync`, on a room's `/messages` and on a member's state, and nothing else.
+  A request hook refuses any other method or path before it leaves. No join, read receipt or typing
+  notice is sent, and `/sync` asks to stay offline.
+- **Allowlist.** You enable a room by its room ID in Settings. `/sync` returns every room the account
+  has joined; content of rooms you did not configure is dropped in memory, never stored or logged.
+  Only messages dated after the room was enabled are stored. A disabled room still takes deletions.
+- **Edits and redactions.** `ingest.bridge_events` maps event IDs to messages. An edit replaces the
+  body if its sender wrote the original. A redaction erases the message like a Signal remote delete;
+  redacting an edit erases the whole message. Quoted text in replies is dropped.
+- **Disappearing timers.** The bridge enforces a timer by having its bot redact the event with the
+  reason "Message disappeared". That redaction is ignored, so the message is kept; the same reason
+  from any other sender erases. This relies on mautrix source, not on a live bridge. "Delete for me"
+  reaches Matrix as an ordinary redaction, so for bridged rooms it may erase too.
+- **Gaps.** A room that was too busy for one `/sync` is paged back to the last position. Messages
+  are kept from the newest 10,000 events; beyond that they are lost and a warning is logged, but
+  redactions are still read back to the last position.
+- **Short transactions.** Events are written 50 to a transaction, so a long catch-up does not hold up
+  Signal ingest, and disabling the room stops it between two batches.
+- **Not read:** encrypted rooms, reactions, polls, membership changes. A bridge user is one identity
+  across rooms. Its ID holds a phone number, so only an HMAC of it under a key derived from the field
+  key is stored. The name the bridge gives it is stored as the contact name, and may be a number.
+- **A bridged room takes no export import,** which would store everything twice.
+
 **Import.** You create a WhatsApp conversation in Settings, which enables it, and upload an export
 into it. The upload stays in the web process's memory, for at most 10 minutes, while you confirm the
 date order and say which participant is you. The import holds the conversation row, checks that it is

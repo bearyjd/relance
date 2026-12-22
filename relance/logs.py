@@ -23,6 +23,9 @@ JOBS = frozenset({"collect", "wake_items", "age_out_items", "expire_candidates",
 EVENTS = frozenset(
     {
         "acknowledgement_not_confirmed",
+        "bridge_failed",
+        "bridge_history_cut_short",
+        "bridge_read_failed",
         "command_failed",
         "extraction_dispatch_disabled",
         "gateway_stream_interrupted",
