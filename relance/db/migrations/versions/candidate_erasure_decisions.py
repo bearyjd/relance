@@ -119,6 +119,13 @@ def upgrade() -> None:
             subject_text := COALESCE(subject_text, chosen.subject);
             body_text := COALESCE(body_text, chosen.body);
             IF target = 'approved' THEN
+                -- The candidate's own sources come first, so undoing a matching rejection is
+                -- only suggested when approval could then succeed.
+                problem := knowledge.candidate_source_problem(chosen.id, scope);
+                IF problem IS NOT NULL THEN
+                    RETURN QUERY SELECT NULL::text, NULL::uuid, 'sources', problem;
+                    RETURN;
+                END IF;
                 IF EXISTS (
                     SELECT 1 FROM knowledge.candidates other
                      WHERE other.conversation_id = scope AND other.kind = chosen.kind
@@ -142,11 +149,6 @@ def upgrade() -> None:
                 ) THEN
                     RETURN QUERY SELECT NULL::text, NULL::uuid, 'rejected_match',
                         'Matching text was rejected. Undo that rejection first';
-                    RETURN;
-                END IF;
-                problem := knowledge.candidate_source_problem(chosen.id, scope);
-                IF problem IS NOT NULL THEN
-                    RETURN QUERY SELECT NULL::text, NULL::uuid, 'sources', problem;
                     RETURN;
                 END IF;
             END IF;

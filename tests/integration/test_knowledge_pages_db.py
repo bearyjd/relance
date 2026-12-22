@@ -233,6 +233,15 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
                 with pytest.raises(InvalidDecision, match="rejected") as refused:
                     approve()
                 assert refused.value.code == "rejected_match"
+                with connection.transaction(force_rollback=True):
+                    # The candidate's own edited source is reported before the rejection.
+                    as_owner(
+                        "UPDATE ingest.messages SET edited_at = clock_timestamp() WHERE id = %s",
+                        source,
+                    )
+                    with pytest.raises(InvalidDecision) as refused:
+                        approve()
+                    assert refused.value.code == "sources"
                 # Once the rejection's own source is erased it no longer blocks the match.
                 as_owner(
                     "UPDATE ingest.messages SET body_enc = NULL WHERE id = %s", rejected_source
@@ -254,6 +263,12 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
                     views.render_review(
                         connection, lambda rows, _more: rows, after=(final["created_us"], second)
                     )
+                    == []
+                )
+                # Cursors compare exact integers, so the largest accepted key is just past the end.
+                limit = 2**63 - 1
+                assert (
+                    views.render_review(connection, lambda rows, _: rows, after=(limit, limit))
                     == []
                 )
                 approve()

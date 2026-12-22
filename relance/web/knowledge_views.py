@@ -29,9 +29,9 @@ CANDIDATES = """
       ) citations
      WHERE candidate.conversation_id = ANY(%(scope)s) AND NOT candidate.source_redacted
        AND candidate.status = %(status)s
-       AND (%(after_at)s::bigint IS NULL OR (candidate.created_at, candidate.ref) > (
-            'epoch'::timestamptz + %(after_at)s::bigint * interval '1 microsecond',
-            %(after_key)s::bigint))
+       AND (%(after_at)s::bigint IS NULL OR (
+            (extract(epoch FROM candidate.created_at) * 1000000)::bigint, candidate.ref
+           ) > (%(after_at)s::bigint, %(after_key)s::bigint))
        AND ((candidate.status = 'pending'
              AND candidate.updated_at > clock_timestamp() - interval '30 days')
             OR (candidate.status = 'rejected'
@@ -54,9 +54,9 @@ NOTES = """
       FROM knowledge.notes note
      WHERE NOT note.source_redacted
        AND (note.conversation_id IS NULL OR note.conversation_id = ANY(%(scope)s))
-       AND (%(after_at)s::bigint IS NULL OR (note.created_at, note.id) < (
-            'epoch'::timestamptz + %(after_at)s::bigint * interval '1 microsecond',
-            %(after_key)s::uuid))
+       AND (%(after_at)s::bigint IS NULL OR (
+            (extract(epoch FROM note.created_at) * 1000000)::bigint, note.id
+           ) < (%(after_at)s::bigint, %(after_key)s::uuid))
        AND (note.origin <> 'candidate' OR (
             note.conversation_id = ANY(%(consented)s) AND EXISTS (
                 SELECT 1 FROM knowledge.candidate_source_privacy history
