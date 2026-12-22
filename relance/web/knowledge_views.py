@@ -63,7 +63,13 @@ NOTES = """
 
 
 def _scope(connection: Connection, *, knowledge: bool) -> list[DictRow]:
-    """Lock the visible conversations so consent cannot change until the page is drawn."""
+    """Lock the visible conversations so consent cannot change until the page is drawn.
+
+    Read committed makes each later query see erasures committed before the lock was granted.
+    """
+    isolation = connection.execute("SHOW transaction_isolation").fetchone()
+    if isolation is None or isolation["transaction_isolation"] != "read committed":
+        raise RuntimeError("Knowledge pages require read committed isolation")
     return connection.execute(
         "SELECT id, title, knowledge_enabled FROM ingest.conversations "
         "WHERE enabled AND (knowledge_enabled OR NOT %s) ORDER BY id FOR SHARE",

@@ -73,6 +73,12 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
                             "relance_web", ROLE
                         )
                     )
+            # A broader grant from an earlier deployment is removed by the current grants.
+            connection.execute(f"GRANT UPDATE (status) ON knowledge.candidates TO {ROLE}")
+            connection.execute(f"GRANT INSERT ON knowledge.notes TO {ROLE}")
+            for grant in GRANTS:
+                if "relance_web" in grant and grant.startswith("REVOKE"):
+                    connection.execute(grant.replace("relance_web", ROLE))
             created = connection.execute(
                 "INSERT INTO knowledge.candidates (kind, conversation_id, subject, body, "
                 "confidence, original_subject, original_body) VALUES "
@@ -188,6 +194,10 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
             connection.rollback()
 
         with psycopg.connect(url, row_factory=dict_row) as isolated:
+            isolated.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            with pytest.raises(RuntimeError, match="read committed"):
+                views.render_review(isolated, lambda rows, _overflow: rows)
+            isolated.rollback()
             isolated.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             with pytest.raises(InvalidDecision, match="read committed"):
                 store.decide(scope, 1, Action.APPROVE, expected_revision=1, transaction=isolated)

@@ -118,6 +118,10 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION crm.web_set_vip(uuid, boolean) TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.web_add_contact_note(uuid, uuid, text, text) "
     "TO relance_web",
+    # Decisions and notes are written only by knowledge.decide_candidate. Remove any broader
+    # write grant an earlier deployment may have applied.
+    "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON knowledge.candidates, knowledge.candidate_events, "
+    "knowledge.notes, knowledge.sink_deliveries FROM relance_web",
     "GRANT SELECT ON knowledge.candidates, knowledge.candidate_sources, "
     "knowledge.candidate_dependencies TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.candidate_source_problem(uuid, uuid) TO relance_web",

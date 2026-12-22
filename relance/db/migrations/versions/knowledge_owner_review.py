@@ -58,8 +58,8 @@ def upgrade() -> None:
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
         DECLARE
             chosen record;
-            checked_at timestamptz := clock_timestamp();
-            cutoff timestamptz := clock_timestamp() - interval '30 days';
+            checked_at timestamptz;
+            cutoff timestamptz;
             target text;
             subject_text text;
             body_text text;
@@ -111,6 +111,9 @@ def upgrade() -> None:
                     'No candidate matches this conversation and reference';
                 RETURN;
             END IF;
+            -- Take the clock after both locks, so a wait cannot carry a candidate past its window.
+            checked_at := clock_timestamp();
+            cutoff := checked_at - interval '30 days';
             IF chosen.source_redacted THEN
                 RETURN QUERY SELECT NULL::text, NULL::uuid, 'deleted',
                     'The candidate source has been deleted';
