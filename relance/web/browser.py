@@ -6,8 +6,6 @@ import logging
 import os
 import re
 import secrets
-import time
-from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -59,7 +57,7 @@ from relance.knowledge.candidates import (
     InvalidDecision,
 )
 
-from .auth import LIFETIME, InactiveSession, Sessions
+from .auth import DEVICE_LIFETIME, LIFETIME, InactiveSession, Sessions
 from .contacts import Connection, Contacts, ContactUnavailable
 from .item_views import VIEWS, ItemViews
 from .knowledge_views import KnowledgeViews, candidate_cursor, note_cursor
@@ -85,6 +83,7 @@ from .uploads import Upload, Uploads, multipart
 ROOT = Path(__file__).parent
 SESSION = "__Host-relance-session"
 LOGIN_CSRF = "__Host-relance-login"
+DEVICE = "__Host-relance-device"
 MAX_FORM = 8192
 UPLOAD_SECONDS = 300
 DATE_ORDERS: dict[str, DateOrder] = {"dmy": "dmy", "mdy": "mdy"}
@@ -104,8 +103,6 @@ CANDIDATE_REFUSALS = {
     "deleted": "A source of this candidate was deleted, so it can no longer be changed.",
     "state": "That action is not available for this candidate now.",
 }
-LOGIN_WINDOW = 60
-LOGIN_FAILURES = 5
 RECONCILE_SECONDS = 60
 
 
@@ -213,8 +210,8 @@ def create_app(
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.mount("/assets", StaticFiles(directory=ROOT / "static"), name="assets")
     templates = Jinja2Templates(directory=ROOT / "templates")
-    login_lock = asyncio.Lock()
-    failures: deque[float] = deque()
+    # One password check at a time for each limit, so strangers cannot keep the owner waiting.
+    login_locks = {known: asyncio.Lock() for known in (False, True)}
     uploads = Uploads()
     upload_lock = asyncio.Lock()
 
@@ -308,18 +305,15 @@ def create_app(
         values = await form(request, {"csrf", "password"})
         if not equivalent(values["csrf"], request.cookies.get(LOGIN_CSRF, "")):
             raise HTTPException(status_code=403, detail="Invalid form token")
-        if login_lock.locked():
+        known = equivalent(request.cookies.get(DEVICE, ""), sessions.device_token())
+        if login_locks[known].locked():
             raise HTTPException(status_code=429, detail="Try again shortly")
-        async with login_lock:
-            now = time.monotonic()
-            while failures and failures[0] <= now - LOGIN_WINDOW:
-                failures.popleft()
-            if len(failures) >= LOGIN_FAILURES:
+        async with login_locks[known]:
+            if not await asyncio.to_thread(sessions.take_attempt, known_device=known):
                 raise HTTPException(status_code=429, detail="Try again shortly")
             if not await to_thread.run_sync(sessions.password_matches, values["password"]):
-                failures.append(now)
                 return login_page(request, denied=True)
-            failures.clear()
+            await asyncio.to_thread(sessions.clear_attempts, known_device=known)
             previous = await session(request)
             if previous:
                 await asyncio.to_thread(sessions.revoke, previous)
@@ -330,6 +324,14 @@ def create_app(
             SESSION,
             token,
             max_age=LIFETIME,
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+        response.set_cookie(
+            DEVICE,
+            sessions.device_token(),
+            max_age=DEVICE_LIFETIME,
             secure=True,
             httponly=True,
             samesite="lax",

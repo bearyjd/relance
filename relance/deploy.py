@@ -106,6 +106,8 @@ GRANTS = (
     "GRANT USAGE ON SCHEMA core TO relance_ingest, relance_web",
     "GRANT SELECT ON core.compose_deployment TO relance_ingest, relance_web",
     "GRANT SELECT, INSERT, UPDATE ON core.web_sessions TO relance_web",
+    # The rate limit rows come from the migration, so neither role can add or remove one.
+    "GRANT SELECT, UPDATE (attempts) ON core.login_attempts TO relance_web",
     "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
     "GRANT SELECT ON ingest.messages TO relance_web",
     "GRANT USAGE ON SCHEMA crm TO relance_web",
@@ -195,6 +197,7 @@ GRANTS = (
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",
     "GRANT SELECT, INSERT (received_ts_ms, verb, outcome), UPDATE (outcome) "
     "ON relay.commands TO relance_relay",
+    "GRANT SELECT, UPDATE (attempts, told_at) ON relay.command_rate TO relance_relay",
     "GRANT SELECT, INSERT, DELETE ON relay.highlights TO relance_relay",
     "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz, timestamptz), "
     "relay.pending_candidates(timestamptz) TO relance_relay",

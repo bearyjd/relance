@@ -23,7 +23,7 @@ from relance.json_wire import decode_wire
 
 from .commands import Command, Quoted, parse
 from .gateway.signal import NOT_SENT
-from .store import Ref, RelayStore
+from .store import LIMITED, Ref, RelayStore
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ MAX_MESSAGE = 1800
 MAX_AGE_MS = 24 * 60 * 60 * 1000
 RETRY_INTERVAL = 2.0
 FAILED = "That command failed. Check the web before sending it again."
+TOO_MANY = "Too many commands. Wait a minute, then send it again."
 ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
 
 
@@ -162,7 +163,9 @@ class Relay:
             command.verb.value,
             "expired" if stale else outcome,
         )
-        if not claimed or stale or self._dispatch is None:
+        if claimed == LIMITED:
+            await self._acknowledge(Message("ack", TOO_MANY))
+        if claimed is not True or stale or self._dispatch is None:
             return
         # A phone clock ahead of ours must not vouch for changes made since.
         command = replace(command, written=min(written, now))
@@ -177,10 +180,13 @@ class Relay:
             reply = Message("ack", FAILED)
         await asyncio.to_thread(self._store.finish, message.sent_ts_ms, outcome)
         if reply is not None:
-            try:
-                await self.post(reply)
-            except (httpx2.HTTPError, RelayUnavailable, psycopg.Error, ValueError) as error:
-                logger.warning("An acknowledgement was not confirmed: %s", type(error).__name__)
+            await self._acknowledge(reply)
+
+    async def _acknowledge(self, reply: Message) -> None:
+        try:
+            await self.post(reply)
+        except (httpx2.HTTPError, RelayUnavailable, psycopg.Error, ValueError) as error:
+            logger.warning("An acknowledgement was not confirmed: %s", type(error).__name__)
 
 
 async def deliver(relay: Relay, frame: Json) -> None:
