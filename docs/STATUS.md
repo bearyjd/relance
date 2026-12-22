@@ -37,8 +37,11 @@ conversations' consent locks and runs as the restricted web role.
 - **Knowledge review page follow-ups** from the review of #55: pagination past 100 rejected
   candidates and saved notes, refusing edits while an erased source awaits redaction, and
   separate refusal messages for edited and erased sources.
-- **Eval PR comments (P2-10) already work.** The eval workflow posts the report on each push
-  and fails on a drop below the baseline. It adds a new comment on every push instead of
+- **Eval PR comments (P2-10) already work.** On a pull request from this repository, the eval
+  workflow posts its report as a comment after each push, once the eval job passes and writes a
+  report. Pushes to `main` and pull requests from forks get no comment. The job compares against
+  `eval/baseline.json`, which the guard protects, and `tests/unit/test_eval_baseline.py`
+  checks that the command fails on a regression. Each push adds a new comment instead of
   updating one. Workflow files are gate files, so only the owner can change that.
 
 The superseded branches `feat/p2-correction-examples`, `feat/p2-dedupe-policy` and

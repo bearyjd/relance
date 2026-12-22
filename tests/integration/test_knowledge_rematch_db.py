@@ -1,6 +1,7 @@
 import os
 import secrets
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import psycopg
@@ -66,9 +67,33 @@ def test_exhausted_matching_rolls_back_every_candidate_in_the_batch(
             ),
         ]
         # The second proposal matches a live candidate that keeps aging out, so matching gives up.
-        monkeypatch.setattr(proposals, "_eligible", lambda row, cutoff: False)
+        checks: list[object] = []
+        staged: list[bool] = []
+        stage = proposals._stage
+
+        def observe(connection: proposals.Connection, *args: Any) -> bool:
+            result = stage(connection, *args)
+            staged.append(result)
+            if len(staged) == 1:
+                # The first candidate and its event are written inside the open transaction.
+                assert result
+                assert connection.execute(
+                    "SELECT count(*) AS written FROM knowledge.candidates candidate "
+                    "JOIN knowledge.candidate_events event ON event.candidate_id = candidate.id "
+                    "WHERE candidate.conversation_id = %s AND candidate.subject = 'New'",
+                    (scope,),
+                ).fetchone() == {"written": 1}
+            return result
+
+        def aged_out(row: object, cutoff: object) -> bool:
+            checks.append(row)
+            return False
+
+        monkeypatch.setattr(proposals, "_stage", observe)
+        monkeypatch.setattr(proposals, "_eligible", aged_out)
         with pytest.raises(RuntimeError, match="kept expiring"):
             proposals._commit(url, scope, generation[0], versions, batch)
+        assert staged == [True] and len(checks) == proposals.MATCH_ATTEMPTS
         with psycopg.connect(url) as connection:
             assert connection.execute(
                 "SELECT subject FROM knowledge.candidates WHERE conversation_id = %s",

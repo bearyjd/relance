@@ -201,12 +201,12 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
         for call in connection.execute.call_args_list
     )
     calls = connection.execute.call_args_list
-    assert calls[9].args[1] == (live,)
-    assert all(
-        call.args[1] == (live,)
-        for call in calls[9:]
-        if "UPDATE knowledge.candidates SET revision" in call.args[0]
-    )
+    revisions = [
+        call for call in calls if "UPDATE knowledge.candidates SET revision" in call.args[0]
+    ]
+    events = [call for call in calls if "'refresh'" in call.args[0]]
+    assert [call.args[1] for call in revisions] == [(live,)]
+    assert [call.args[1] for call in events] == [(live,)]
 
     # A rejection that aged out during the wait no longer suppresses the proposal.
     connection.reset_mock()
