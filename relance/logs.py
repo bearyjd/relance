@@ -39,6 +39,7 @@ EVENTS = frozenset(
         "self_message_waiting",
         "self_stream_interrupted",
         "service_started",
+        "signal_owner_unverified",
         "signal_stream_ended",
         "storage_unavailable",
         "unhandled_error",

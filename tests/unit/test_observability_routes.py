@@ -215,3 +215,13 @@ def test_settings_shows_queued_and_failed_segments_of_enabled_conversations() ->
     queue.backlog.return_value = []
     assert "Nothing is queued." in page(queue)
     assert "Waiting for extraction" not in page(None)
+
+
+def test_an_unverified_owner_is_logged_without_the_reason(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    adapter = SignalAdapter(tmp_path / "absent.sock", OWNER)
+    app = gateway_app(adapter, MagicMock(), verify_owner_on_startup=True)
+    with pytest.raises(SignalNotReached), TestClient(app):
+        pass
+    assert "signal_owner_unverified error=SignalNotReached" in caplog.text

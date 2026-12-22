@@ -151,7 +151,7 @@ or for a retry. While `retrying` is above zero, look for `vault_delivery_failed`
 Each service writes one JSON object per line: a fixed event name, and for a failure the error class
 and the line of Relance code that raised it (`at`). Error messages are never written, because they
 can quote a message, a name or a number. To learn why a service did not start, read the code at
-`at`. A record from a library shows as `external_log`, with its logger. PostgreSQL's log keeps only
+`at`. A live gateway that cannot confirm your account logs `signal_owner_unverified`. A record from a library shows as `external_log`, with its logger. PostgreSQL's log keeps only
 fatal errors and its own operating notices, without details or statements. signal-cli writes its own
 logs, which Relance does not filter: treat them as private.
 
@@ -206,7 +206,8 @@ text in the file by hand removes that segment at the next check.
 Keep one JSON object per line. A line that is not one cannot be traced to its
 messages, so it is never checked or removed, even if it holds text you have since
 deleted. The other lines are still checked, but `/label` answers "Relance storage
-unavailable", saving is refused and the web log repeats `label_recheck_failed`. Repair or delete the line.
+unavailable", saving is refused and the web log repeats `label_recheck_failed`. Repair or delete
+the line.
 
 Disabling a conversation does not remove segments you already labelled. Starting
 the page against a different or restored database removes segments it cannot

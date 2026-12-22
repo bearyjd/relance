@@ -136,7 +136,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         if verify_owner_on_startup:
-            await adapter.verify_owner()
+            try:
+                await adapter.verify_owner()
+            except SignalUnavailable as error:
+                # The server reports a failed startup only as text, which is never written.
+                log_event(logger, logging.ERROR, "signal_owner_unverified", error=type(error))
+                raise
         yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
