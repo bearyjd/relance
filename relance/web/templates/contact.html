@@ -9,7 +9,7 @@
 <h2>Conversations</h2>
 <ul class="rows">
   {% for conversation in page.conversations %}
-    <li><a href="/conversations/{{ conversation.id }}">{{ conversation.title }}</a></li>
+    <li><a href="/conversations/{{ conversation.id }}">{{ conversation.channel | channel_tag }}{{ conversation.title }}</a></li>
   {% endfor %}
 </ul>
 {% if page.items %}
@@ -17,8 +17,8 @@
   <ul class="rows">
     {% for item in page.items %}
       <li>
-        <span>{{ item.summary }} <small>{{ item.status | capitalize }}</small></span>
-        <a href="/conversations/{{ item.conversation_id }}">{{ item.title }}</a>
+        <span>{{ item.channel | channel_tag }}{{ item.summary }} <small>{{ item.status | capitalize }}</small></span>
+        <a href="/conversations/{{ item.conversation_id }}">{{ item.channel | channel_tag }}{{ item.title }}</a>
       </li>
     {% endfor %}
   </ul>
@@ -27,7 +27,7 @@
 {% if page.notes %}
   <ul class="messages">
     {% for note in page.notes %}
-      <li><strong>{{ note.subject }}</strong><p>{{ note.body }}</p></li>
+      <li><strong>{{ note.channel | channel_tag }}{{ note.subject }}</strong><p>{{ note.body }}</p></li>
     {% endfor %}
   </ul>
 {% endif %}
@@ -38,7 +38,7 @@
     <select name="conversation" required>
       <option value="" selected disabled>Choose a conversation</option>
       {% for conversation in page.conversations %}
-        <option value="{{ conversation.id }}">{{ conversation.title }}</option>
+        <option value="{{ conversation.id }}">{{ conversation.channel | channel_tag }}{{ conversation.title }}</option>
       {% endfor %}
     </select>
   </label>

@@ -10,13 +10,13 @@
   <ol class="messages">
     {% for row in items %}
       <li>
-        <small><a href="/conversations/{{ row.conversation_id }}">{{ row.title }}</a>
+        <small><a href="/conversations/{{ row.conversation_id }}">{{ row.channel | channel_tag }}{{ row.title }}</a>
           · {{ row.kind | replace('_', ' ') | capitalize }}
           · {{ (row.confidence * 100) | round | int }}% confidence
           {% if row.maybe_done %} · Maybe done{% endif %}
           {% if row.status == "snoozed" %} · Snoozed{% endif %}
         </small>
-        <p>{{ row.summary }}</p>
+        <p>{{ row.channel | channel_tag }}{{ row.summary }}</p>
         {% if contacts_enabled and row.has_contact and not row.source_redacted %}
           <small><a href="/contacts/by-item/{{ row.ref }}">Contact</a></small>
         {% endif %}

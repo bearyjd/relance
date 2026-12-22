@@ -193,7 +193,7 @@ GRANTS = (
     "crm.relay_lock_item(bigint, timestamptz, text), "
     "crm.relay_save_item(bigint, timestamptz), "
     "crm.relay_toggle_ignored(uuid), knowledge.relay_add_note(text, text), "
-    "knowledge.relay_count_notes(text), "
+    "knowledge.relay_count_notes(text), knowledge.relay_candidate_channel(bigint), "
     "knowledge.relay_decide_candidate(bigint, text, timestamptz, text) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",

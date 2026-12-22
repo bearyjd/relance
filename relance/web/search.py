@@ -193,7 +193,7 @@ class SearchStore:
         )
         _remaining(connection, deadline)
         visible = connection.execute(
-            "SELECT id, title FROM ingest.conversations WHERE id = ANY(%s) AND enabled "
+            "SELECT id, title, channel FROM ingest.conversations WHERE id = ANY(%s) AND enabled "
             "ORDER BY id FOR SHARE",
             (scopes,),
         ).fetchall()
@@ -240,7 +240,7 @@ class SearchStore:
         _remaining(connection, deadline)
         items = connection.execute(
             """
-            SELECT i.id, i.ref, i.kind, c.id AS conversation_id, c.title,
+            SELECT i.id, i.ref, i.kind, i.channel, c.id AS conversation_id, c.title,
                    CASE WHEN %(items)s::uuid[] IS NOT NULL THEN i.summary END AS summary
               FROM crm.items i JOIN ingest.conversations c ON c.id = i.conversation_id
              WHERE c.enabled AND NOT i.source_redacted
@@ -262,7 +262,7 @@ class SearchStore:
         _remaining(connection, deadline)
         notes = connection.execute(
             """
-            SELECT n.id, c.id AS conversation_id, c.title,
+            SELECT n.id, c.id AS conversation_id, c.title, c.channel,
                    CASE WHEN %(notes)s::uuid[] IS NOT NULL THEN n.subject END AS subject,
                    CASE WHEN %(notes)s::uuid[] IS NOT NULL THEN n.body END AS body
               FROM knowledge.notes n
