@@ -46,7 +46,7 @@ flowchart LR
   WEB[web] --> DB
   WEB --> ING
   RL --> NTFY[ntfy ping]
-  WK --> SINKS[vault, webhook]
+  DB --> VT[vault: approved notes as Markdown]
 ```
 
 | Process | Holds | Cannot |
@@ -54,8 +54,9 @@ flowchart LR
 | `signal-cli` | account keys | be reached over TCP |
 | `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
 | `ingest` | allowlist, messages, identity | send |
-| `worker` | event collection, source redactions, scheduled transitions; later extraction, sinks and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
+| `worker` | event collection, source redactions, scheduled transitions; later extraction and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
 | `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
+| `vault` | the Markdown vault volume | reach the network beyond Postgres; read a note except to deliver it |
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
 | `web` | UI | reach signal-cli |
 
@@ -340,4 +341,28 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 
 ## Knowledge sinks
 
-Vault: one Markdown file per note under `people/` and `topics/`, filenames from a sanitised slug plus ID. Other people's text is escaped and quoted so it cannot become Obsidian embeds, remote images, HTML or plugin code blocks. Webhook: HTTPS, HMAC-signed, URL from the environment only. Retraction is sent on delete, expiry and purge.
+The vault is the only sink; the owner decided against a webhook. The `vault` service runs one job,
+`deliver_vault`, every 5 seconds on the worker's job runner. It is a separate process because it is
+the only one that mounts the vault volume, and its database role can read a note only through
+`knowledge.claim_vault_delivery`.
+
+- **Files.** One Markdown file per note: `people/` for notes on a contact and `person_fact`
+  candidates, `topics/` for the rest. The name is an ASCII slug of the title plus the note's ID, and
+  the front matter holds only that ID.
+- **Text.** Titles and bodies are treated as other people's text, whoever wrote the note. Every
+  character that Markdown, HTML or a common Obsidian plugin acts on becomes a numeric entity, and
+  the body is a blockquote. Entities are used because some plugins match the raw file, where a
+  backslash hides nothing. Links are therefore plain text.
+- **Consent and erasure.** Each claim locks the conversation, then rechecks it. A note is written
+  only while its conversation is enabled (with knowledge on, for a candidate's note) and no source is
+  erased. Otherwise its delivery stays pending. Turning consent off later leaves written files alone.
+- **Writes.** A file is written beside its target, synced and renamed into place before its delivery
+  is marked done, so a crash repeats the delivery. All paths are opened relative to the vault
+  directory without following symlinks, and a lock on that directory admits one writer.
+- **Removal.** A `retract` searches the whole vault and removes every file that has the note's ID in
+  its name or its `relance_id` line in the first 1 MiB. That covers files you renamed, moved or
+  edited. A copy stripped of both cannot be found. The search runs again if a file could not be read
+  or was moved meanwhile. A removal always wins over a write of the same note, and runs even when
+  `RELANCE_KNOWLEDGE_ENABLED` is `false`.
+- **Retries.** A failed delivery waits 5 seconds, doubling up to an hour, and is never abandoned.
+  Only the error class is recorded. `/healthz` is `degraded` while any delivery is being retried.

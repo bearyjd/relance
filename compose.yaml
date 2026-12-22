@@ -51,6 +51,8 @@ services:
       - ingest-db:/run/relance/ingest-db
       - worker-db:/run/relance/worker-db
       - relay-db:/run/relance/relay-db
+      - vault-db:/run/relance/vault-db
+      - vault:/run/relance/vault
       - signal-socket:/run/relance/socket
 
   migrate:
@@ -66,6 +68,7 @@ services:
       - ingest-db:/run/relance/ingest-db:ro
       - worker-db:/run/relance/worker-db:ro
       - relay-db:/run/relance/relay-db:ro
+      - vault-db:/run/relance/vault-db:ro
     networks: [database]
     depends_on:
       postgres: {condition: service_healthy}
@@ -146,6 +149,22 @@ services:
       migrate: {condition: service_completed_successfully}
       ingest: {condition: service_started}
 
+  # The only mount of the vault besides its first-start setup. No field key and no token.
+  vault:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "vault"]
+    environment:
+      <<: *owner
+      RELANCE_VAULT_DIR: /run/relance/vault
+      RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
+    volumes:
+      - vault-db:/run/relance/vault-db:ro
+      - vault:/run/relance/vault
+    networks: [database]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+
   # No field key: the relay cannot read a message body.
   relay:
     <<: *app
@@ -200,6 +219,8 @@ volumes:
   ingest-db: {}
   worker-db: {}
   relay-db: {}
+  vault-db: {}
+  vault: {}
   field: {}
   gateway-ingest: {}
   gateway-self: {}
