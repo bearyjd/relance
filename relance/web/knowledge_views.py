@@ -1,5 +1,6 @@
 """Knowledge review and saved notes, read under the conversations' consent locks."""
 
+import re
 from collections.abc import Callable
 from typing import TypeVar
 from uuid import UUID
@@ -15,6 +16,7 @@ CANDIDATES = """
     SELECT candidate.ref, candidate.kind, candidate.subject, candidate.body,
            candidate.confidence, candidate.status, candidate.revision,
            candidate.conversation_id, citations.ids AS source_ids,
+           (extract(epoch FROM candidate.created_at) * 1000000)::bigint AS created_us,
            knowledge.candidate_source_problem(candidate.id, candidate.conversation_id)
                IS NULL AS current
       FROM knowledge.candidates candidate
@@ -27,9 +29,9 @@ CANDIDATES = """
       ) citations
      WHERE candidate.conversation_id = ANY(%(scope)s) AND NOT candidate.source_redacted
        AND candidate.status = %(status)s
-       AND (%(after)s::bigint IS NULL OR (candidate.created_at, candidate.ref) > (
-            SELECT cursor.created_at, cursor.ref FROM knowledge.candidates cursor
-             WHERE cursor.ref = %(after)s AND cursor.conversation_id = ANY(%(scope)s)))
+       AND (%(after_at)s::bigint IS NULL OR (candidate.created_at, candidate.ref) > (
+            'epoch'::timestamptz + %(after_at)s::bigint * interval '1 microsecond',
+            %(after_key)s::bigint))
        AND ((candidate.status = 'pending'
              AND candidate.updated_at > clock_timestamp() - interval '30 days')
             OR (candidate.status = 'rejected'
@@ -47,14 +49,14 @@ CANDIDATES = """
 """
 
 NOTES = """
-    SELECT note.id, note.subject, note.body, note.origin, note.conversation_id
+    SELECT note.id, note.subject, note.body, note.origin, note.conversation_id,
+           (extract(epoch FROM note.created_at) * 1000000)::bigint AS created_us
       FROM knowledge.notes note
      WHERE NOT note.source_redacted
        AND (note.conversation_id IS NULL OR note.conversation_id = ANY(%(scope)s))
-       AND (%(after)s::uuid IS NULL OR (note.created_at, note.id) < (
-            SELECT cursor.created_at, cursor.id FROM knowledge.notes cursor
-             WHERE cursor.id = %(after)s
-               AND (cursor.conversation_id IS NULL OR cursor.conversation_id = ANY(%(scope)s))))
+       AND (%(after_at)s::bigint IS NULL OR (note.created_at, note.id) < (
+            'epoch'::timestamptz + %(after_at)s::bigint * interval '1 microsecond',
+            %(after_key)s::uuid))
        AND (note.origin <> 'candidate' OR (
             note.conversation_id = ANY(%(consented)s) AND EXISTS (
                 SELECT 1 FROM knowledge.candidate_source_privacy history
@@ -69,6 +71,35 @@ NOTES = """
      ORDER BY note.created_at DESC, note.id DESC
      LIMIT %(limit)s
 """
+
+
+CandidateCursor = tuple[int, int]
+NoteCursor = tuple[int, UUID]
+_CURSOR = re.compile(r"(0|[1-9][0-9]{0,18})-(.+)")
+_REF = re.compile(r"[1-9][0-9]{0,18}")
+_MAX = 2**63 - 1
+
+
+def candidate_cursor(text: str) -> CandidateCursor:
+    """Parse ``<created microseconds>-<ref>`` from a next-page link.
+
+    The cursor carries the last row's own sort key, so a later page never looks up another row.
+    """
+    match = _CURSOR.fullmatch(text)
+    if match is None or _REF.fullmatch(match[2]) is None:
+        raise ValueError("Invalid page cursor")
+    at, ref = int(match[1]), int(match[2])
+    if at > _MAX or ref > _MAX:
+        raise ValueError("Invalid page cursor")
+    return at, ref
+
+
+def note_cursor(text: str) -> NoteCursor:
+    """Parse ``<created microseconds>-<note id>`` from an older-notes link."""
+    match = _CURSOR.fullmatch(text)
+    if match is None or int(match[1]) > _MAX:
+        raise ValueError("Invalid page cursor")
+    return int(match[1]), UUID(match[2])
 
 
 def _scope(connection: Connection, *, knowledge: bool) -> list[DictRow]:
@@ -93,16 +124,22 @@ class KnowledgeViews:
         draw: Callable[[list[DictRow], bool], T],
         *,
         status: str = "pending",
-        after: int | None = None,
+        after: CandidateCursor | None = None,
     ) -> T:
-        """Draw up to LIMIT candidates in creation order, starting after candidate ``after``."""
+        """Draw up to LIMIT candidates in creation order, starting after the ``after`` key."""
         if status not in ("pending", "rejected"):
             raise ValueError("Unknown candidate list")
         scope = _scope(connection, knowledge=True)
         titles = {row["id"]: row["title"] for row in scope}
         rows = connection.execute(
             CANDIDATES,
-            {"scope": list(titles), "status": status, "after": after, "limit": LIMIT + 1},
+            {
+                "scope": list(titles),
+                "status": status,
+                "after_at": None if after is None else after[0],
+                "after_key": None if after is None else after[1],
+                "limit": LIMIT + 1,
+            },
         ).fetchall()
         for row in rows:
             row["title"] = titles[row["conversation_id"]]
@@ -118,15 +155,21 @@ class KnowledgeViews:
         connection: Connection,
         draw: Callable[[list[DictRow], bool], T],
         *,
-        after: UUID | None = None,
+        after: NoteCursor | None = None,
     ) -> T:
-        """Draw up to LIMIT notes, newest first, starting after note ``after``."""
+        """Draw up to LIMIT notes, newest first, starting after the ``after`` key."""
         scope = _scope(connection, knowledge=False)
         titles = {row["id"]: row["title"] for row in scope}
         consented = [row["id"] for row in scope if row["knowledge_enabled"]]
         rows = connection.execute(
             NOTES,
-            {"scope": list(titles), "consented": consented, "after": after, "limit": LIMIT + 1},
+            {
+                "scope": list(titles),
+                "consented": consented,
+                "after_at": None if after is None else after[0],
+                "after_key": None if after is None else after[1],
+                "limit": LIMIT + 1,
+            },
         ).fetchall()
         for row in rows:
             row["title"] = titles.get(row["conversation_id"])

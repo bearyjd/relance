@@ -202,6 +202,21 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
                     assert refused.value.code == "deleted"
 
             with connection.transaction(force_rollback=True):
+                store.decide(scope, ref, Action.REJECT, expected_revision=1, transaction=connection)
+                as_owner("UPDATE ingest.messages SET body_enc = NULL WHERE id = %s", history)
+                with pytest.raises(InvalidDecision, match="source has been deleted"):
+                    store.decide(
+                        scope, ref, Action.UNDO, expected_revision=2, transaction=connection
+                    )
+                connection.execute("RESET ROLE")
+                assert connection.execute(
+                    "SELECT status, revision, (SELECT count(*) FROM knowledge.candidate_events "
+                    "WHERE candidate_id = %s) AS events FROM knowledge.candidates WHERE id = %s",
+                    (candidate, candidate),
+                ).fetchone() == {"status": "rejected", "revision": 2, "events": 1}
+                connection.execute(f"SET LOCAL ROLE {ROLE}")
+
+            with connection.transaction(force_rollback=True):
                 as_owner(
                     "UPDATE ingest.messages SET edited_at = clock_timestamp() WHERE id = %s",
                     source,
@@ -229,11 +244,18 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
                 _, second = add_candidate("pending", other_source)
                 first_page = views.render_review(connection, lambda rows, more: (rows, more))
                 assert [row["ref"] for row in first_page[0]] == [ref] and first_page[1]
+                last = first_page[0][-1]
                 next_page = views.render_review(
-                    connection, lambda rows, more: (rows, more), after=ref
+                    connection, lambda rows, more: (rows, more), after=(last["created_us"], ref)
                 )
                 assert [row["ref"] for row in next_page[0]] == [second] and not next_page[1]
-                assert views.render_review(connection, lambda rows, _more: rows, after=second) == []
+                final = next_page[0][-1]
+                assert (
+                    views.render_review(
+                        connection, lambda rows, _more: rows, after=(final["created_us"], second)
+                    )
+                    == []
+                )
                 approve()
                 as_owner(
                     "INSERT INTO knowledge.notes (origin, subject, body) "
@@ -242,7 +264,9 @@ def test_browser_role_reviews_candidates_only_through_the_checked_decision() -> 
                 newest, more = views.render_notes(connection, lambda rows, more: (rows, more))
                 assert len(newest) == 1 and more
                 older, more = views.render_notes(
-                    connection, lambda rows, more: (rows, more), after=newest[0]["id"]
+                    connection,
+                    lambda rows, more: (rows, more),
+                    after=(newest[0]["created_us"], newest[0]["id"]),
                 )
                 assert len(older) == 1 and not more
                 assert {newest[0]["subject"], older[0]["subject"]} == {"Fixture", "Manual"}
