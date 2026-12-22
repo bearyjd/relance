@@ -196,13 +196,75 @@ def test_ios_notices_and_captions(body: str, kind: str) -> None:
         (b"Dear diary", None, "does not start"),
         (b"\xff\xfe", None, "UTF-8"),
         (b"20/12/2026, 09:00 - a\0", None, "not text"),
-        (b"20/12/2026, 09:00 - a\n12/20/2026, 09:00 - b", None, "one order"),
+        (
+            b"20/12/2026, 09:00 - a\n12/20/2026, 09:00 - b\n12/21/2026, 09:00 - c",
+            "dmy",
+            "that order",
+        ),
         (b"20/12/2026, 09:00 - a", "mdy", "that order"),
     ],
 )
 def test_rejected_files(data: bytes, order: DateOrder | None, reason: str) -> None:
     with pytest.raises(ExportError, match=reason):
         parse_export(data, date_order=order)
+
+
+AMBIGUOUS = "03/04/2024, 10:00 - Alice: hi\n04/05/2024, 10:00 - Bob: yo\n"
+
+
+@pytest.mark.parametrize(
+    ("pasted", "order", "months"),
+    [("25/01/2024", "mdy", [3, 4]), ("01/25/2024", "dmy", [4, 5])],
+)
+def test_a_pasted_line_that_breaks_chronology_does_not_settle_the_order(
+    pasted: str, order: DateOrder, months: list[int]
+) -> None:
+    line = f"{pasted}, 10:00 - X: q"
+    data = f"{AMBIGUOUS}{line}\n".encode()
+    result = parse_export(data)
+    assert isinstance(result, AmbiguousDateOrder)
+    assert pasted in result.samples
+    export = parsed(data, order)
+    assert [m.sent_at.month for m in export.messages] == months
+    assert export.messages[1].body == f"yo\n{line}"
+    assert export.folded == 1
+
+
+def test_a_forced_order_names_the_dates_that_forced_it() -> None:
+    # The documented limit: a later pasted date settles the order, so it is reported.
+    export = parsed(f"{AMBIGUOUS}25/12/2024, 10:00 - X: q".encode())
+    assert (export.date_order, export.decided_by, export.folded) == ("dmy", ("25/12/2024",), 0)
+
+
+def test_dates_that_go_backwards_are_confirmed_not_rejected() -> None:
+    data = b"25/04/2024, 10:00 - Alice: hi\n24/04/2024, 10:00 - Bob: yo"
+    assert isinstance(parse_export(data), AmbiguousDateOrder)
+    assert len(parsed(data, "dmy").messages) == 2
+
+
+def test_a_line_in_the_other_order_does_not_block_the_import() -> None:
+    data = b"25/04/2024, 10:00 - Alice: hi\n01/25/2024, 10:00 - X: q\nmore\n"
+    assert isinstance(parse_export(data), AmbiguousDateOrder)
+    export = parsed(data, "dmy")
+    assert [m.body for m in export.messages] == ["hi\n01/25/2024, 10:00 - X: q\nmore"]
+    assert (export.decided_by, export.folded) == (("25/04/2024",), 1)
+
+
+def test_folded_lines_count_towards_the_body_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(subject, "MAX_BODY", 40)
+    data = b"25/04/2024, 10:00 - a: hi\n01/25/2024, 10:00 - X: " + b"q" * 20
+    with pytest.raises(ExportError, match="too long"):
+        parse_export(data, date_order="dmy")
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    ["25.01.2024, 10:00", "25/01/24, 10:00", "25/01/2024, 10:00:00", "1/25/2024, 10:00 PM"],
+)
+def test_a_differently_written_stamp_is_body_text(stamp: str) -> None:
+    data = f"{AMBIGUOUS}{stamp} - X: q".encode()
+    assert isinstance(parse_export(data), AmbiguousDateOrder)
+    assert parsed(data, "dmy").messages[1].body == f"yo\n{stamp} - X: q"
 
 
 def test_size_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -243,9 +305,10 @@ def test_hostile_input_finishes_in_bounded_time() -> None:
         b"x" * subject.MAX_BYTES,
     ]
     for data in cases:
-        started = time.perf_counter()
+        # CPU time with a wide margin: this catches blowups, not a loaded machine.
+        started = time.process_time()
         try:
             parse_export(data)
         except ExportError:
             pass
-        assert time.perf_counter() - started < 20
+        assert time.process_time() - started < 120

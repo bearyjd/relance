@@ -11,9 +11,17 @@ The format has no escaping, so some things cannot be told apart:
 - A typed line equal to a media placeholder is reported as media.
 - A system notice containing ": " can read as a message from a sender.
 - An iOS notice under a chat name is only recognised from a short list of phrases.
+
+Date order is settled without asking only when every header fits exactly one order
+and the dates then never go backwards. One body line shaped like a header can still
+settle an otherwise ambiguous file if its date keeps that order, silently misdating
+every message. An importer must show `date_order` and `decided_by` for confirmation.
+A header-shaped line whose stamp is written differently from the first one (date
+separator, year width, seconds, AM/PM) is read as body text.
 """
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Literal
@@ -66,11 +74,13 @@ class Export:
     platform: Platform
     date_order: DateOrder
     messages: tuple[Message, ...]
+    decided_by: tuple[str, ...]  # dates as written that only fit `date_order`
+    folded: int  # header-shaped lines kept as body text: no such date in this order
 
 
 @dataclass(frozen=True)
 class AmbiguousDateOrder:
-    """Both orders fit every date. Ask the owner, then parse again with `date_order`."""
+    """The order is not settled safely. Ask the owner, then parse with `date_order`."""
 
     samples: tuple[str, ...]  # dates exactly as written, for the question
 
@@ -81,6 +91,7 @@ class _Entry:
     clock: time
     dmy: date | None
     mdy: date | None
+    line: str  # the whole header line, for when it turns out to be body text
     lines: list[str]
     length: int
 
@@ -112,11 +123,17 @@ def _entry(platform: Platform, line: str) -> _Entry | None:
     if dmy is None and mdy is None:
         return None
     rest = bare[found.end() :]
-    return _Entry(found, time(hour, minute, second), dmy, mdy, [rest], len(rest))
+    return _Entry(found, time(hour, minute, second), dmy, mdy, line, [rest], len(rest))
+
+
+def _style(entry: _Entry) -> tuple[str, int, bool, bool]:
+    """How the stamp is written. One export writes every header the same way."""
+    stamp = entry.stamp
+    return stamp["sep"], len(stamp["year"]), stamp["sec"] is None, stamp["half"] is None
 
 
 def _entries(lines: list[str]) -> tuple[Platform, list[_Entry]]:
-    """Group lines into messages. The first header decides the platform."""
+    """Group lines into messages. The first header decides the platform and stamp style."""
     start = next((i for i, line in enumerate(lines) if line.strip(MARKS + " \r")), None)
     if start is None:
         raise ExportError("the file has no messages")
@@ -125,7 +142,7 @@ def _entries(lines: list[str]) -> tuple[Platform, list[_Entry]]:
     for line in lines[start:]:
         line = line.removesuffix("\r")
         found = _entry(platform, line)
-        if found is not None:
+        if found is not None and (not entries or _style(found) == _style(entries[0])):
             if len(entries) >= MAX_MESSAGES:
                 raise ExportError("too many messages")
             entries.append(found)
@@ -137,6 +154,53 @@ def _entries(lines: list[str]) -> tuple[Platform, list[_Entry]]:
         if entries[-1].length > MAX_BODY:
             raise ExportError("a message is too long")
     return platform, entries
+
+
+def _on(entry: _Entry, order: DateOrder) -> date | None:
+    return entry.dmy if order == "dmy" else entry.mdy
+
+
+def _in_order(entries: list[_Entry], order: DateOrder) -> bool:
+    """Every header has a date in this order and the dates never go backwards."""
+    previous = date.min
+    for entry in entries:
+        sent_on = _on(entry, order)
+        if sent_on is None or sent_on < previous:
+            return False
+        previous = sent_on
+    return True
+
+
+def _written(entries: Iterable[_Entry]) -> tuple[str, ...]:
+    """Up to three distinct dates, exactly as written."""
+    samples: dict[str, None] = {}
+    for entry in entries:
+        stamp = entry.stamp
+        samples[stamp["sep"].join((stamp["first"], stamp["second"], stamp["year"]))] = None
+        if len(samples) == 3:
+            break
+    return tuple(samples)
+
+
+def _keep(entries: list[_Entry], order: DateOrder) -> list[tuple[_Entry, date]]:
+    """Date each message. A header with no date in this order was body text."""
+    kept: list[tuple[_Entry, date]] = []
+    folded = 0
+    for entry in entries:
+        sent_on = _on(entry, order)
+        if sent_on is not None:
+            kept.append((entry, sent_on))
+            continue
+        folded += 1
+        # Mostly misfits means the wrong order, not a few odd lines in a body.
+        if not kept or 2 * folded > len(entries):
+            raise ExportError("the dates do not fit that order")
+        previous = kept[-1][0]
+        previous.length += len(entry.line) - len(entry.lines[0]) + entry.length + 1
+        if previous.length > MAX_BODY:
+            raise ExportError("a message is too long")
+        previous.lines += [entry.line, *entry.lines[1:]]
+    return kept
 
 
 def _ios_notice(body: str) -> bool:
@@ -208,33 +272,23 @@ def parse_export(
 
     # Split on newlines only: str.splitlines would also break on U+2028 inside a body.
     platform, entries = _entries(text.split("\n"))
-    fits: list[DateOrder] = []
-    if all(entry.dmy is not None for entry in entries):
-        fits.append("dmy")
-    if all(entry.mdy is not None for entry in entries):
-        fits.append("mdy")
-    if not fits:
-        raise ExportError("the dates do not all follow one order")
+    orders: tuple[DateOrder, DateOrder] = ("dmy", "mdy")
+    fits = [o for o in orders if all(_on(entry, o) is not None for entry in entries)]
     if date_order is not None:
-        if date_order not in fits:
-            raise ExportError("the dates do not fit that order")
         order = date_order
-    elif len(fits) == 2 and any(entry.dmy != entry.mdy for entry in entries):
-        samples: dict[str, None] = {}
-        for entry in entries:
-            if entry.dmy != entry.mdy:
-                stamp = entry.stamp
-                sep = stamp["sep"]
-                samples[sep.join((stamp["first"], stamp["second"], stamp["year"]))] = None
-                if len(samples) == 3:
-                    break
-        return AmbiguousDateOrder(tuple(samples))
-    else:
+    elif len(fits) == 2 and all(entry.dmy == entry.mdy for entry in entries):
+        order = "dmy"
+    elif len(fits) == 1 and _in_order(entries, fits[0]):
         order = fits[0]
+    else:
+        return AmbiguousDateOrder(_written(e for e in entries if e.dmy != e.mdy))
 
-    messages = []
-    for entry in entries:
-        sent_on = entry.dmy if order == "dmy" else entry.mdy
-        assert sent_on is not None  # noqa: S101 - `order` is in `fits`
-        messages.append(_message(platform, entry, sent_on))
-    return Export(platform, order, tuple(messages))
+    other: DateOrder = "mdy" if order == "dmy" else "dmy"
+    kept = _keep(entries, order)
+    return Export(
+        platform,
+        order,
+        tuple(_message(platform, entry, sent_on) for entry, sent_on in kept),
+        decided_by=_written(entry for entry, _ in kept if _on(entry, other) is None),
+        folded=len(entries) - len(kept),
+    )
