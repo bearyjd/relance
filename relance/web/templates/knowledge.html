@@ -9,13 +9,13 @@
   <ol class="messages">
     {% for row in candidates %}
       <li>
-        <small><a href="/conversations/{{ row.conversation_id }}">{{ row.title }}</a>
+        <small><a href="/conversations/{{ row.conversation_id }}">{{ row.channel | channel_tag }}{{ row.title }}</a>
           · {{ row.kind | replace('_', ' ') | capitalize }}
           · {{ (row.confidence * 100) | round | int }}% confidence
           {% if row.status == "rejected" %} · Rejected{% endif %}
         </small>
         {% if row.current %}
-        <h2>{{ row.subject }}</h2>
+        <h2>{{ row.channel | channel_tag }}{{ row.subject }}</h2>
         <p>{{ row.body }}</p>
         <nav aria-label="Sources">
           {% for source in row.source_ids[:10] %}

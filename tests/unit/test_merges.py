@@ -142,6 +142,15 @@ def test_only_a_whatsapp_only_contact_is_offered_to_a_visible_signal_contact() -
     assert tables.written == []
 
 
+def test_only_whatsapp_conversations_are_marked() -> None:
+    tables = Tables()
+    tables.add("Sam", "whatsapp")
+    tables.add("Sam", "signal")
+    pair = merges().page(tables).suggestions[0]  # type: ignore[arg-type]
+    assert [title[:5] for _, title, _ in pair.whatsapp.mark.conversations] == ["[WA] "]
+    assert [title[:5] for _, title, _ in pair.signal.mark.conversations] == ["Fixtu"]
+
+
 def test_later_names_cannot_push_an_earlier_suggestion_off_the_page() -> None:
     tables = Tables()
     signal = tables.add("Robin", "signal")

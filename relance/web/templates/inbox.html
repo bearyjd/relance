@@ -3,7 +3,7 @@
 {% if conversations %}
 <ul class="rows">
 {% for row in conversations %}
-  <li><a href="/conversations/{{ row.id }}">{{ row.title }}</a><small>{{ row.type | capitalize }}</small></li>
+  <li><a href="/conversations/{{ row.id }}">{{ row.channel | channel_tag }}{{ row.title }}</a><small>{{ row.type | capitalize }}</small></li>
 {% endfor %}
 </ul>
 {% else %}
