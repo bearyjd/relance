@@ -41,7 +41,7 @@ from relance.knowledge.candidates import (
 from .auth import LIFETIME, InactiveSession, Sessions
 from .contacts import Connection, Contacts, ContactUnavailable
 from .item_views import VIEWS, ItemViews
-from .knowledge_views import KnowledgeViews
+from .knowledge_views import KnowledgeViews, candidate_cursor, note_cursor
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 
 ROOT = Path(__file__).parent
@@ -57,8 +57,11 @@ CANDIDATE_REFUSALS = {
     "changed": "This candidate changed since you opened the page. Reload it.",
     "expired": "This candidate is past its 30-day review window.",
     "rejected_match": "Matching text was rejected. Undo it under Rejected first.",
-    "sources": "A source changed or was deleted. Wait for the next extraction.",
-    "deleted": "A source of this candidate was deleted.",
+    "sources": (
+        "Its sources changed or can no longer be verified. Reject it or wait for the next "
+        "extraction."
+    ),
+    "deleted": "A source of this candidate was deleted, so it can no longer be changed.",
     "state": "That action is not available for this candidate now.",
 }
 LOGIN_WINDOW = 60
@@ -549,13 +552,21 @@ def create_app(
 
     @app.get("/knowledge")
     @app.get("/notes")
-    async def knowledge_page(request: Request, view: str = "pending") -> Response:
+    async def knowledge_page(
+        request: Request, view: str = "pending", after: str | None = None
+    ) -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
         if knowledge_views is None:
             raise HTTPException(status_code=404, detail="Knowledge unavailable")
         if request.url.path == "/notes":
+            older = None
+            if after is not None:
+                try:
+                    older = note_cursor(after)
+                except ValueError:
+                    raise HTTPException(status_code=404, detail="Page unavailable") from None
             return await asyncio.to_thread(
                 sessions.authorized_read,
                 token,
@@ -569,10 +580,17 @@ def create_app(
                         notes=rows,
                         overflow=overflow,
                     ),
+                    after=older,
                 ),
             )
         if view not in ("pending", "rejected"):
             raise HTTPException(status_code=404, detail="Knowledge view unavailable")
+        following = None
+        if after is not None:
+            try:
+                following = candidate_cursor(after)
+            except ValueError:
+                raise HTTPException(status_code=404, detail="Page unavailable") from None
         return await asyncio.to_thread(
             sessions.authorized_read,
             token,
@@ -588,6 +606,7 @@ def create_app(
                     current_view=view,
                 ),
                 status=view,
+                after=following,
             ),
         )
 

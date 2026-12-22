@@ -44,7 +44,10 @@ stateDiagram-v2
   active rejections and sources, then writes the candidate, its event, the note and the
   delivery together. The browser role has no direct write access to any of these. A
   dependency row without a recorded revision is history kept for erasure after a refresh; it
-  blocks approval only if its message was erased. Approval checks the candidate
+  blocks approval only if its message was erased. While any linked message is erased and the
+  redaction is pending, every decision is refused, including reject and edit (code `deleted`).
+  An edited source refuses only approval, with code `sources`. A rejection whose own source
+  was erased no longer blocks approval of matching text. Approval checks the candidate
   revision the owner saw and the exact revisions of its linked messages. The transaction holds
   the conversation row through this check and the write. Ingest mutations take the same row
   exclusively, including remote erasures and edits. Future retention and purge writers must use

@@ -50,7 +50,7 @@
       </li>
     {% endfor %}
   </ol>
-  {% if overflow %}<p>Showing the first 100 candidates.</p>{% endif %}
+  {% if overflow %}<p><a href="/knowledge?view={{ current_view }}&amp;after={{ candidates[-1].created_us }}-{{ candidates[-1].ref }}">Next page</a></p>{% endif %}
 {% else %}
   <p>{% if current_view == "rejected" %}No rejected candidates in the last 30 days.{% else %}No candidates to review.{% endif %}</p>
 {% endif %}

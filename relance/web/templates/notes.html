@@ -11,7 +11,7 @@
       </li>
     {% endfor %}
   </ol>
-  {% if overflow %}<p>Showing the 100 most recent notes.</p>{% endif %}
+  {% if overflow %}<p><a href="/notes?after={{ notes[-1].created_us }}-{{ notes[-1].id }}">Older notes</a></p>{% endif %}
 {% else %}
   <p>No saved notes.</p>
 {% endif %}
