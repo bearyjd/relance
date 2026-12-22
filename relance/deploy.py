@@ -151,7 +151,7 @@ GRANTS = (
     "GRANT SELECT, INSERT (received_ts_ms, verb, outcome), UPDATE (outcome) "
     "ON relay.commands TO relance_relay",
     "GRANT SELECT, INSERT, DELETE ON relay.highlights TO relance_relay",
-    "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz), "
+    "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz, timestamptz), "
     "relay.pending_candidates(timestamptz) TO relance_relay",
 )
 

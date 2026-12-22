@@ -68,7 +68,8 @@ class ItemViews:
                   ) src ON NOT item.source_redacted AND NOT safety.hidden
                  WHERE conversation.enabled AND (
                        item.ref = %(ref)s::bigint
-                    OR (%(view)s = 'today' AND item.status = 'open')
+                    OR (%(view)s = 'today' AND (item.status = 'open'
+                        OR (item.status = 'snoozed' AND item.snoozed_until <= now())))
                     OR (%(view)s = 'waiting-on-me'
                         AND item.kind IN ('ask', 'commitment', 'question')
                         AND item.status IN ('open', 'snoozed'))

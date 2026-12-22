@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0016"
-down_revision = "0015"
+revision = "0017"
+down_revision = "0016"
 
 
 def upgrade() -> None:
@@ -23,22 +23,26 @@ def upgrade() -> None:
     op.execute("CREATE INDEX highlights_outbound ON relay.highlights (outbound_id)")
     # The relay may not read items, candidates or messages. These two functions run as their
     # owner and return the few fields a highlight may carry, for enabled conversations only.
+    # A snooze that has run out counts as open from that moment, whether or not the row was woken.
     op.execute("""
-        CREATE FUNCTION relay.open_items(since timestamptz)
+        CREATE FUNCTION relay.open_items(since timestamptz, as_of timestamptz)
         RETURNS TABLE (ref bigint, kind text, channel text, name text, summary text,
                        due_at timestamptz, vip boolean, created_at timestamptz,
                        updated_at timestamptz)
         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
             SELECT item.ref, item.kind, item.channel,
                    COALESCE(contact.display_name, conversation.title), item.summary, item.due_at,
-                   COALESCE(pref.vip, false), item.created_at, item.updated_at
+                   COALESCE(pref.vip, false), item.created_at,
+                   GREATEST(item.updated_at, item.snoozed_until)
               FROM crm.items item
               JOIN ingest.conversations conversation
                 ON conversation.id = item.conversation_id AND conversation.enabled
               LEFT JOIN ingest.identities identity ON identity.id = item.identity_id
               LEFT JOIN ingest.contacts contact ON contact.id = identity.contact_id
               LEFT JOIN crm.contact_prefs pref ON pref.contact_id = contact.id
-             WHERE item.status = 'open' AND item.kind <> 'fyi' AND NOT item.source_redacted
+             WHERE (item.status = 'open'
+                    OR (item.status = 'snoozed' AND item.snoozed_until <= as_of))
+               AND item.kind <> 'fyi' AND NOT item.source_redacted
                AND item.created_at >= since AND pref.ignored IS NOT TRUE
                AND NOT EXISTS (
                    SELECT 1 FROM crm.item_source_privacy link
@@ -50,7 +54,7 @@ def upgrade() -> None:
              ORDER BY item.created_at, item.ref
         $$
     """)
-    op.execute("REVOKE ALL ON FUNCTION relay.open_items(timestamptz) FROM PUBLIC")
+    op.execute("REVOKE ALL ON FUNCTION relay.open_items(timestamptz, timestamptz) FROM PUBLIC")
     op.execute("""
         CREATE FUNCTION relay.pending_candidates(as_of timestamptz)
         RETURNS TABLE (ref bigint, name text, subject text)
@@ -85,4 +89,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0016 needs a forward fix to preserve which highlights were sent")
+    raise RuntimeError("Revision 0017 needs a forward fix to preserve which highlights were sent")

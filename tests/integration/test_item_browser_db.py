@@ -104,6 +104,32 @@ def test_item_views_hide_disabled_and_remotely_erased_sources() -> None:
             connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (conversation,))
 
 
+def test_today_shows_a_snoozed_item_again_from_its_wake_time() -> None:
+    url = os.environ["DATABASE_URL"]
+    migrate(url)
+    ingest = IngestStore(
+        url,
+        FieldProtector(secrets.token_bytes(32)),
+        UUID("00000000-0000-4000-8000-000000000001"),
+    )
+    scope = ingest.enable(str(uuid4()), "direct", "Synthetic snoozes")
+    try:
+        with psycopg.connect(url) as connection:
+            for summary, wait in (("Awake", "-1 minute"), ("Asleep", "1 hour")):
+                connection.execute(
+                    "INSERT INTO crm.items (kind, channel, conversation_id, summary, confidence, "
+                    "status, snoozed_until) VALUES ('ask', 'signal', %s, %s, 0.9, 'snoozed', "
+                    "now() + %s::interval)",
+                    (scope, summary, wait),
+                )
+        rows = ItemViews(url).list_rows("today")
+        assert [r["summary"] for r in rows if r["conversation_id"] == scope] == ["Awake"]
+    finally:
+        with psycopg.connect(url) as connection:
+            connection.execute("DELETE FROM crm.items WHERE conversation_id = %s", (scope,))
+            connection.execute("DELETE FROM ingest.conversations WHERE id = %s", (scope,))
+
+
 def test_browser_role_can_close_items_without_mutating_ingest_sources() -> None:
     url = os.environ["DATABASE_URL"]
     migrate(url)

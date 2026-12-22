@@ -177,7 +177,9 @@ class RelayStore:
             ):
                 draft = compose(
                     Snapshot(
-                        tuple(items.execute("SELECT * FROM relay.open_items(%s)", (since,))),
+                        tuple(
+                            items.execute("SELECT * FROM relay.open_items(%s, %s)", (since, now))
+                        ),
                         tuple(
                             candidates.execute("SELECT * FROM relay.pending_candidates(%s)", (now,))
                         ),

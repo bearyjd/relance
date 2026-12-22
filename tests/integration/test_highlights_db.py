@@ -424,6 +424,26 @@ def test_clock_changes_neither_repeat_nor_skip_a_digest(
     assert all(not world.rules.quiet(moment) for moment, _ in world.sent)
 
 
+def test_a_snoozed_item_is_silent_until_its_wake_time_and_then_open_again(world: World) -> None:
+    ref = world.item(at(-24, day=-9), "Snoozed example", due_at=at(18, day=1))
+    world.execute(
+        "UPDATE crm.items SET status = 'snoozed', snoozed_until = %s, updated_at = %s "
+        "WHERE ref = %s",
+        at(8, day=1),
+        at(-1),
+        ref,
+    )
+    world.run(at(8, day=1))  # Two digest times pass while it sleeps.
+    assert world.sent == []
+    world.run(at(0, day=10), 30 * MINUTE)
+    # That day's digest was settled as empty before the wake time, so the next day's is first.
+    assert world.named("Digest:") == [at(7, 30, day) for day in range(2, 10)]
+    assert world.named("Weekly review:") == [at(18, day=4)]
+    # Quiet time counts from the wake, not from the change before it.
+    assert world.named("Quiet for") == [at(12, day=8)]
+    assert all("Snoozed example" in text for _, text in world.sent)
+
+
 def test_erased_disabled_ignored_and_closed_sources_are_left_out(world: World) -> None:
     source, stamp = world.message(at(-2))
     kept, erased, closed = (world.item(at(-1), name) for name in ("Kept", "Erased", "Closed"))
@@ -448,7 +468,9 @@ def test_erased_disabled_ignored_and_closed_sources_are_left_out(world: World) -
 
     def visible() -> tuple[list[int], list[int]]:
         with psycopg.connect(world.relay) as connection:
-            items = connection.execute("SELECT ref FROM relay.open_items('-infinity')").fetchall()
+            items = connection.execute(
+                "SELECT ref FROM relay.open_items('-infinity', %s)", (at(0),)
+            ).fetchall()
             notes = connection.execute(
                 "SELECT ref FROM relay.pending_candidates(%s)", (at(0),)
             ).fetchall()
