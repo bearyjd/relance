@@ -39,6 +39,12 @@ def loopback(host: str) -> bool:
         return False
 
 
+def refuse_remote(body: dict[str, object]) -> None:
+    """Ollama names the upstream of a model served from elsewhere, under any model name."""
+    if body.get("remote_host") or body.get("remote_model"):
+        raise InvalidProviderProtocol("The model declared local is served remotely")
+
+
 def ollama_content(body: dict[str, object]) -> str:
     message = body.get("message")
     if body.get("done") is not True or not isinstance(message, dict):
@@ -72,6 +78,8 @@ def openai_content(body: dict[str, object]) -> str:
 
 class HTTPProvider:
     """One bounded, non-streaming completion per extraction.
+
+    A local Ollama model is first looked up, so that no text is sent to a remote one.
 
     Requests are redacted unless the operator declares the model local. A loopback address
     alone proves nothing: the server there may forward to a remote model.
@@ -112,7 +120,7 @@ class HTTPProvider:
         if key_file is not None:
             headers["Authorization"] = f"Bearer {read_key(key_file)}"
         self._kind = kind
-        self._url = str(url).rstrip("/") + "/" + PATHS[kind]
+        self._base = str(url).rstrip("/") + "/"
         self._model = model
         self._local = local
         self._timeout = timeout
@@ -138,7 +146,16 @@ class HTTPProvider:
         payload = json.dumps(sent, ensure_ascii=True, allow_nan=False)
         if len(payload) > MAX_INPUT:
             raise ValueError("Extraction input exceeded its size limit")
-        body = await self._post(self._body(payload))
+        # One deadline covers every request of this extraction.
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        if self._local and self._kind == "ollama":
+            shown = await self._post("api/show", {"model": self._model}, deadline)
+            if not isinstance(shown.get("details"), dict):
+                raise InvalidProviderProtocol("Unexpected Ollama model description")
+            refuse_remote(shown)
+        body = await self._post(PATHS[self._kind], self._body(payload), deadline)
+        if self._local:
+            refuse_remote(body)
         content = ollama_content(body) if self._kind == "ollama" else openai_content(body)
         return restore_output(output_json(content), sent, redactions, crm_enabled=crm_enabled)
 
@@ -166,12 +183,12 @@ class HTTPProvider:
             }
         return body
 
-    async def _post(self, body: dict[str, object]) -> dict[str, object]:
+    async def _post(self, path: str, body: dict[str, object], deadline: float) -> dict[str, object]:
         """Errors carry fixed text only, never request or response content."""
         try:
             async with (
-                asyncio.timeout(self._timeout),
-                self._client.stream("POST", self._url, json=body) as response,
+                asyncio.timeout_at(deadline),
+                self._client.stream("POST", self._base + path, json=body) as response,
             ):
                 if response.status_code in BUSY:
                     raise ProviderUnavailable("The LLM endpoint is busy or over its limit")

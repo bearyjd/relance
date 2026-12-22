@@ -75,6 +75,19 @@ def reply(body: object, status: int = 200) -> Handler:
     return lambda _request: httpx2.Response(status, content=json.dumps(body).encode())
 
 
+SHOWN = {"details": {"format": "gguf"}}
+UPSTREAM = {"remote_model": "fixture:120b", "remote_host": "https://cloud.example.test:443"}
+
+
+def local_reply(sent: list[httpx2.Request], kind: Kind, **show: object) -> Handler:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        body = {**SHOWN, **show} if request.url.path.endswith("/api/show") else recorded(kind)
+        return httpx2.Response(200, content=json.dumps(body).encode())
+
+    return handler
+
+
 def run(subject: HTTPProvider, request: ExtractionInput | None = None) -> Any:
     return asyncio.run(subject.extract(request or extraction_request()))
 
@@ -102,21 +115,54 @@ def test_recorded_response_is_redacted_outbound_and_restored(kind: Kind, path: s
     assert ("response_format" in body) == (kind == "openai_compatible")
 
 
-@pytest.mark.parametrize("kind", KINDS)
-def test_declared_local_model_receives_the_text(kind: Kind) -> None:
-    sent: list[bytes] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        sent.append(request.content)
-        return httpx2.Response(200, content=json.dumps(recorded(kind)).encode())
-
-    subject = provider(kind, handler, url="http://127.0.0.1:11434", local=True)
+@pytest.mark.parametrize(
+    ("kind", "paths"),
+    [("ollama", ["/api/show", "/api/chat"]), ("openai_compatible", ["/chat/completions"])],
+)
+def test_declared_local_model_receives_the_text(kind: Kind, paths: list[str]) -> None:
+    sent: list[httpx2.Request] = []
+    subject = provider(kind, local_reply(sent, kind), url="http://127.0.0.1:11434", local=True)
     request = extraction_request()
     request["crm_enabled"] = False
     result = run(subject, request)
     assert result["items"] == []
-    assert IDENTIFIER.encode() in sent[0] and b"crm_enabled" not in sent[0]
+    assert [one.url.path for one in sent] == paths
+    assert IDENTIFIER.encode() in sent[-1].content and b"crm_enabled" not in sent[-1].content
     asyncio.run(subject.aclose())
+
+
+@pytest.mark.parametrize("field", UPSTREAM)
+def test_local_ollama_alias_of_a_remote_model_is_sent_no_text(field: str) -> None:
+    sent: list[httpx2.Request] = []
+    handler = local_reply(sent, "ollama", **{field: UPSTREAM[field]})
+    subject = provider("ollama", handler, url="http://127.0.0.1:11434", local=True)
+    with pytest.raises(InvalidProviderProtocol, match="served remotely") as caught:
+        run(subject)
+    assert [json.loads(one.content) for one in sent] == [{"model": "fixture-model"}]
+    assert_private(caught.value)
+
+
+def test_an_unrecognised_model_description_is_sent_no_text() -> None:
+    sent: list[httpx2.Request] = []
+    handler = local_reply(sent, "ollama", details=None)
+    subject = provider("ollama", handler, url="http://127.0.0.1:11434", local=True)
+    with pytest.raises(InvalidProviderProtocol, match="model description"):
+        run(subject)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("field", UPSTREAM)
+@pytest.mark.parametrize("kind", KINDS)
+def test_local_reply_from_a_remote_model_is_rejected(kind: Kind, field: str) -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        show = request.url.path.endswith("/api/show")
+        body = SHOWN if show else {**recorded(kind), field: UPSTREAM[field]}
+        return httpx2.Response(200, content=json.dumps(body).encode())
+
+    subject = provider(kind, handler, url="http://127.0.0.1:11434", local=True)
+    with pytest.raises(InvalidProviderProtocol, match="served remotely") as caught:
+        run(subject)
+    assert_private(caught.value)
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:11434", "http://localhost:8000", "http://[::1]"])
@@ -249,7 +295,6 @@ ECHO = f"echoed-reply {PRIVATE} {IDENTIFIER}".encode()
             InvalidProviderProtocol,
         ),
         (raw(ECHO, headers={"content-encoding": "gzip"}), InvalidProviderProtocol),
-        (raw(b" " * (MAX_OUTPUT + 1)), InvalidProviderProtocol),
         (raw(ECHO), InvalidProviderProtocol),
         (raw(b"[]"), InvalidProviderProtocol),
         (raw(b"{}"), InvalidProviderProtocol),
@@ -262,6 +307,33 @@ def test_transport_failures_carry_no_content(
         run(provider(kind, handler))
     assert type(caught.value) is expected
     assert_private(caught.value)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_response_size_is_bounded(kind: Kind) -> None:
+    """Trailing space keeps the body a valid reply, so only the size limit can refuse it."""
+    body = json.dumps(recorded(kind)).encode()
+    assert run(provider(kind, raw(body.ljust(MAX_OUTPUT))))["items"]
+    with pytest.raises(InvalidProviderProtocol, match="size limit"):
+        run(provider(kind, raw(body.ljust(MAX_OUTPUT + 1))))
+
+
+def test_the_model_lookup_and_completion_share_one_deadline() -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        await asyncio.sleep(0.3)
+        show = request.url.path.endswith("/api/show")
+        return httpx2.Response(200, content=json.dumps(SHOWN if show else {}).encode())
+
+    subject = HTTPProvider(
+        "ollama",
+        "http://127.0.0.1:11434",
+        "fixture-model",
+        local=True,
+        timeout=0.5,
+        transport=httpx2.MockTransport(handler),
+    )
+    with pytest.raises(ProviderInterrupted):
+        run(subject)
 
 
 def test_redirects_are_not_followed() -> None:
