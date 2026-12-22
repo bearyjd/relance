@@ -59,6 +59,8 @@ stateDiagram-v2
 - A pending candidate older than 30 days cannot be approved or edited. Candidates created before
   source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
+- The vault service rechecks consent and sources before each `upsert` and holds it as pending while
+  either check fails. A `retract` always runs and wins over an `upsert` of the same note.
 - Retention ageing out a body does **not** retract: the sender did not ask for that.
 - `rejected` text is kept 30 days so it is not proposed again.
 - Manual notes (`note <text>`, web) skip the candidate machine.

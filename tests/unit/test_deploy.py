@@ -23,10 +23,12 @@ def test_initialize_persists_separate_secrets(
     monkeypatch.delenv("RELANCE_WEB_PASSWORD_HASH", raising=False)
     for folder in (
         "socket",
+        "vault",
         "web-db",
         "ingest-db",
         "worker-db",
         "relay-db",
+        "vault-db",
         "gateway-ingest",
         "gateway-self",
         "gateway-send",
@@ -37,7 +39,7 @@ def test_initialize_persists_separate_secrets(
         (tmp_path / folder).mkdir()
     deploy.initialize()
     initial = {file.parent.name: file.read_bytes() for file in tmp_path.glob("*/value")}
-    assert len(initial) == len(set(initial.values())) == 10
+    assert len(initial) == len(set(initial.values())) == 11
     assert "field" not in initial
     assert all(file.stat().st_mode & 0o777 == 0o400 for file in tmp_path.glob("*/value"))
     deploy.initialize()
@@ -68,9 +70,9 @@ def test_provision_reuses_only_the_bound_key(
     monkeypatch.setattr(os, "fchown", lambda *_: None)
     monkeypatch.setenv("RELANCE_DEPLOY_MODE", "simulator")
     monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", deploy.SIMULATOR_OWNER)
-    for folder in ("field", "web-db", "ingest-db", "worker-db", "relay-db"):
+    for folder in ("field", "web-db", "ingest-db", "worker-db", "relay-db", "vault-db"):
         (tmp_path / folder).mkdir()
-    for folder in ("web-db", "ingest-db", "worker-db", "relay-db"):
+    for folder in ("web-db", "ingest-db", "worker-db", "relay-db", "vault-db"):
         deploy.secret(folder).write_text("synthetic credential")
 
     connection = Mock()
@@ -101,7 +103,7 @@ def test_provision_reuses_only_the_bound_key(
         deploy.provision("unused")
 
 
-@pytest.mark.parametrize("service", ["gateway", "web", "ingest", "worker", "relay"])
+@pytest.mark.parametrize("service", ["gateway", "web", "ingest", "worker", "relay", "vault"])
 def test_runtime_launches_with_the_service_credential(
     service: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
