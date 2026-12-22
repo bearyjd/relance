@@ -24,7 +24,9 @@ submission interface yet.
 
 The owner knowledge review page (`/knowledge`, with saved notes at `/notes`) offers Approve,
 Reject, Undo and Edit for each candidate, with its sources and confidence. It renders under the
-conversations' consent locks and runs as the restricted web role.
+conversations' consent locks and runs as the restricted web role. Each tab pages through
+100 rows at a time. While an erased source awaits redaction, every decision on its candidate
+is refused, and edited and erased sources get separate messages.
 
 ### Remaining Phase 2 work
 
@@ -34,9 +36,6 @@ conversations' consent locks and runs as the restricted web role.
   branch was never opened as a PR. It stays dormant until extraction is wired, and needs the
   same consent and provenance checks at dispatch and commit.
 - **End-to-end extraction smoke (P2-15)** depends on the writer and on wired extraction.
-- **Knowledge review page follow-ups** from the review of #55: pagination past 100 rejected
-  candidates and saved notes, refusing edits while an erased source awaits redaction, and
-  separate refusal messages for edited and erased sources.
 - **Eval PR comments (P2-10) already work.** On a pull request from this repository, the eval
   workflow posts its report as a comment after each push, once the eval job passes and writes a
   report. Pushes to `main` and pull requests from forks get no comment. The job compares against

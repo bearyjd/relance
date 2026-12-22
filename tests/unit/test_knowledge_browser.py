@@ -42,9 +42,11 @@ def test_knowledge_pages_are_owner_only_and_decide_in_the_session_transaction() 
         "current": True,
         "source_ids": [source],
     }
-    views.render_review.side_effect = lambda _tx, draw, status: draw([candidate], False)
-    views.render_notes.side_effect = lambda _tx, draw: draw(
-        [{"subject": "<synthetic note>", "body": "Synthetic", "conversation_id": None}], False
+    note = uuid4()
+    views.render_review.side_effect = lambda _tx, draw, status, after: draw([candidate], True)
+    views.render_notes.side_effect = lambda _tx, draw, after: draw(
+        [{"id": note, "subject": "<synthetic note>", "body": "Synthetic", "conversation_id": None}],
+        True,
     )
     app = create_app(
         MagicMock(spec=IngestStore),
@@ -69,10 +71,18 @@ def test_knowledge_pages_are_owner_only_and_decide_in_the_session_transaction() 
         stale = web.get("/knowledge").text
         assert 'value="approve"' not in stale and "candidate-edit" not in stale
         assert "Its text is hidden" in stale and str(source) not in stale
-        assert web.get("/knowledge?view=rejected").status_code == 200
-        assert views.render_review.call_args.kwargs == {"status": "rejected"}
+        assert 'href="/knowledge?view=pending&amp;after=1"' in stale
+        rejected = web.get("/knowledge?view=rejected&after=7")
+        assert rejected.status_code == 200 and "view=rejected&amp;after=1" in rejected.text
+        assert views.render_review.call_args.kwargs == {"status": "rejected", "after": 7}
         assert web.get("/knowledge?view=other").status_code == 404
-        assert "&lt;synthetic note&gt;" in web.get("/notes").text
+        for cursor in ("0", "07", "x", str(2**63)):
+            assert web.get(f"/knowledge?after={cursor}").status_code == 404
+        notes_page = web.get("/notes").text
+        assert "&lt;synthetic note&gt;" in notes_page and f"/notes?after={note}" in notes_page
+        assert web.get(f"/notes?after={note}").status_code == 200
+        assert views.render_notes.call_args.kwargs == {"after": note}
+        assert web.get("/notes?after=not-a-note").status_code == 404
         assert web.post(decision, data={**approve, "csrf": "wrong"}).status_code == 403
         assert web.post(decision, data={**approve, "action": "edit"}).status_code == 422
         for version in ("0", "01", "x", str(2**63)):

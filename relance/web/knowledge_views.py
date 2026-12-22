@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from typing import TypeVar
+from uuid import UUID
 
 import psycopg
 from psycopg.rows import DictRow
@@ -24,8 +25,11 @@ CANDIDATES = """
              AND source.conversation_id = candidate.conversation_id
            WHERE link.candidate_id = candidate.id
       ) citations
-     WHERE candidate.conversation_id = ANY(%s) AND NOT candidate.source_redacted
-       AND candidate.status = %s
+     WHERE candidate.conversation_id = ANY(%(scope)s) AND NOT candidate.source_redacted
+       AND candidate.status = %(status)s
+       AND (%(after)s::bigint IS NULL OR (candidate.created_at, candidate.ref) > (
+            SELECT cursor.created_at, cursor.ref FROM knowledge.candidates cursor
+             WHERE cursor.ref = %(after)s AND cursor.conversation_id = ANY(%(scope)s)))
        AND ((candidate.status = 'pending'
              AND candidate.updated_at > clock_timestamp() - interval '30 days')
             OR (candidate.status = 'rejected'
@@ -38,17 +42,21 @@ CANDIDATES = """
             WHERE history.candidate_id = candidate.id
               AND (source.id IS NULL OR source.body_enc IS NULL)
        )
-     ORDER BY candidate.status, candidate.created_at, candidate.ref
-     LIMIT %s
+     ORDER BY candidate.created_at, candidate.ref
+     LIMIT %(limit)s
 """
 
 NOTES = """
-    SELECT note.subject, note.body, note.origin, note.conversation_id
+    SELECT note.id, note.subject, note.body, note.origin, note.conversation_id
       FROM knowledge.notes note
      WHERE NOT note.source_redacted
-       AND (note.conversation_id IS NULL OR note.conversation_id = ANY(%s))
+       AND (note.conversation_id IS NULL OR note.conversation_id = ANY(%(scope)s))
+       AND (%(after)s::uuid IS NULL OR (note.created_at, note.id) < (
+            SELECT cursor.created_at, cursor.id FROM knowledge.notes cursor
+             WHERE cursor.id = %(after)s
+               AND (cursor.conversation_id IS NULL OR cursor.conversation_id = ANY(%(scope)s))))
        AND (note.origin <> 'candidate' OR (
-            note.conversation_id = ANY(%s) AND EXISTS (
+            note.conversation_id = ANY(%(consented)s) AND EXISTS (
                 SELECT 1 FROM knowledge.candidate_source_privacy history
                  WHERE history.candidate_id = note.candidate_id
             ) AND NOT EXISTS (
@@ -58,8 +66,8 @@ NOTES = """
                  WHERE history.candidate_id = note.candidate_id
                    AND (source.id IS NULL OR source.body_enc IS NULL)
             )))
-     ORDER BY note.created_at DESC, note.id
-     LIMIT %s
+     ORDER BY note.created_at DESC, note.id DESC
+     LIMIT %(limit)s
 """
 
 
@@ -85,12 +93,17 @@ class KnowledgeViews:
         draw: Callable[[list[DictRow], bool], T],
         *,
         status: str = "pending",
+        after: int | None = None,
     ) -> T:
+        """Draw up to LIMIT candidates in creation order, starting after candidate ``after``."""
         if status not in ("pending", "rejected"):
             raise ValueError("Unknown candidate list")
         scope = _scope(connection, knowledge=True)
         titles = {row["id"]: row["title"] for row in scope}
-        rows = connection.execute(CANDIDATES, (list(titles), status, LIMIT + 1)).fetchall()
+        rows = connection.execute(
+            CANDIDATES,
+            {"scope": list(titles), "status": status, "after": after, "limit": LIMIT + 1},
+        ).fetchall()
         for row in rows:
             row["title"] = titles[row["conversation_id"]]
             if not row["current"]:
@@ -100,11 +113,21 @@ class KnowledgeViews:
                 row["source_ids"] = []
         return draw(rows[:LIMIT], len(rows) > LIMIT)
 
-    def render_notes(self, connection: Connection, draw: Callable[[list[DictRow], bool], T]) -> T:
+    def render_notes(
+        self,
+        connection: Connection,
+        draw: Callable[[list[DictRow], bool], T],
+        *,
+        after: UUID | None = None,
+    ) -> T:
+        """Draw up to LIMIT notes, newest first, starting after note ``after``."""
         scope = _scope(connection, knowledge=False)
         titles = {row["id"]: row["title"] for row in scope}
         consented = [row["id"] for row in scope if row["knowledge_enabled"]]
-        rows = connection.execute(NOTES, (list(titles), consented, LIMIT + 1)).fetchall()
+        rows = connection.execute(
+            NOTES,
+            {"scope": list(titles), "consented": consented, "after": after, "limit": LIMIT + 1},
+        ).fetchall()
         for row in rows:
             row["title"] = titles.get(row["conversation_id"])
         return draw(rows[:LIMIT], len(rows) > LIMIT)

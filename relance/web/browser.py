@@ -57,8 +57,8 @@ CANDIDATE_REFUSALS = {
     "changed": "This candidate changed since you opened the page. Reload it.",
     "expired": "This candidate is past its 30-day review window.",
     "rejected_match": "Matching text was rejected. Undo it under Rejected first.",
-    "sources": "A source changed or was deleted. Wait for the next extraction.",
-    "deleted": "A source of this candidate was deleted.",
+    "sources": "A source changed since this was proposed. Wait for the next extraction.",
+    "deleted": "A source of this candidate was deleted, so it can no longer be changed.",
     "state": "That action is not available for this candidate now.",
 }
 LOGIN_WINDOW = 60
@@ -549,13 +549,21 @@ def create_app(
 
     @app.get("/knowledge")
     @app.get("/notes")
-    async def knowledge_page(request: Request, view: str = "pending") -> Response:
+    async def knowledge_page(
+        request: Request, view: str = "pending", after: str | None = None
+    ) -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
         if knowledge_views is None:
             raise HTTPException(status_code=404, detail="Knowledge unavailable")
         if request.url.path == "/notes":
+            note_cursor = None
+            if after is not None:
+                try:
+                    note_cursor = UUID(after)
+                except ValueError:
+                    raise HTTPException(status_code=404, detail="Page unavailable") from None
             return await asyncio.to_thread(
                 sessions.authorized_read,
                 token,
@@ -569,10 +577,16 @@ def create_app(
                         notes=rows,
                         overflow=overflow,
                     ),
+                    after=note_cursor,
                 ),
             )
         if view not in ("pending", "rejected"):
             raise HTTPException(status_code=404, detail="Knowledge view unavailable")
+        candidate_cursor = None
+        if after is not None:
+            if re.fullmatch(r"[1-9][0-9]{0,18}", after) is None or int(after) > 2**63 - 1:
+                raise HTTPException(status_code=404, detail="Page unavailable")
+            candidate_cursor = int(after)
         return await asyncio.to_thread(
             sessions.authorized_read,
             token,
@@ -588,6 +602,7 @@ def create_app(
                     current_view=view,
                 ),
                 status=view,
+                after=candidate_cursor,
             ),
         )
 
