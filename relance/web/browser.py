@@ -1,12 +1,14 @@
 """Server-rendered owner UI. Network access is limited to the private discovery route."""
 
 import asyncio
+import logging
 import os
 import re
 import secrets
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Protocol, cast
@@ -27,6 +29,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.store import IngestStore
@@ -42,6 +45,21 @@ from .auth import LIFETIME, InactiveSession, Sessions
 from .contacts import Connection, Contacts, ContactUnavailable
 from .item_views import VIEWS, ItemViews
 from .knowledge_views import KnowledgeViews, candidate_cursor, note_cursor
+from .label_file import LabelFile, LabelFileError
+from .labelling import (
+    FIELDS as LABEL_FIELDS,
+)
+from .labelling import (
+    ITEM_ROWS,
+    KNOWLEDGE_KINDS,
+    KNOWLEDGE_ROWS,
+    OPEN_ROWS,
+    OUTCOMES,
+    InvalidLabel,
+    Labelling,
+    LabelUnavailable,
+    SegmentChanged,
+)
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 
 ROOT = Path(__file__).parent
@@ -66,6 +84,7 @@ CANDIDATE_REFUSALS = {
 }
 LOGIN_WINDOW = 60
 LOGIN_FAILURES = 5
+RECONCILE_SECONDS = 60
 
 
 class Discovery(Protocol):
@@ -139,10 +158,35 @@ def create_app(
     corrections: CorrectionStore | None = None,
     knowledge_views: KnowledgeViews | None = None,
     candidates: CandidateStore | None = None,
+    labelling: Labelling | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    async def reconcile_labels(store: Labelling) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(store.reconcile)
+            except LabelFileError as error:  # fixed messages: no paths or message text
+                logging.getLogger(__name__).warning(
+                    "Could not re-check the labelled set: %s", error
+                )
+            except Exception:  # the loop must survive; details may carry private text
+                logging.getLogger(__name__).warning("Could not re-check the labelled set")
+            await asyncio.sleep(RECONCILE_SECONDS)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        task = None if labelling is None else asyncio.create_task(reconcile_labels(labelling))
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.mount("/assets", StaticFiles(directory=ROOT / "static"), name="assets")
     templates = Jinja2Templates(directory=ROOT / "templates")
     login_lock = asyncio.Lock()
@@ -157,7 +201,7 @@ def create_app(
     ) -> Response:
         try:
             response = await call_next(request)
-        except (psycopg.Error, InvalidProtectedField):
+        except (psycopg.Error, InvalidProtectedField, LabelFileError):
             response = Response("Relance storage unavailable", status_code=503)
         except InactiveSession:
             response = Response("Sign in first", status_code=401)
@@ -179,6 +223,7 @@ def create_app(
                 "search_enabled": search is not None,
                 "contacts_enabled": contacts is not None,
                 "knowledge_enabled": knowledge_views is not None,
+                "labelling_enabled": labelling is not None,
                 **context,
             },
             status_code=status,
@@ -678,6 +723,95 @@ def create_app(
             token, conversation, ref, KnowledgeAction.EDIT, revision, text
         )
 
+    def require_labelling() -> Labelling:
+        if labelling is None:
+            raise HTTPException(status_code=404, detail="Labelling is off")
+        return labelling
+
+    async def labelled[T](token: str, operation: Callable[[Connection], T]) -> T:
+        try:
+            return await asyncio.to_thread(sessions.authorized_read, token, operation)
+        except LabelUnavailable:
+            raise HTTPException(status_code=404, detail="Segment unavailable") from None
+        except SegmentChanged:
+            raise HTTPException(
+                status_code=409, detail="These messages changed. Choose the segment again."
+            ) from None
+        except InvalidLabel as refused:
+            raise HTTPException(status_code=422, detail=str(refused)) from None
+
+    @app.get("/label")
+    async def label_index(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        labels = require_labelling()
+        rows = await asyncio.to_thread(store.configured_conversations)
+        count = await labelled(token, labels.refresh)
+        return display(
+            request,
+            "label.html",
+            title="Label segments",
+            csrf=sessions.csrf(token),
+            conversations=[row for row in rows if row["enabled"]],
+            count=count,
+        )
+
+    @app.get("/label/{conversation}")
+    async def label_messages(request: Request, conversation: UUID) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        labels = require_labelling()
+
+        def render(tx: Connection) -> Response:
+            policy, messages = labels.recent(tx, conversation)
+            return display(
+                request,
+                "label_messages.html",
+                title=policy["title"],
+                csrf=sessions.csrf(token),
+                conversation=conversation,
+                messages=messages,
+            )
+
+        return await labelled(token, render)
+
+    @app.get("/label/{conversation}/segment")
+    async def label_segment(
+        request: Request, conversation: UUID, start: UUID, end: UUID
+    ) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        labels = require_labelling()
+
+        def render(tx: Connection) -> Response:
+            view = labels.view(tx, conversation, start, end)
+            return display(
+                request,
+                "label_segment.html",
+                title=view.conversation["title"],
+                csrf=sessions.csrf(token),
+                view=view,
+                others=[party for party in view.participants if party != "me"],
+                kinds=KINDS,
+                knowledge_kinds=KNOWLEDGE_KINDS,
+                outcomes=OUTCOMES,
+                item_rows=range(ITEM_ROWS),
+                note_rows=range(KNOWLEDGE_ROWS),
+                open_rows=range(OPEN_ROWS),
+            )
+
+        return await labelled(token, render)
+
+    @app.post("/label/{conversation}/segment")
+    async def label_save(request: Request, conversation: UUID, start: UUID, end: UUID) -> Response:
+        token, values = await authorized_form(request, set(LABEL_FIELDS), max_bytes=52_000)
+        labels = require_labelling()
+        await labelled(token, lambda tx: labels.save(tx, conversation, start, end, values))
+        return RedirectResponse("/label", 303)
+
     @app.get("/settings")
     async def settings(request: Request) -> Response:
         token = await session(request)
@@ -787,4 +921,8 @@ def from_env() -> FastAPI:
         corrections=CorrectionStore(database, protector),
         knowledge_views=KnowledgeViews(),
         candidates=CandidateStore(database),
+        # Off unless the owner asks for it. The file goes under this checkout's data/eval/.
+        labelling=Labelling(database, protector, LabelFile(ROOT.resolve().parents[1]))
+        if os.environ.get("RELANCE_LABELLING") == "true"
+        else None,
     )
