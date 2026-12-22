@@ -13,6 +13,7 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector
+from relance.db.limits import LIMITS
 
 from .envelope import Address, ConversationType, Json, aci, message_address
 from .identity import resolve_identity
@@ -73,16 +74,7 @@ class IngestStore:
         self._owner = str(owner)
 
     def _connect(self) -> psycopg.Connection[DictRow]:
-        return psycopg.connect(
-            self._database_url,
-            row_factory=dict_row,
-            connect_timeout=3,
-            options="-c statement_timeout=5000",
-            tcp_user_timeout=5000,
-            keepalives_idle=5,
-            keepalives_interval=2,
-            keepalives_count=2,
-        )
+        return psycopg.connect(self._database_url, row_factory=dict_row, **LIMITS)
 
     def ready(self) -> bool:
         try:
