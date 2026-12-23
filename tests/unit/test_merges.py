@@ -186,6 +186,30 @@ def test_namesakes_are_ordered_by_first_appearance_and_marked_apart() -> None:
     assert sum(count for *_, count in pairs[1].signal.mark.conversations) == 3
 
 
+def test_an_import_merged_earlier_does_not_become_the_signal_contacts_mark() -> None:
+    tables = Tables()
+    signal = tables.add("Dana", "signal", age=5)
+    # Two imports, both seen before the Signal contact, merged into it one after the other.
+    tables.add("Dana", "whatsapp", contact=signal, age=0)
+    tables.add("Dana", "whatsapp", contact=signal, age=1)
+    tables.merges = [
+        {
+            "source_name": "Dana",
+            "target_name": "Dana",
+            "target_id": signal,
+            "merged_at": START,
+            "moved_identity_ids": [tables.people[2]["id"]],
+        }
+    ]
+
+    into = merges().page(tables).merges[0]["target"]  # type: ignore[arg-type]
+
+    assert into.ref == tables.people[0]["id"].hex[-8:]
+    assert into.first_seen == START + timedelta(days=5)
+    # What else the contact holds is still listed, marked as imported.
+    assert sorted(title[:5] for _, title, _ in into.conversations) == ["Fixtu", "[WA] "]
+
+
 def test_confirm_and_dismiss_require_a_current_suggestion() -> None:
     tables = Tables()
     signal = tables.add("Dana", "signal")
