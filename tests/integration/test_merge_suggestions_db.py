@@ -305,6 +305,21 @@ def test_merges_of_equal_names_are_told_apart_before_undo(owner: Owner) -> None:
         assert "WhatsApp chat" in row and "Signal chat" in row
 
 
+def test_the_into_line_keeps_the_signal_contacts_mark_after_an_older_import(owner: Owner) -> None:
+    person = name()
+    # Both chats are imported before the person first writes on Signal.
+    others = [owner.whatsapp(person)[0], owner.whatsapp(person)[0]]
+    signal = owner.signal(person)
+    mark = re.search(r"Signal: .*? (Ref \w{8}, first seen [^.]+)\.", owner.cards()[0])
+    assert mark is not None
+    for whatsapp in others:
+        assert owner.post(f"{PAGE}/confirm", whatsapp=str(whatsapp), signal=str(signal)) == 303
+
+    rows = owner.cards("merged")[:2]
+    assert len(rows) == 2
+    assert all(f"Into: {mark[1]}" in row for row in rows)
+
+
 def test_web_role_cannot_rename_contacts_or_forget_dismissals(owner: Owner) -> None:
     for statement in (
         "UPDATE ingest.contacts SET display_name = 'x'",

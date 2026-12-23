@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from relance.extraction.examples import CorrectionExample, ScopedExample
 from relance.extraction.reader import ConversationPolicy, Message, Snapshot
 from relance.extraction.window import (
     OpenReference,
@@ -11,6 +12,7 @@ from relance.extraction.window import (
     UnavailableWindow,
     build_window,
 )
+from relance.ingest.versions import SourceRevision
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 CONVERSATION = uuid4()
@@ -141,3 +143,39 @@ def test_window_rechecks_a_snapshot_quote_against_its_target() -> None:
         snapshot([fresh, later], {fresh.id: later.id}), {fresh.id, later.id}, [], timezone="UTC"
     )
     assert "quote" not in result.prompt["new"][0]
+
+
+def example(text: str, scope: UUID = CONVERSATION) -> ScopedExample:
+    return ScopedExample(
+        scope,
+        CorrectionExample(action="wrong", excerpt=text, previous="ask", corrected="not a task"),
+        (SourceRevision(uuid4(), None, None, None),),
+    )
+
+
+def test_examples_come_from_this_conversation_and_carry_their_sources() -> None:
+    fresh = message(1)
+    newest, oldest = example("Synthetic newest"), example("Synthetic oldest")
+    window = build_window(
+        snapshot([fresh]), {fresh.id}, [], timezone="UTC", examples=[newest, oldest]
+    )
+    assert window.prompt["examples"] == [
+        newest.example.model_dump(),
+        oldest.example.model_dump(),
+    ]
+    assert window.example_sources == {*newest.sources, *oldest.sources}
+    for unusable in ([example("Synthetic", uuid4())], [newest] * 7):
+        with pytest.raises(UnavailableWindow, match="Examples must belong"):
+            build_window(snapshot([fresh]), {fresh.id}, [], timezone="UTC", examples=unusable)
+
+
+def test_a_full_request_drops_the_oldest_examples_before_its_context() -> None:
+    context, fresh = message(1), message(2, text="x" * (127 * 1024))
+    newest, oldest = example("n" * 100), example("o" * 600)
+    window = build_window(
+        snapshot([context, fresh]), {fresh.id}, [], timezone="UTC", examples=[newest, oldest]
+    )
+    assert window.prompt["examples"] == [newest.example.model_dump()]
+    # Only the examples the model sees tie its output to their sources.
+    assert window.example_sources == set(newest.sources)
+    assert len(window.prompt["context"]) == 1

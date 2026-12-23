@@ -21,8 +21,9 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE = "compose.yaml"
 SIGNAL = "compose.signal.yaml"
 BRIDGE = "compose.bridge.yaml"
+EXTRACTION = "compose.extraction.yaml"
 LABELLING = "compose.labelling.yaml"
-OVERLAYS = (BRIDGE, LABELLING, SIGNAL)
+OVERLAYS = (BRIDGE, EXTRACTION, LABELLING, SIGNAL)
 NOT_SEARCHED = {".git", ".venv", "data", "node_modules"}
 Document = dict[str, Any]
 
@@ -55,7 +56,10 @@ WRITABLE_MOUNTS = {
     ("migrate", "field", "/run/relance/field"): (BASE, "the field key is created here once"),
     ("fake-signal", "signal-socket", "/run/fake-signal"): (BASE, "the simulator's socket"),
     ("vault", "vault", "/run/relance/vault"): (BASE, "the notes the vault writes and removes"),
-    ("web", "./data/eval", "/app/data/eval"): (LABELLING, "the eval set the owner labels"),
+    ("web", "./data", "/app/data"): (
+        LABELLING,
+        "the eval set the owner labels; the parent is mounted so a linked data/eval stays a link",
+    ),
     ("initialize", "signal-socket", "/run/relance/socket"): (BASE, INITIALIZE_WRITES),
     **{
         ("initialize", name, f"/run/relance/{name}"): (BASE, INITIALIZE_WRITES)
@@ -76,7 +80,7 @@ HOST_PATHS = {
         "${RELANCE_MATRIX_TOKEN_PATH:?provide the access token file}",
         "/run/relance/matrix-token",
     ): (BRIDGE, "the owner's access token"),
-    ("web", "./data/eval", "/app/data/eval"): (LABELLING, "the eval set stays in the checkout"),
+    ("web", "./data", "/app/data"): (LABELLING, "the eval set stays in the checkout"),
 }
 OUTBOUND = {
     ("gateway", "alerts"): (BASE, "the optional content-free ntfy ping leaves from the gateway"),
@@ -345,8 +349,8 @@ def test_a_standalone_file_is_checked_alone(tmp_path: Path, file: str, service: 
     [
         ("gateway", "/:/run/relance/socket:ro"),
         ("ingest", "/:/run/relance/matrix-token:ro"),
-        ("web", "/var/run/docker.sock:/app/data/eval"),
-        ("web", "pgdata:/app/data/eval"),
+        ("web", "/var/run/docker.sock:/app/data"),
+        ("web", "pgdata:/app/data"),
         ("vault", "field:/run/relance/vault"),
     ],
 )
@@ -360,10 +364,12 @@ def test_an_exception_allows_only_its_own_source(service: str, mount: str) -> No
 
 
 def test_an_overlay_exception_does_not_hold_without_the_overlay() -> None:
+    exceptions = (WRITABLE_MOUNTS, HOST_PATHS, OUTBOUND)
+    excepted = {layer for table in exceptions for layer, _ in table.values()} - {BASE}
     for name in OVERLAYS:
         document, layers = configurations()[name]
         assert layers == (name,)
-        assert problems(document) != [], name
+        assert bool(problems(document)) is (name in excepted), name
     live = configurations()[SIGNAL][0]
     assert problems(live) == ["gateway: mounts a host path at /run/relance/socket"]
 

@@ -148,6 +148,13 @@ def _mark(rows: list[DictRow]) -> Mark:
     )
 
 
+def _contact_mark(rows: list[DictRow]) -> Mark:
+    """A contact's mark: every conversation, but the reference and date of its Signal identities
+    if it has any, so that an import merged into it cannot change which namesake it looks like."""
+    own = [row for row in rows if row["channel"] == "signal"] or rows
+    return replace(_mark(own), conversations=_mark(rows).conversations)
+
+
 def _sides(rows: list[DictRow]) -> tuple[list[Side], list[Side]]:
     """Contacts visible in an enabled conversation: those on Signal, and those on WhatsApp only."""
     contacts: dict[UUID, list[DictRow]] = {}
@@ -161,15 +168,12 @@ def _sides(rows: list[DictRow]) -> tuple[list[Side], list[Side]]:
             continue
         name = visible[0]["display_name"]
         on_signal = any(row["channel"] == "signal" for row in visible)
-        # A Signal contact is dated by its Signal identities: an import merged earlier does not
-        # change which namesake appeared first.
-        marked = [row for row in owned if row["channel"] == "signal"] if on_signal else owned
         side = Side(
             contact,
             readable(name),
             match_key(name),
             frozenset(row["id"] for row in owned),
-            replace(_mark(marked), conversations=_mark(owned).conversations),
+            _contact_mark(owned),
             readable(name) != name,
         )
         if on_signal:
@@ -260,7 +264,7 @@ class Merges:
                 if row["contact_id"] == merge["target_id"] and row["id"] not in moved
             ]
             merge["source"] = _mark(source) if source else None
-            merge["target"] = _mark(target) if target else None
+            merge["target"] = _contact_mark(target) if target else None
         return MergePage(
             shown, len(found) - len(shown), {row["contact_id"] for row in kept}, merges
         )

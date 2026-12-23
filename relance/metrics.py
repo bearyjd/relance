@@ -10,7 +10,7 @@ from relance.logs import JOBS
 LABELS = {
     "job": JOBS,
     "state": frozenset({"queued", "failed", "pending", "retrying", "up", "down", "unknown"}),
-    "task": frozenset({"gateway_follower", "self_stream", "scheduler"}),
+    "task": frozenset({"gateway_follower", "self_stream", "scheduler", "drafts"}),
 }
 
 

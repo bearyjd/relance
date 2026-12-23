@@ -15,9 +15,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 
 from relance.crm.items import Action, ItemStore
+from relance.db.fields import FieldProtector
+from relance.extraction.mode import simulated_extraction
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
-from relance.ingest.retention import expire_bodies, retention_days
+from relance.ingest.retention import expire_bodies, prune_drafts, retention_days
 from relance.knowledge.candidates import CandidateStore
 from relance.logs import log_event
 from relance.metrics import Sample, exposition
@@ -26,8 +28,6 @@ logger = logging.getLogger(__name__)
 BATCH = 100
 FIRST_RETRY = 5.0
 MAX_RETRY = 300.0
-# No deployment mode dispatches extraction yet, so no setting turns it on.
-EXTRACTION = "disabled"
 
 
 def utc_now() -> datetime:
@@ -123,7 +123,7 @@ def build_jobs(
 ) -> list[Job]:
     """List the jobs to run. Collection also applies erasures, so no setting turns it off.
 
-    Retention covers every stored body, so it runs whichever consumers are on.
+    Retention covers every stored body and draft, so it runs whichever consumers are on.
     """
     queue, items, candidates = ExtractionQueue(url), ItemStore(url), CandidateStore(url)
 
@@ -142,7 +142,14 @@ def build_jobs(
     async def retain(now: datetime) -> int:
         return await asyncio.to_thread(expire_bodies, url, days=keep_days, now=now, limit=BATCH)
 
-    jobs = [Job("collect", 5, collect), Job("expire_bodies", 600, retain, section="retention")]
+    async def prune(_: datetime) -> int:
+        return await asyncio.to_thread(prune_drafts, url)
+
+    jobs = [
+        Job("collect", 5, collect),
+        Job("expire_bodies", 600, retain, section="retention"),
+        Job("prune_drafts", 30, prune, section="retention"),
+    ]
     if crm:
         jobs += [Job("wake_items", 30, wake), Job("age_out_items", 600, age_out)]
     if knowledge:
@@ -209,11 +216,15 @@ def job_app(
     return app
 
 
-def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> FastAPI:
-    log_event(logger, logging.WARNING, "extraction_dispatch_disabled")
+def create_app(
+    worker: Worker, queue: ExtractionQueue, ingest: IngestReader, *, simulated: bool = False
+) -> FastAPI:
+    dispatch = "simulated" if simulated else "disabled"
+    event = "extraction_dispatch_simulated" if simulated else "extraction_dispatch_disabled"
+    log_event(logger, logging.WARNING, event)
 
     def report() -> tuple[bool, dict[str, Any]]:
-        return True, {"extraction": {"dispatch": EXTRACTION, "pending": queue.pending()}}
+        return True, {"extraction": {"dispatch": dispatch, "pending": queue.pending()}}
 
     def measure() -> list[Sample]:
         backlog = queue.backlog()
@@ -236,17 +247,35 @@ def enabled(name: str) -> bool:
     return value == "true"
 
 
+def extraction_job(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) -> Job:
+    # Imported here, so a worker with extraction disabled loads no code that can run a model.
+    from relance.extraction.dispatch import simulated
+
+    # The key opens the owner's corrections. Message text comes from ingest already decrypted.
+    protector = FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"]))
+    extractor = simulated(url, ingest, protector, crm=crm, knowledge=knowledge)
+    # A pass that stored something runs again at once, until no conversation has work left.
+    return Job("extract", 10, extractor.run, batch=1)
+
+
+def draft_job(url: str, ingest: IngestReader) -> Job:
+    from relance.extraction.drafts import Drafter  # As above: only a worker that extracts.
+
+    return Job("write_drafts", 5, Drafter(url, ingest).run)
+
+
 def from_env() -> FastAPI:
     url = os.environ["DATABASE_URL"]
     ingest = IngestReader(
         os.environ["RELANCE_INGEST_ORIGIN"],
         Path(os.environ["RELANCE_INGEST_READ_TOKEN_FILE"]).read_text().strip(),
     )
-    jobs = build_jobs(
-        url,
-        ingest,
-        crm=enabled("RELANCE_CRM_ENABLED"),
-        knowledge=enabled("RELANCE_KNOWLEDGE_ENABLED"),
-        keep_days=retention_days(),
-    )
-    return create_app(Worker(jobs), ExtractionQueue(url), ingest)
+    crm, knowledge = enabled("RELANCE_CRM_ENABLED"), enabled("RELANCE_KNOWLEDGE_ENABLED")
+    jobs = build_jobs(url, ingest, crm=crm, knowledge=knowledge, keep_days=retention_days())
+    # With both consumers off nothing would use a result, so the work is kept.
+    extract = simulated_extraction() and (crm or knowledge)
+    if extract:
+        jobs.append(extraction_job(url, ingest, crm=crm, knowledge=knowledge))
+        if crm:
+            jobs.append(draft_job(url, ingest))
+    return create_app(Worker(jobs), ExtractionQueue(url), ingest, simulated=extract)
