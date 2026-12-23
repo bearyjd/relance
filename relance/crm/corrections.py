@@ -42,11 +42,17 @@ def prune_stale_corrections(
 def erase_corrections(
     connection: psycopg.Connection[tuple[object, ...]], conversation: UUID, message: UUID
 ) -> None:
-    """Erase captured examples that used a message whose text is gone."""
+    """Erase captured examples that may quote a message whose text has expired.
+
+    An excerpt comes from a message its item cites. One that the item only depends on stays
+    recorded, so that a later delete of it still reaches the example.
+    """
     connection.execute(
-        "DELETE FROM crm.corrections "
-        "WHERE conversation_id = %s AND source_message_ids @> ARRAY[%s]::uuid[]",
-        (conversation, message),
+        "DELETE FROM crm.corrections correction "
+        "WHERE conversation_id = %s AND source_message_ids @> ARRAY[%s]::uuid[] "
+        "AND (item_id IS NULL OR EXISTS (SELECT 1 FROM crm.item_sources cited "
+        "WHERE cited.item_id = correction.item_id AND cited.message_id = %s))",
+        (conversation, message, message),
     )
 
 
@@ -78,12 +84,6 @@ class CorrectionStore:
             """
             SELECT item.id, item.identity_id, item.kind FROM crm.items item
              WHERE item.conversation_id = %s AND item.ref = %s AND NOT item.source_redacted
-               AND NOT EXISTS (
-                   SELECT 1 FROM crm.item_source_privacy link
-                   LEFT JOIN ingest.messages source ON source.id = link.message_id
-                    AND source.conversation_id = item.conversation_id
-                   WHERE link.item_id = item.id AND source.body_enc IS NULL
-               )
              FOR SHARE OF item
             """,
             (conversation, ref),
@@ -99,7 +99,11 @@ class CorrectionStore:
                  ORDER BY source.sent_ts_ms DESC, source.id LIMIT 1
             )
             SELECT link.message_id, source.edited_at, source.quote_author_key, source.quote_ts_ms,
-                   (source.body_enc IS NOT NULL AND original.message_id IS NOT NULL
+                   -- Text the item never cited may have expired: nothing here repeats it. A
+                   -- deleted message is different, because the sender asked for that.
+                   ((source.body_enc IS NOT NULL
+                     OR (source.erased_reason = 'retention' AND cited.message_id IS NULL))
+                    AND original.message_id IS NOT NULL
                     AND source.edited_at IS NOT DISTINCT FROM original.edited_at
                     AND source.quote_author_key IS NOT DISTINCT FROM original.quote_author_key
                     AND source.quote_ts_ms IS NOT DISTINCT FROM original.quote_ts_ms) AS available,
@@ -107,6 +111,8 @@ class CorrectionStore:
                         THEN source.body_enc END AS excerpt,
                    source.key_version
               FROM crm.item_source_privacy link
+              LEFT JOIN crm.item_sources cited
+                ON cited.item_id = link.item_id AND cited.message_id = link.message_id
               LEFT JOIN crm.item_classification_sources original
                 ON original.item_id = link.item_id AND original.message_id = link.message_id
               LEFT JOIN ingest.messages source
@@ -181,7 +187,10 @@ class CorrectionStore:
         return True
 
     def load(self, conversation: UUID) -> list[ScopedExample]:
-        """Return the newest examples of this conversation, never those of another one."""
+        """Return the newest examples of this conversation, never those of another one.
+
+        Only the decision that an item now shows counts, once, so undoing it withdraws the example.
+        """
         try:
             return self._load(conversation)
         except (InvalidProtectedField, ValueError):
@@ -200,6 +209,14 @@ class CorrectionStore:
                    AND item.conversation_id = correction.conversation_id
                   JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
                  WHERE correction.conversation_id = %s AND conversation.enabled
+                   AND ((correction.action = 'done' AND item.status = 'done'
+                         AND item.resolution = 'user')
+                        OR (item.status = 'dismissed' AND item.dismiss_reason = correction.action))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM crm.corrections later
+                        WHERE later.item_id = item.id AND later.action = correction.action
+                          AND (later.created_at, later.id) > (correction.created_at, correction.id)
+                   )
                    AND NOT item.source_redacted AND cardinality(correction.source_message_ids) > 0
                    AND cardinality(correction.source_message_ids) = (
                        SELECT count(*) FROM crm.correction_sources
@@ -211,7 +228,11 @@ class CorrectionStore:
                        AND source.conversation_id = conversation.id
                       WHERE dependency.correction_id = correction.id
                         AND (NOT dependency.message_id = ANY(correction.source_message_ids)
-                             OR source.body_enc IS NULL
+                             OR (source.body_enc IS NULL
+                                 AND (source.erased_reason IS DISTINCT FROM 'retention'
+                                      OR EXISTS (SELECT 1 FROM crm.item_sources cited
+                                                  WHERE cited.item_id = item.id
+                                                    AND cited.message_id = source.id)))
                              OR source.edited_at IS DISTINCT FROM dependency.edited_at
                              OR source.quote_author_key IS DISTINCT FROM dependency.quote_author_key
                              OR source.quote_ts_ms IS DISTINCT FROM dependency.quote_ts_ms)
@@ -221,11 +242,17 @@ class CorrectionStore:
                 (conversation, MAX_EXAMPLES),
             ).fetchall()
             linked = connection.execute(
-                "SELECT correction_id, message_id AS id, edited_at, quote_author_key, quote_ts_ms "
-                "FROM crm.correction_sources WHERE correction_id = ANY(%s)",
+                """
+                SELECT link.correction_id, link.message_id AS id, link.edited_at,
+                       link.quote_author_key, link.quote_ts_ms, source.body_enc IS NULL AS expired
+                  FROM crm.correction_sources link
+                  JOIN ingest.messages source ON source.id = link.message_id
+                 WHERE link.correction_id = ANY(%s)
+                """,
                 ([row["id"] for row in rows],),
             ).fetchall()
         sources: dict[UUID, list[SourceRevision]] = {}
+        expired = {link["id"] for link in linked if link.pop("expired")}
         for link in linked:
             sources.setdefault(link.pop("correction_id"), []).append(SourceRevision(**link))
         samples: list[ScopedExample] = []
@@ -243,5 +270,7 @@ class CorrectionStore:
                     "correction_right", row_id, record["right_enc"], key_version=version
                 ),
             )
-            samples.append(ScopedExample(conversation, example, tuple(sources[row_id])))
+            behind = tuple(sources[row_id])
+            gone = frozenset(source.id for source in behind if source.id in expired)
+            samples.append(ScopedExample(conversation, example, behind, gone))
         return samples
