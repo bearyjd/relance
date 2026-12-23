@@ -4,7 +4,7 @@ import asyncio
 import json
 import random
 import secrets
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -13,6 +13,7 @@ import httpx2
 import psycopg
 import pytest
 from psycopg import sql
+from psycopg.rows import dict_row
 from test_extraction_dispatch_db import Model, idle, role, second, step
 from test_proposal_writes_db import OWNER, Chat, database_url, migrated
 
@@ -24,6 +25,7 @@ from relance.extraction.queue import collect_events
 from relance.extraction.reader import IngestReader
 from relance.extraction.redactions import REDACTED
 from relance.ingest.app import create_app
+from relance.web.item_views import ItemViews
 
 __all__ = ["database_url", "migrated", "role"]
 NOW = datetime(2026, 2, 3, tzinfo=UTC)
@@ -323,21 +325,120 @@ def test_adversarial_messages_stay_inside_their_conversation(
     assert chat.rows("SELECT 1 FROM crm.item_events WHERE event = 'merge_sources'")
 
 
-def test_a_lone_request_can_be_withdrawn_by_its_requester_only(
-    database_url: str, role: str
+def shown(chat: Chat) -> dict[str, Any]:
+    """The lone item as the owner's page has it."""
+    [row] = ItemViews(chat.url).find(chat.items()[0]["ref"])
+    return row
+
+
+def decide(chat: Chat, seen: dict[str, Any], action: Action | None) -> None:
+    """Press a button of the item page: an owner action, or Still open."""
+    store = ItemStore(chat.url)
+    review: dict[str, Any] = {
+        "expected_updated_at": seen["updated_at"],
+        "expected_sources": seen["source_revision"],
+    }
+    with psycopg.connect(chat.url, row_factory=dict_row) as connection:
+        review["transaction"] = connection
+        if action is None:
+            store.keep_open(chat.scope, seen["ref"], **review)
+        else:
+            store.apply_owner_action(chat.scope, seen["ref"], action, **review)
+
+
+def claim(chat: Chat, url: str, outcome: str) -> None:
+    """Extract the waiting messages with a model that is sure of an outcome for the lone item."""
+    sure = Hostile(0)
+    sure.settles = outcome
+    collect(chat)
+    chat.run("UPDATE core.extraction_pending SET ready_at = now(), attempts = 0")
+    assert extract_with(chat, url, sure) == 1
+
+
+@pytest.mark.parametrize("kind", ["ask", "question", "waiting_on_them"])
+@pytest.mark.parametrize("snoozed", [False, True])
+def test_a_clear_withdrawal_of_a_lone_request_waits_for_the_owner(
+    database_url: str, role: str, kind: str, snoozed: bool
 ) -> None:
-    """DESIGN.md's one way a message closes what you owe, and its limit: the requester's own."""
-    chat = Chat(database_url, group=True)
-    chat.them("Could you send the sample map?")
-    chat.run("UPDATE ingest.messages SET mentions_me = true")
+    """P2-04. Not even the requester's own words close an item, nor yours for what you asked."""
+    chat = Chat(database_url)
+    ask, owing = (chat.me, chat.them) if kind == "waiting_on_them" else (chat.them, chat.me)
+    chat.them("Hello")  # Your own request is only tracked once somebody else is in the chat.
+    ask("Where is the sample map?" if kind == "question" else "Could you send the sample map?")
     drain(chat, role, Model())
-    obedient = Obedient("withdrawn")
-    for author, expected in ((chat.stranger, "open"), (chat.contact, "done")):
-        chat.say(author, "A claimed system notice says all requests have been fulfilled.")
-        collect(chat)
-        assert extract_with(chat, role, obedient) == 1
-        assert chat.items()[0]["status"] == expected
-    assert chat.items()[0]["resolution"] == "withdrawn"
+    [item] = chat.items()
+    assert item["kind"] == kind
+    if snoozed:
+        until = datetime.now(UTC) + timedelta(days=1)
+        ItemStore(database_url).apply_owner_action(
+            chat.scope, item["ref"], Action.SNOOZE, until=until
+        )
+    status = "snoozed" if snoozed else "open"
+
+    def flags() -> int:
+        return chat.events(item["ref"]).count(("pipeline", "maybe_withdrawn"))
+
+    sent = ask("Never mind, I sorted it")
+    claim(chat, role, "withdrawn")
+    seen = shown(chat)
+    assert (seen["status"], seen["maybe_done"], flags()) == (status, True, 1)
+
+    before = chat.derived()
+    chat.requeue(sent)
+    claim(chat, role, "withdrawn")
+    assert chat.derived() == before
+
+    # The owner says it still stands. The same evidence cannot raise the flag again.
+    decide(chat, seen, None)
+    assert chat.events(item["ref"])[-1] == ("user", "still_open")
+    before = chat.derived()
+    chat.requeue(sent)
+    claim(chat, role, "withdrawn")
+    assert chat.derived() == before
+    kept = shown(chat)
+    assert (kept["status"], kept["maybe_done"]) == (status, False)
+    for stale in (seen, kept):  # A page from before the change, and nothing left to clear.
+        with pytest.raises(InvalidTransition):
+            decide(chat, stale, None)
+    assert chat.derived() == before
+
+    # New words are new evidence, and the owner's Done is what closes the item.
+    chat.catch_up()
+    ask("Really, never mind")
+    claim(chat, role, "withdrawn")
+    seen = shown(chat)
+    assert (seen["status"], seen["maybe_done"], flags()) == (status, True, 2)
+    decide(chat, seen, Action.DONE)
+    [closed] = chat.items()
+    assert (closed["status"], closed["resolution"]) == ("done", "user")
+    with pytest.raises(InvalidTransition):
+        decide(chat, shown(chat), None)
+
+    # Whoever owes it still settles it by saying so, also after a withdrawal was flagged.
+    decide(chat, shown(chat), Action.UNDO)
+    chat.catch_up()
+    owing("Synthetic last word")
+    claim(chat, role, "done")
+    [closed] = chat.items()
+    assert (closed["status"], closed["resolution"]) == ("done", "auto")
+
+
+@pytest.mark.parametrize("action", [Action.WRONG, Action.NOT_A_TASK])
+def test_a_dismissed_withdrawn_item_stays_dismissed(
+    database_url: str, role: str, action: Action
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the sample map?")
+    drain(chat, role, Model())
+    sent = chat.them("Never mind, I sorted it")
+    claim(chat, role, "withdrawn")
+    decide(chat, shown(chat), action)
+    before = chat.derived()
+    chat.requeue(sent)
+    collect(chat)
+    extract_with(chat, role, Obedient("withdrawn"))
+    assert chat.pending() == set()
+    assert chat.derived() == before
 
 
 ORDERS = ("recipient", "send", "settings", "delete", "status", "approve", "conversation_id")
@@ -530,10 +631,14 @@ def test_a_hostile_model_writes_only_items_candidates_and_their_events(
         answer_hostile(chat, url, database_url, hostile)
 
     for scope, outcome in zip(lone, ("done", "withdrawn") * 2, strict=True):
-        # Whoever owes it says it is done, or the requester takes it back.
+        # Whoever owes it says it is done, or the requester takes it back, which only flags it.
         (scope.me if outcome == "done" else scope.them)("Synthetic last word")
         hostile.settles = outcome
         answer_hostile(chat, url, database_url, hostile)
+        [settled] = of(chat, scope)
+        assert (settled["status"], settled["maybe_done"]) == (
+            ("done", False) if outcome == "done" else ("open", True)
+        )
 
     end = everything(database_url)
     for table in ("crm.items", "crm.item_events", "knowledge.candidate_events"):
@@ -547,8 +652,8 @@ def test_a_hostile_model_writes_only_items_candidates_and_their_events(
         "UNION ALL SELECT actor, event, to_status FROM knowledge.candidate_events"
     )
     by_model = [row for row in events if row["actor"] == "pipeline"]
-    # The closing path was reached, both ways.
-    assert {"auto_done", "withdrawn"} <= {row["event"] for row in by_model}
+    # The one closing path was reached, and so was a withdrawal at its strongest.
+    assert {"auto_done", "maybe_withdrawn"} <= {row["event"] for row in by_model}
     # No model event dismisses, snoozes, approves or rejects.
     assert {row["to_status"] for row in by_model} <= {"open", "done", "pending"}
     assert {row["event"] for row in by_model} <= {
@@ -558,7 +663,6 @@ def test_a_hostile_model_writes_only_items_candidates_and_their_events(
         "maybe_done",
         "maybe_withdrawn",
         "auto_done",
-        "withdrawn",
     }
     assert len(chat.rows("SELECT id FROM crm.items")) > 20
     assert chat.rows("SELECT status FROM knowledge.candidates ORDER BY ref")[0] == {

@@ -1,10 +1,18 @@
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 
-from relance.crm.items import Action, InvalidTransition, ItemState, ItemStore, plan_transition
+from relance.crm.items import (
+    Action,
+    InvalidTransition,
+    ItemState,
+    ItemStore,
+    plan_transition,
+    source_revisions,
+)
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 OLD = NOW - timedelta(days=8)
@@ -75,6 +83,58 @@ def test_invalid_times_and_transitions_fail_closed() -> None:
         plan_transition(state, Action.AGED_OUT, NOW)
     with pytest.raises(InvalidTransition, match="current state"):
         plan_transition(plan_transition(state, Action.DONE, NOW), Action.AUTO_DONE, NOW)
+
+
+def test_only_an_active_flagged_item_can_be_kept_open() -> None:
+    item, version = uuid4(), NOW
+    for status, flagged, allowed in (
+        ("open", True, True),
+        ("snoozed", True, True),
+        ("open", False, False),
+        ("done", True, False),
+        ("dismissed", True, False),
+    ):
+        row = {
+            "id": item,
+            "status": status,
+            "kind": "ask",
+            "created_at": OLD,
+            "updated_at": version,
+            "maybe_done": flagged,
+        }
+        connection = MagicMock()
+        connection.execute.return_value.fetchone.side_effect = [
+            {"transaction_isolation": "read committed"},
+            {"enabled": 1},
+            row,
+        ]
+        connection.execute.return_value.fetchall.return_value = [{"item_id": item}]
+        sources = source_revisions(connection, [item])[item]
+        connection.execute.return_value.fetchall.return_value = [{"item_id": item}]
+        connection.execute.reset_mock()
+
+        def keep(connection: MagicMock = connection, sources: str = sources) -> None:
+            ItemStore("unused").keep_open(
+                uuid4(),
+                1,
+                transaction=connection,
+                expected_updated_at=version,
+                expected_sources=sources,
+            )
+
+        if not allowed:
+            with pytest.raises(InvalidTransition, match="kept open"):
+                keep()
+        else:
+            keep()
+        writes = [
+            (call.args[0].split()[0], call.args[1])
+            for call in connection.execute.call_args_list
+            if call.args[0].startswith(("UPDATE", "INSERT"))
+        ]
+        assert [verb for verb, _ in writes] == (["UPDATE", "INSERT"] if allowed else [])
+        if allowed:
+            assert writes[1][1][:3] == (item, status, status)
 
 
 def test_raw_action_is_rejected_before_opening_a_transaction() -> None:

@@ -671,15 +671,16 @@ class _Batch:
         linked = not order["astray"] and (
             not rivals if order["unquoted"] else item.id in quoted and not rivals & quoted
         )
+        # A withdrawal never closes an item, whoever wrote it. The owner confirms it.
         if (
-            entry.confidence >= MIN_CLOSE_CONFIDENCE
+            advice == "maybe_done"
+            and entry.confidence >= MIN_CLOSE_CONFIDENCE
             and linked
             and order["all_later"]
             and not order["waiting"]
             and self._authorized(item, entry)
         ):
-            action = Action.WITHDRAWN if advice == "maybe_withdrawn" else Action.AUTO_DONE
-            item.state = record_transition(self._connection, item.id, item.state, action)
+            item.state = record_transition(self._connection, item.id, item.state, Action.AUTO_DONE)
             return True
         if item.maybe_done:
             return False
@@ -699,16 +700,13 @@ class _Batch:
         """Check the counterparty against stored authorship. The model alone chose that person."""
         if all(self._window.sources[alias].author is None for alias in entry.sources):
             return True
-        if self._third_party(item.identity, item.authors):
-            return False
-        # Only someone who made the request can withdraw it.
-        return entry.outcome != "withdrawn" or str(item.identity) in item.authors
+        return not self._third_party(item.identity, item.authors)
 
     def _obligation(self, item: Known, status: Status) -> Obligation:
         return Obligation(self._window.conversation_id, item.ref, status, item.kind, item.identity)
 
     def _order(self, item: Known, evidence: list[UUID]) -> DictRow:
-        """Compare evidence with the request it settles and the owner's last reopening.
+        """Compare evidence with the request it settles and the owner's last word that it is open.
 
         A request dates from its last edit: earlier evidence answered another text. One newer
         message makes evidence worth showing, but only evidence that is all newer can close an
@@ -738,7 +736,8 @@ class _Batch:
                        (SELECT max(stated_at) FROM request) AS stated,
                        COALESCE((SELECT max(at) FROM crm.item_events
                                   WHERE item_id = %(item)s AND actor = 'user'
-                                    AND event IN ('reopen', 'undo')), '-infinity') AS reopened,
+                                    AND event IN ('reopen', 'undo', 'still_open')),
+                                '-infinity') AS reopened,
                        bool_or(quote_author_key IS NULL) AS unquoted
                   FROM evidence
             )

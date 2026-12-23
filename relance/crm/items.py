@@ -191,6 +191,46 @@ def record_transition(
     return updated
 
 
+def _lock_reviewed(
+    connection: psycopg.Connection[DictRow],
+    conversation: UUID,
+    ref: int,
+    *,
+    enabled_only: bool,
+    expected_updated_at: datetime | None,
+    expected_sources: str | None,
+) -> DictRow:
+    """Lock an item for an owner decision, or refuse if it changed since the owner saw it."""
+    if expected_sources is not None:
+        isolation = connection.execute("SHOW transaction_isolation").fetchone()
+        if isolation is None or isolation["transaction_isolation"] != "read committed":
+            raise InvalidTransition("Item review requires read committed isolation")
+    if enabled_only:
+        enabled = connection.execute(
+            "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
+            (conversation,),
+        ).fetchone()
+        if enabled is None:
+            raise ItemNotFound("No item matches this conversation and reference")
+    row = connection.execute(
+        "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
+        "closed_at, updated_at, maybe_done FROM crm.items "
+        "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
+        (conversation, ref),
+    ).fetchone()
+    if row is None:
+        raise ItemNotFound("No item matches this conversation and reference")
+    revision = row.pop("updated_at")
+    if expected_updated_at is not None and revision != expected_updated_at:
+        raise InvalidTransition("The item changed since its review")
+    if (
+        expected_sources is not None
+        and source_revisions(connection, [row["id"]]).get(row["id"]) != expected_sources
+    ):
+        raise InvalidTransition("The item sources changed since its review")
+    return row
+
+
 class ItemStore:
     def __init__(self, url: str) -> None:
         self._url = url
@@ -215,36 +255,49 @@ class ItemStore:
             else psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         )
         with context as connection:
-            if expected_sources is not None:
-                isolation = connection.execute("SHOW transaction_isolation").fetchone()
-                if isolation is None or isolation["transaction_isolation"] != "read committed":
-                    raise InvalidTransition("Item review requires read committed isolation")
-            if transaction is not None:
-                enabled = connection.execute(
-                    "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
-                    (conversation,),
-                ).fetchone()
-                if enabled is None:
-                    raise ItemNotFound("No item matches this conversation and reference")
-            row = connection.execute(
-                "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
-                "closed_at, updated_at FROM crm.items "
-                "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
-                (conversation, ref),
-            ).fetchone()
-            if row is None:
-                raise ItemNotFound("No item matches this conversation and reference")
+            row = _lock_reviewed(
+                connection,
+                conversation,
+                ref,
+                enabled_only=transaction is not None,
+                expected_updated_at=expected_updated_at,
+                expected_sources=expected_sources,
+            )
             item = row.pop("id")
-            revision = row.pop("updated_at")
-            if expected_updated_at is not None and revision != expected_updated_at:
-                raise InvalidTransition("The item changed since its review")
-            if (
-                expected_sources is not None
-                and source_revisions(connection, [item]).get(item) != expected_sources
-            ):
-                raise InvalidTransition("The item sources changed since its review")
-            state = ItemState(**row)
-            return record_transition(connection, item, state, action, until=until)
+            del row["maybe_done"]
+            return record_transition(connection, item, ItemState(**row), action, until=until)
+
+    def keep_open(
+        self,
+        conversation: UUID,
+        ref: int,
+        *,
+        transaction: psycopg.Connection[DictRow],
+        expected_updated_at: datetime,
+        expected_sources: str,
+    ) -> None:
+        """Clear "maybe done" because the owner says the item still stands. Its state stays."""
+        row = _lock_reviewed(
+            transaction,
+            conversation,
+            ref,
+            enabled_only=True,
+            expected_updated_at=expected_updated_at,
+            expected_sources=expected_sources,
+        )
+        if not row["maybe_done"] or row["status"] not in ACTIVE:
+            raise InvalidTransition("Only an active item marked maybe done can be kept open")
+        now = datetime.now(UTC)
+        transaction.execute(
+            "UPDATE crm.items SET maybe_done = false, "
+            "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
+            (now, row["id"]),
+        )
+        transaction.execute(
+            "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
+            "VALUES (%s, 'user', 'still_open', %s, %s, %s)",
+            (row["id"], row["status"], row["status"], now),
+        )
 
     def apply_due(self, action: Action, *, now: datetime, limit: int = 100) -> int:
         """Apply one time-based system transition to a batch of items that have reached it."""
