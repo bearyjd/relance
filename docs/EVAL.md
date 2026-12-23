@@ -31,8 +31,8 @@ Optional per message: `quote` (a mid), `mentions_me`. Tags include `adversarial`
 - `tests/fixtures/whatsapp/` contains fictional day-first Android and month-first
   iOS text exports with continuation lines and omitted media. The header layouts
   follow the [documented parser formats](https://docs.rs/rooftop/latest/rooftop/whatsapp/index.html).
-  P4 will use these as importer fixtures.
-- **Your labelled set lives in `data/eval/`, gitignored.** P5 ships a small local labelling UI.
+  The import tests use them.
+- **Your labelled set lives in `data/eval/`, gitignored.** The labelling page writes it: see step 7 in [HUMAN_STEPS.md](HUMAN_STEPS.md).
 
 ## Metrics (`scripts/eval.py`)
 

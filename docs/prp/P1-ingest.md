@@ -9,22 +9,40 @@ CI and guards, test doubles, schema and migrations, gateway, default-deny ingest
 Extraction, items, highlights, commands, WhatsApp, purge UI. No real Signal account.
 
 ## Acceptance criteria
-- [ ] P1-01 `make check` runs lint, types, unit, integration against fake-signal and `tests/invariants/`, and passes on a clean clone with no network keys.
-- [ ] P1-02 `guard.yml` fails a probe PR that deletes, skips or xfails an invariant test, lowers the coverage floor or baseline, or changes workflows together with other code. It does not execute PR code.
-- [ ] P1-03 The no-real-data check fails on a non-reserved phone number, a signal-cli data directory or a `.env` file, and passes on the repo.
-- [ ] P1-04 fake-signal replays every envelope kind in DESIGN Q1 and Q2 plus link-state changes; `docs/signal-cli-contract.md` pins v0.14.11; contract tests run against `SIGNAL_CLI_SOCKET` when set.
-- [ ] P1-05 The corpus generator is byte-identical for the same seed: ≥ 3,000 messages, about 40 fictional contacts and groups, planted ground truth, adversarial cases.
-- [ ] P1-06 No gateway input can produce a JSON-RPC call with `recipient`, `groupId` or `username`, or a method outside the allowlist (property test).
+A ticked criterion names the test on `main` that proves it. An open one gives the reason.
+
+- [x] P1-01 `make check` runs lint, types, unit, integration against fake-signal and `tests/invariants/`, and passes on a clean clone with no network keys.
+  - Test: `make check` and the CI jobs `lint`, `test`, `invariants`, `no-real-data` and `sast` pass on `main`; none holds a provider key.
+- [x] P1-02 `guard.yml` fails a probe PR that deletes, skips or xfails an invariant test, lowers the coverage floor or baseline, or changes workflows together with other code. It does not execute PR code.
+  - Test: `tests/unit/test_guard.py`: `test_weakening_is_refused`, `test_main_exit_codes`. `guard.yml` reads the pull request through git only. Two high-severity gaps outside this wording are open until the owner merges PR #13 (see WAIVERS).
+- [x] P1-03 The no-real-data check fails on a non-reserved phone number, a signal-cli data directory or a `.env` file, and passes on the repo.
+  - Test: `tests/invariants/test_no_real_data.py`: `test_real_looking_numbers_fail`, `test_private_paths_fail`, `test_this_repository_and_its_history_are_clean`.
+- [x] P1-04 fake-signal replays every envelope kind in DESIGN Q1 and Q2 plus link-state changes; `docs/signal-cli-contract.md` pins v0.14.11; contract tests run against `SIGNAL_CLI_SOCKET` when set.
+  - Test: `tests/integration/test_signal_contract.py`: `test_replay`, `test_receive_health_scenarios`, `test_receive_link_loss`, `test_read_contract_with_fake`. The check against a real socket is the same file with `--live`; nobody has run it.
+- [x] P1-05 The corpus generator is byte-identical for the same seed: ≥ 3,000 messages, about 40 fictional contacts and groups, planted ground truth, adversarial cases.
+  - Test: `tests/unit/test_fake_extraction.py`: `test_corpus_matches_generator`.
+- [x] P1-06 No gateway input can produce a JSON-RPC call with `recipient`, `groupId` or `username`, or a method outside the allowlist (property test).
+  - Test: `tests/invariants/test_signal_send_shape.py`: `test_addressable_parameters_are_rejected`, `test_methods_and_types_are_restricted`; `tests/unit/test_signal_gateway.py`: `test_http_gateway`. They use tables of cases, not random input.
 - [ ] P1-07 After replaying the corpus with a partial allowlist, canary strings from non-enabled conversations appear in no table, log or file.
-- [ ] P1-08 A quote in an enabled chat of a message from a non-enabled group stores no quoted text.
+  - Open: Partly tested. `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api` searches four ingest tables, and `tests/integration/test_observability_db.py`: `test_a_corpus_run_with_failures_logs_no_body_name_or_number` searches the logs. No test searches every table and file.
+- [x] P1-08 A quote in an enabled chat of a message from a non-enabled group stores no quoted text.
+  - Test: `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api`.
 - [ ] P1-09 Each row of the DESIGN Q2 table has a test.
-- [ ] P1-10 Remote delete and admin delete erase the body, including delete-before-message. A disappearing message is still stored after its timer.
-- [ ] P1-11 Bodies and filenames are unreadable in a raw database dump.
-- [ ] P1-12 A new number on a known ACI updates one contact; a known number on a new ACI does not merge; merge then undo restores the start state.
+  - Open: Two parts of the table are not built: the `fyi` item for a voice note, and "maybe done" from your reaction. Both create or change items, so they wait for PR #61. `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle` and `tests/unit/test_signal_message_types.py` cover most of the storage rows.
+- [x] P1-10 Remote delete and admin delete erase the body, including delete-before-message. A disappearing message is still stored after its timer.
+  - Test: `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle`; `tests/invariants/test_signal_retraction.py`: `test_admin_delete_must_be_a_group_event`.
+- [x] P1-11 Bodies and filenames are unreadable in a raw database dump.
+  - Test: `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api` (bodies); `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle` (filenames).
+- [x] P1-12 A new number on a known ACI updates one contact; a known number on a new ACI does not merge; merge then undo restores the start state.
+  - Test: `tests/integration/test_signal_identity.py`: `test_acl_aci_observations_and_reversible_merge`.
 - [ ] P1-13 Web: every state change needs a session and CSRF token; unknown Host is rejected; non-enabled names are listed but not stored.
-- [ ] P1-14 Silence or an authorisation error from fake-signal raises one contentless ntfy alert.
-- [ ] P1-15 When ingest or Postgres is down the gateway unsubscribes, and resumes afterwards.
+  - Open: Built, partly tested. Every form goes through one check, but no test sends a wrong token to the knowledge edit, bridged room, or import date and import confirmation forms. `tests/unit/test_web_browser.py`: `test_host_sessions_and_csrf_on_every_browser_mutation` covers the Phase 1 forms, the Host check and the unstored names.
+- [x] P1-14 Silence or an authorisation error from fake-signal raises one contentless ntfy alert.
+  - Test: `tests/integration/test_signal_contract.py`: `test_simulated_link_incident_sends_one_content_free_alert`.
+- [x] P1-15 When ingest or Postgres is down the gateway unsubscribes, and resumes afterwards.
+  - Test: `tests/unit/test_ingest_pull.py`: `test_database_loss_closes_an_idle_gateway_stream`; `tests/unit/test_signal_gateway.py`: `test_http_disconnect_closes_real_unix_connection`; `tests/smoke/check_signal.sh` stops PostgreSQL and `tests/smoke/check_relay.sh` stops ingest.
 - [ ] P1-16 `podman compose up` brings the stack up against fake-signal with only the UI published, on loopback.
+  - Open: Partly tested. `make smoke` brings the stack up. `compose.yaml` publishes only the UI, on loopback, but no test asserts that; it belongs to P5-08.
 
 ## PRs
 1. `ci-and-guards`: skeleton, Makefile, `ci.yml`, `security.yml`, `eval.yml` (reports "no baseline"), `guard.yml`, `release.yml`, Dependabot, no-real-data check, `.env.example`, AGPL licence, repo settings via `gh`.
