@@ -38,7 +38,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T6 | Non-enabled conversation persisted | Filter before any write or log; no raw-envelope logging; signal-cli verbosity pinned off; request-body logging off | Ciphertext cache (DESIGN R2) |
 | T7 | Work content enters | Default-deny; enabling is explicit per conversation | A colleague writing in an enabled personal chat |
 | T8 | Wrong identity merge leaks notes | No automatic merges across ACI or channel; undoable | Your own mistake, until undone |
-| T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights already sent; vault copies stripped of their ID or synced elsewhere; labelled segments while the labelling page is off; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
+| T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights and drafts already sent; vault copies stripped of their ID or synced elsewhere; labelled segments while the labelling page is off; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
 | T10 | Web: stolen session, CSRF, XSS, DNS rebinding, IDOR | Single user, Argon2, CSRF tokens, autoescape, CSP, Host allowlist, loopback bind | Anyone on your tailnet can reach the login page |
 | T11 | Markdown or HTML injection into the vault (Obsidian plugins can execute code) | Active characters become numeric entities, blockquoting, no code fences or embeds from source text | A plugin that evaluates plain text |
 | T12 | SSRF through the LLM, Matrix or ntfy address | Env-only, not editable in UI | Whoever edits `.env` |

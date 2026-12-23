@@ -169,10 +169,12 @@ GRANTS = (
     # revisions to drop stale corrections. A body counts only as present or erased there: this
     # role never needs to decrypt one. Candidate text is readable because expiry looks for text
     # left to trim.
-    "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge TO relance_worker",
+    "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge, relay TO relance_worker",
     # Its only write to messages: erase bodies that are old enough.
     "GRANT EXECUTE ON FUNCTION ingest.expire_bodies(timestamptz, integer, integer) "
     "TO relance_worker",
+    # Its only reach into the relay: erase drafts that may no longer be sent.
+    "GRANT EXECUTE ON FUNCTION relay.prune_drafts() TO relance_worker",
     "GRANT SELECT ON core.compose_deployment TO relance_worker",
     "GRANT SELECT, UPDATE (seq) ON core.extraction_cursor TO relance_worker",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON core.extraction_pending TO relance_worker",
@@ -214,6 +216,8 @@ GRANTS = (
     "GRANT SELECT, INSERT, DELETE ON relay.highlights TO relance_relay",
     "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz, timestamptz), "
     "relay.pending_candidates(timestamptz) TO relance_relay",
+    # It asks for a draft and takes the answer, once. It never reads what the draft came from.
+    "GRANT EXECUTE ON FUNCTION relay.request_draft(bigint), relay.take_draft() TO relance_relay",
     # The vault reads a note only through a claim that rechecks consent and erasure.
     "GRANT USAGE ON SCHEMA core, knowledge TO relance_vault",
     "GRANT SELECT ON core.compose_deployment TO relance_vault",
@@ -261,6 +265,8 @@ EXTRACTION_GRANTS = (
     ("SELECT, INSERT, UPDATE", "knowledge.candidate_dependencies"),
     ("SELECT, INSERT, UPDATE", "knowledge.candidate_extracted_sources"),
     ("SELECT, INSERT", "knowledge.candidate_offers"),
+    # Without this no draft can be stored, whatever the relay asks for.
+    ("EXECUTE", "FUNCTION relay.waiting_drafts(), relay.finish_draft(bigint, text)"),
 )
 
 

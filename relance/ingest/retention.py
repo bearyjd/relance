@@ -1,4 +1,4 @@
-"""Erase message bodies the owner no longer wants kept. Items and notes stay."""
+"""Erase message bodies the owner no longer wants kept, and drafts nobody may see any more."""
 
 import os
 import re
@@ -38,3 +38,10 @@ def expire_bodies(url: str, *, days: int, now: datetime, limit: int = 100) -> in
                 break
             erased += int(row[0])
     return erased
+
+
+def prune_drafts(url: str) -> int:
+    """Erase drafts that were not sent and no longer may be, and return how many rows changed."""
+    with psycopg.connect(url, **LIMITS) as connection:
+        row = connection.execute("SELECT relay.prune_drafts()").fetchone()
+    return 0 if row is None else int(row[0])

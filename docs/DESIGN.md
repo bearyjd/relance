@@ -90,6 +90,9 @@ rolls back as a whole, so a restart resumes from the database.
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
 | `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
+| `expire_bodies`: retention, below | 10 min | always |
+| `prune_drafts`: text of drafts that were not sent and no longer may be | 30 s | always |
+| `write_drafts`: the replies `draft N` asked for | 5 s | simulator with `compose.extraction.yaml` and `RELANCE_CRM_ENABLED` |
 | `extract`: one segment of each conversation with waiting work | 10 s, at once while there is work | simulator with `compose.extraction.yaml`, and at least one consumer on |
 
 Both settings accept `true` (the default) or `false`. Erasures reach items and knowledge even when
@@ -400,7 +403,7 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
 - The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
-- `why N` returns who, when, confidence and a link, not message text. `draft N` is to be written by the worker at the relay's request, so the relay never holds the body key. Until extraction is dispatched it answers that drafts are unavailable.
+- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key; see [Drafts](#drafts). Unless the simulator extracts, it answers that drafts are unavailable.
 - Highlights carry names and summaries only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source, and no candidate whose source was edited after it was proposed.
 
 | Highlight | When (owner's time zone) | Content |
@@ -415,6 +418,30 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - `relay.highlights` holds one row per scheduled occurrence, named by its local date, and one per announced item or candidate. The row is committed with the outbound row before sending, so neither a restart nor a clock change repeats or skips an occurrence. A daily highlight missed while the relay was down goes out late the same day, and a weekly review until the next one. An occurrence with nothing to say is settled silently.
 - The cap counts highlights, not command acknowledgements, per local day. A highlight that certainly never reached Signal (the gateway was unreachable, or it answered that it had not asked Signal to send) is released and tried again; any other failure may have been a delivery, so it is not repeated. A crash between the commit and the send can therefore lose one highlight.
 - **Residual:** text you forward to Note to Self that is exactly a command will run.
+
+### Drafts
+
+Drafts exist only in the simulator with `compose.extraction.yaml`. A live relay or worker refuses that
+setting, and without it the worker has no right to store a draft.
+
+1. **Request.** The relay checks the command like `done N`, so a stale one is refused, then records the
+   item, its version and the version of the conversation row in `relay.drafts`. It answers with one line.
+   A closed item, or one whose cited messages have no text left, is refused.
+2. **Writing.** The worker reads the messages the item cites through `IngestReader` and gives only those
+   to `FakeLLM`. The database stores the reply, once, if the request still stands.
+3. **Sending.** The relay deletes the row, takes its text and records the outbound message in one
+   transaction, then posts to Note to Self. Links become `[link]`. If there is no draft it says so.
+
+- **A request stands** for 5 minutes, while consent, the item and every message behind it are unchanged.
+  An edit, an erasure, retention, `done`, or turning the conversation off and on again ends it. Both the
+  write and the send check this under the conversation lock that ingest takes for its changes.
+- **Restarts.** Like every relay message a draft is sent at most once. A crash after the row is deleted, or
+  a gateway that cannot be reached, loses it; ask again.
+- **Stored text** is not encrypted, because the relay has no key. It normally lasts a few seconds. The table is
+  unlogged, so the text stays out of the write-ahead log, and `prune_drafts` erases it within 30 seconds of the
+  request no longer standing, even when the relay is down.
+- **Residual:** a change in the moment between that transaction and the send cannot recall the message, and
+  a draft already in Note to Self stays there.
 
 ## Knowledge sinks
 

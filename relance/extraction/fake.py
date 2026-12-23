@@ -84,6 +84,17 @@ class FakeLLM:
         permit.send(lambda: None)
         return Deferred(partial(self.extract, request))
 
+    async def draft(self, kind: str, texts: list[str]) -> object:
+        """Suggest the owner's next message about the newest of these messages."""
+        text = texts[-1].strip()
+        if kind == "waiting_on_them":
+            return f"Just following up on this: {text}"
+        if kind == "commitment":
+            return f"I have not forgotten this: {text}"
+        if text.casefold().startswith(("could you ", "can you ")):
+            return f"Yes, I can {text.split(None, 2)[2].rstrip('?.! ')}."
+        return "Thanks, let me check and get back to you."
+
     async def extract(self, request: ExtractionInput) -> object:
         now = datetime.fromisoformat(request["now"])
         if now.utcoffset() is None:
