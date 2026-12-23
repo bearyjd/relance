@@ -25,7 +25,9 @@ podman compose up -d --build
 ```
 
 Open `http://localhost:8000` and sign in with `relance-simulator`. Choose a fictional conversation in
-Settings. Only this address is published, and only on this computer. Before you go on, remove the
+Settings. Only this address is published, and only on this computer. Each container has memory, CPU
+and process limits. Rootless Podman can apply them only if `podman info` lists `cpu`, `memory` and
+`pids` under `cgroupControllers`. Before you go on, remove the
 simulator and its data. With podman-compose, `down -v` leaves the vault volume behind, so name it. The
 prefix is the project name, by default the name of the checkout directory:
 

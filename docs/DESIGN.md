@@ -116,6 +116,22 @@ conversation with queued messages for which a provider attempt has failed. Setti
 failed segments of enabled conversations; the web role reads only the conversation and attempt count
 of that queue.
 
+### Containers
+
+Every Compose service runs as a non-root user on a read-only root, with all capabilities dropped,
+`no-new-privileges`, memory, CPU and process limits and a digest-pinned image or base image.
+`tests/unit/test_compose_hardening.py` checks every compose file, each laid over `compose.yaml`,
+and holds the only exceptions, each with its reason. What stays writable or privileged:
+
+| Service | Kept | Why |
+|---|---|---|
+| `postgres` | writes its data volume, and `/run/postgresql` and `/tmp` in memory | it is the database, and it creates its socket there. It runs as the image's `postgres` user (70), so it needs no root and no capability |
+| `initialize` | root with `CHOWN`, `DAC_OVERRIDE`, `FOWNER`; writes the secret, socket and vault volumes | new volumes belong to root. It hands them to the application user and reads the secrets again on a later start. It has no network |
+| `migrate` | root with the same three; writes the field key volume | it creates the field key in a root-owned volume and reads the 0400 database passwords. It reaches only the database network |
+| `vault`, `fake-signal` | write the vault volume and the simulator socket volume | that is their output |
+| `gateway`, `web`, and `ingest` with the bridge | a network that is not internal | the ntfy ping, the published UI port (loopback only, the only published port), the owner's homeserver |
+| overlays | host paths: the live signal-cli socket, the Matrix token, `data/eval` (writable) | they live outside Compose |
+
 ## Q1. Signal access
 
 **Recommendation:** signal-cli linked device, JSON-RPC over a unix socket, pinned version, run with `--ignore-attachments --ignore-stories --ignore-avatars --ignore-stickers --receive-mode=manual`.
