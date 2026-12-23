@@ -29,6 +29,14 @@ URL = re.compile(
     r"|\b\d{1,3}(?:\.\d{1,3}){3}\b",
     re.IGNORECASE,
 )
+# Chinese and Japanese end a sentence with U+3002 and put no space after it, and a phone may read
+# that stop as a dot. A space is added after it, so no domain can form across it and the next
+# sentence is not taken for a top-level domain. Two places keep it as it is: between ASCII, as in
+# a typed host name, which URL then judges, and before a closing quote or bracket.
+STOP = re.compile(
+    r"\u3002(?![)\]\u2019\u201d\u3009\u300b\u300d\u300f\u3011])(?!(?<=[a-z0-9-].)[a-z]{2})",
+    re.IGNORECASE,
+)
 # Characters Unicode draws as nothing (Default_Ignorable_Code_Point) that are not format
 # characters: joiners, variation selectors, letter fillers and reserved ones.
 INVISIBLE = re.compile(
@@ -133,7 +141,7 @@ def plain(text: str, limit: int) -> str:
         for char in text
         if unicodedata.category(char) not in {"Cf", "Cs"}
     )
-    words = [LINK if _linked(word) else word for word in text.split()]
+    words = [LINK if _linked(word) else word for word in STOP.sub("\u3002 ", text).split()]
     joined = " ".join(words)
     return joined if len(joined) <= limit else joined[: limit - 1].rstrip() + "…"
 

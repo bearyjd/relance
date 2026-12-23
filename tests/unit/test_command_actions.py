@@ -279,6 +279,8 @@ def test_a_reference_needs_one_match_and_one_way_to_tell_if_it_is_stale() -> Non
         ("See evil.c\ufe0fom now", "See [link] now"),
         ("See evil.c\u034fom now", "See [link] now"),
         ("See evil.\U000e0100com now", "See [link] now"),
+        # Two sentences with no space between them are kept, not taken for a domain.
+        ("了解しました。明日送ります。", "了解しました。 明日送ります。"),
     ],
 )
 def test_other_peoples_text_becomes_one_line_without_links(text: str, shown: str) -> None:
