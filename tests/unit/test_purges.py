@@ -258,8 +258,8 @@ def test_missing_targets_and_refused_requests() -> None:
     with pytest.raises(PurgeUnavailable):
         tables.page()
     busy = MagicMock()
-    for error in (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
-        busy.execute.side_effect = [None, error]
+    for refusal in (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
+        busy.execute.side_effect = [None, refusal]
         with pytest.raises(PurgeBusy):
             view.record(busy, "contact", TARGET, SEEN)
     assert view.running(connection)[0]["requested_at"].startswith("2026-02-03")
