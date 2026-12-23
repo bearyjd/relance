@@ -233,11 +233,12 @@ def test_knowledge_uses_one_trusted_snapshot_and_retains_uncited_dependencies(
                 ).fetchone()
             assert revisions is not None and revisions[0] >= 2
             with psycopg.connect(url) as connection:
-                row = connection.execute(
-                    "SELECT id, ref FROM knowledge.candidates WHERE conversation_id = %s", (scope,)
-                ).fetchone()
-                assert row is not None
-                candidate, ref = row
+                # The conversation has later candidates too, and heap order is not insert order.
+                [(candidate, ref)] = connection.execute(
+                    "SELECT id, ref FROM knowledge.candidates "
+                    "WHERE conversation_id = %s AND body = %s",
+                    (scope, body),
+                ).fetchall()
                 assert set(
                     connection.execute(
                         "SELECT message_id FROM knowledge.candidate_dependencies "

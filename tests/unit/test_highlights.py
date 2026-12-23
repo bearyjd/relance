@@ -166,6 +166,29 @@ def test_ordinary_text_survives_on_one_line() -> None:
     assert plain("a\u034fb\u3164c\ufe0fd\U000e0100e", 160) == "abcde"
 
 
+@pytest.mark.parametrize(
+    "text,shown",
+    [
+        # Two sentences with no space between them are not a domain.
+        ("了解しました。明日送ります。", "了解しました。 明日送ります。"),
+        ("好的。我明天发给你。", "好的。 我明天发给你。"),
+        ("資料はPDF。よろしく", "資料はPDF。 よろしく"),
+        ("了解。OKです", "了解。 OKです"),
+        ("「はい。」と言った。", "「はい。」と言った。"),
+        # Where the stop could still join a domain, the space keeps a phone from linking it.
+        ("evil。中国", "evil。 中国"),
+        ("例子。com", "例子。 com"),
+        ("例子｡中国", "例子。 中国"),
+        ("evil。\u092d\u093e\u0930\u0924", "evil。 \u092d\u093e\u0930\u0924"),
+        # A link costs only the sentence that holds it.
+        ("了解。evil.comを見て。明日。", "了解。 [link] 明日。"),
+        ("詳細はexample。comです。", "[link]"),
+    ],
+)
+def test_an_ideographic_full_stop_ends_a_sentence(text: str, shown: str) -> None:
+    assert plain(text, 160) == shown
+
+
 def test_the_digest_lists_what_is_due_today_then_the_oldest() -> None:
     rows = [item(n) for n in range(1, 8)]
     rows.append(item(12, due_at=NOW + timedelta(hours=3), channel="whatsapp", name="Sam"))
