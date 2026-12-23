@@ -336,7 +336,7 @@ back in it. Do not return a restored copy to service until those deletions have 
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0025:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0026:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
