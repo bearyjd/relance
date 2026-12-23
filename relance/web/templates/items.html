@@ -38,6 +38,9 @@
           <input type="hidden" name="evidence" value="{{ row.source_revision }}">
           {% if row.status in ("open", "snoozed") %}
             <button name="action" value="done">Done</button>
+            {% if row.maybe_done %}
+              <button class="quiet" name="action" value="still_open">Still open</button>
+            {% endif %}
             {% if row.status == "open" %}
               <button class="quiet" name="action" value="snooze">Snooze 24 hours</button>
             {% else %}

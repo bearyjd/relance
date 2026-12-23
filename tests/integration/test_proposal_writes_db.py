@@ -852,15 +852,19 @@ def test_resolution_needs_a_clear_link_and_respects_an_owner_reopening(
     assert chat.derived() == before
     ItemStore(database_url).apply_owner_action(chat.scope, first, Action.DONE)
 
-    # The requester can withdraw what they asked for, but not on a weak signal.
+    # The requester can say it is no longer needed, but only the owner closes it.
     chat.catch_up()
     chat.them("Perhaps skip the room")
     weak = settled(1, "m5", outcome="withdrawn", confidence=0.6)
     assert chat.write(answer((), [weak])) == Written(0, 1, 0)
     assert chat.events(second)[-1] == ("pipeline", "maybe_withdrawn")
     chat.them("No need to book the room any more")
-    assert chat.write(answer((), [settled(1, "m6", outcome="withdrawn")])) == Written(0, 1, 0)
-    assert [row["resolution"] for row in chat.items()] == ["user", "withdrawn"]
+    assert chat.write(answer((), [settled(1, "m6", outcome="withdrawn")])) == Written(0, 0, 0)
+    assert [(row["status"], row["maybe_done"]) for row in chat.items()] == [
+        ("done", True),
+        ("open", True),
+    ]
+    assert chat.events(second).count(("pipeline", "maybe_withdrawn")) == 1
 
 
 @pytest.mark.parametrize("order", [(1, 2), (2, 1)])
