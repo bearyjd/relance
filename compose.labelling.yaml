@@ -4,4 +4,7 @@ services:
     environment:
       RELANCE_LABELLING: "true"
     volumes:
-      - ./data/eval:/app/data/eval:Z
+      # The parent, not data/eval: a bind source that is a link is followed before the container
+      # starts, while a link inside the mount reaches the app, which refuses it. A link at data
+      # itself is still followed, so the steps in docs/HUMAN_STEPS.md check for it first.
+      - ./data:/app/data:Z

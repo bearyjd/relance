@@ -180,16 +180,29 @@ enabled conversations into the eval set described in [EVAL.md](EVAL.md). It
 writes only `data/eval/labelled.jsonl` in this checkout, which git ignores.
 
 For a host-side web process, set `RELANCE_LABELLING=true` and restart it. For
-rootless Podman, create the directory, hand it to the container user, and add the
-overlay:
+rootless Podman, run this in the checkout. It creates the directory, hands it to
+the container user and adds the overlay:
 
 ```sh
-mkdir -p data/eval && podman unshare chown -R 10001:10001 data/eval
-relance -f compose.labelling.yaml up -d
+if [ -L data ] || [ -L data/eval ]; then
+  echo "Stopped: data and data/eval must be real directories, not links" >&2
+else
+  mkdir -p data/eval && chmod o+rx data &&
+    podman unshare chown -R 10001:10001 data/eval &&
+    relance -f compose.labelling.yaml up -d
+fi
 ```
 
-`data` and `data/eval` must be real directories. If either is a link, for example into a synced
-folder, the container engine follows it and message text is written there.
+`data` and `data/eval` must be real directories, not links, for example into a synced folder. The
+page refuses a link at `data/eval`. It cannot see one at `data`: Compose follows that link before
+the container starts, and message text would be written where it points. Only the check above stops
+that, so run the whole block again for any later `up` with this overlay, not its last line alone. The
+overlay gives the web service all of `data`, so keep nothing else there. If either was a link before,
+deletions no longer reach a file written through it: delete `labelled.jsonl` where the link points.
+
+If you turned the page on before the overlay mounted all of `data`, run the whole block before your
+next `up` with it. The container user now has to enter `data`, which may be private to you. Without
+that, `/label` cannot open the set, and deletions and retention no longer reach it.
 
 Open `/label`, pick a conversation, mark the first and last message of a segment,
 and fill in what extraction should produce. When you are done, restart without the
@@ -310,6 +323,8 @@ database. There is no release yet, so you upgrade from `main`.
    ```
 
 4. Check the worker as shown under [Background worker](#background-worker), then sign in.
+5. If you use the labelling page, run the whole block in [step 7](#7-label-your-evaluation-set) again.
+   The `up` above leaves the page off, and the overlay now needs `data` opened to the container user.
 
 Never add `-v` to `down` on the live stack: it deletes the database and the key. To delete everything on
 purpose, run `relance down -v` and then `podman volume rm relance-live_vault`, or your notes stay on disk.
@@ -321,7 +336,7 @@ back in it. Do not return a restored copy to service until those deletions have 
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0026:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0028:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -360,7 +375,8 @@ settings that `compose.yaml` gives the `web` service.
 
 The Compose migration service keeps the database bootstrap credential. Web,
 ingest, the worker, the vault and the relay use separate generated database users.
-The worker, the vault and the relay have no field key. The first provisioning
+The worker, the vault and the relay have no field key; only the simulator overlay
+`compose.extraction.yaml` gives it to the worker. The first provisioning
 transaction binds the database to its deployment mode, owner ACI, and field
 key. Preserve the `field` volume together with the database backup. A database
 with a missing or different field key must recover its matching key before
@@ -384,7 +400,15 @@ relance exec -T worker python -c \
 ```
 
 It reports extraction dispatch as `disabled` and counts the messages waiting for it.
-`retention` shows the job that erases old text. The status is `degraded` while a job is failing or
+
+To see items and note candidates from the synthetic conversations, add `compose.extraction.yaml` to
+the simulator stack. A conversation is read once it has been quiet for 10 minutes. It uses simple
+rules, not a model, and nothing leaves the machine. With it, `draft 12` in Note to Self answers with a
+suggested reply; without it, drafts are unavailable. A live stack with this file refuses to
+start. The overlay also gives the worker the field key and more database rights. To take both back,
+run `up -d` without it.
+
+`retention` shows the jobs that erase old text and unsent drafts. The status is `degraded` while a job is failing or
 overdue. If a job stays overdue with no failures, it is hanging: restart the `worker` service.
 
 ## Knowledge vault

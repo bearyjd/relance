@@ -1,10 +1,14 @@
 """Build a single-conversation extraction request with local identifiers."""
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import UUID
 
+from relance.ingest.versions import SourceRevision
+
+from .examples import MAX_EXAMPLES, ScopedExample
 from .provider import ExtractionInput, OpenItem
 from .provider import Message as PromptMessage
 from .reader import Snapshot
@@ -52,6 +56,8 @@ class Window:
     participants: dict[str, UUID | None] = field(repr=False)
     references: dict[int, int] = field(repr=False)
     knowledge_generation: int | None = None
+    # Every message behind the examples in the prompt.
+    example_sources: frozenset[SourceRevision] = field(default=frozenset(), repr=False)
 
 
 def build_window(
@@ -60,6 +66,7 @@ def build_window(
     open_items: list[OpenReference],
     *,
     timezone: str,
+    examples: Sequence[ScopedExample] = (),
 ) -> Window:
     if snapshot is None:
         raise UnavailableWindow("The conversation is unavailable for extraction")
@@ -69,6 +76,10 @@ def build_window(
         raise UnavailableWindow("Invalid extraction window size")
     if any(item.conversation_id != snapshot.conversation_id for item in open_items):
         raise UnavailableWindow("Open items must belong to the extraction conversation")
+    if len(examples) > MAX_EXAMPLES or any(
+        row.conversation_id != snapshot.conversation_id for row in examples
+    ):
+        raise UnavailableWindow("Examples must belong to the extraction conversation")
     ordered = sorted(snapshot.messages, key=lambda row: (row.sent_ts_ms, row.id))
     if len({row.id for row in ordered}) != len(ordered):
         raise UnavailableWindow("Ingest snapshot contains duplicate messages")
@@ -156,7 +167,7 @@ def build_window(
         "conversation": {"type": policy.type, "knowledge": policy.knowledge_enabled},
         "participants": list(participants),
         "open_items": prompt_items,
-        "examples": [],
+        "examples": [row.example.model_dump() for row in examples],
         "context": messages[: len(context)],
         "new": messages[len(context) :],
     }
@@ -176,6 +187,7 @@ def build_window(
         participants,
         references,
         snapshot.knowledge_generation,
+        frozenset(source for row in examples[: len(request["examples"])] for source in row.sources),
     )
 
 
@@ -183,6 +195,9 @@ def _fit_context(
     request: ExtractionInput, sources: dict[str, SourceVersion], references: dict[int, int]
 ) -> None:
     while len(json.dumps(request, ensure_ascii=True, allow_nan=False)) > MAX_WINDOW_BYTES:
+        if request["examples"]:
+            request["examples"].pop()
+            continue
         if not request["context"] and request["open_items"]:
             del references[request["open_items"].pop()["ref"]]
             continue

@@ -318,6 +318,8 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
             "knowledge.relay_decide_candidate",
             "relay.open_items",
             "relay.pending_candidates",
+            "relay.request_draft",
+            "relay.take_draft",
         ]
     for statement in (
         "SELECT body_enc FROM ingest.messages",

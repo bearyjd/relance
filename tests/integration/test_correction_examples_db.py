@@ -122,7 +122,7 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
                 == "question"
             )
             assert b"Synthetic answer" not in blobs["right_enc"]
-        assert corrections.load(conversation) == [
+        assert [row.example for row in corrections.load(conversation)] == [
             CorrectionExample(
                 action="wrong",
                 excerpt=original,

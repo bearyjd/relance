@@ -22,11 +22,14 @@ SOURCES = frozenset({"relance", "uvicorn", "asyncio", "httpx2", "psycopg", "alem
 JOBS = frozenset(
     {
         "collect",
+        "extract",
         "wake_items",
         "age_out_items",
         "expire_candidates",
         "expire_bodies",
         "deliver_vault",
+        "prune_drafts",
+        "write_drafts",
     }
 )
 EVENTS = frozenset(
@@ -36,7 +39,13 @@ EVENTS = frozenset(
         "bridge_history_cut_short",
         "bridge_read_failed",
         "command_failed",
+        "draft_delivery_failed",
+        "draft_failed",
+        "draft_not_confirmed",
         "extraction_dispatch_disabled",
+        "extraction_dispatch_simulated",
+        "extraction_output_at_limit",
+        "extraction_segment_failed",
         "gateway_stream_interrupted",
         "highlight_not_confirmed",
         "highlight_not_sent",

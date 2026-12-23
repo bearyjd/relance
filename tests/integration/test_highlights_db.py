@@ -121,6 +121,10 @@ class World:
     def named(self, title: str) -> list[datetime]:
         return [at for at, text in self.sent if text.startswith(TAG) and title in text]
 
+    def batches(self) -> list[str]:
+        """The candidate highlights. The weekly review only counts candidates."""
+        return [text for _, text in self.sent if "to review: " in text]
+
     def message(self, at: datetime, text: str = BODY) -> tuple[UUID, int]:
         self.messages += 1
         stamp = int(at.timestamp() * 1000) + self.messages
@@ -156,10 +160,19 @@ class World:
                 (self.conversation, self.identity, subject, at, at),
             ).fetchone()
             assert row is not None
-            connection.execute(
-                "INSERT INTO knowledge.candidate_sources VALUES (%s, %s)", (row[1], source)
-            )
+            for table in ("candidate_sources", "candidate_dependencies"):
+                connection.execute(
+                    f"INSERT INTO knowledge.{table} "  # noqa: S608
+                    "(candidate_id, message_id, source_version_set) VALUES (%s, %s, true)",
+                    (row[1], source),
+                )
         return int(row[0])
+
+    def notes(self, now: datetime) -> list[int]:
+        """The candidates a highlight may show, read as the relay."""
+        with psycopg.connect(self.relay) as connection:
+            rows = connection.execute("SELECT ref FROM relay.pending_candidates(%s)", (now,))
+            return [row[0] for row in rows]
 
     def execute(self, statement: str, *values: object) -> list[tuple[Any, ...]]:
         with psycopg.connect(self.admin) as connection:
@@ -492,10 +505,7 @@ def test_erased_disabled_ignored_and_closed_sources_are_left_out(world: World) -
             items = connection.execute(
                 "SELECT ref FROM relay.open_items('-infinity', %s)", (at(0),)
             ).fetchall()
-            notes = connection.execute(
-                "SELECT ref FROM relay.pending_candidates(%s)", (at(0),)
-            ).fetchall()
-        return [row[0] for row in items], [row[0] for row in notes]
+        return [row[0] for row in items], world.notes(at(0))
 
     assert visible() == ([kept, erased], [note, other])
     delete = {"timestamp": stamp + 50, "targetTimestamp": stamp}
@@ -521,3 +531,72 @@ def test_erased_disabled_ignored_and_closed_sources_are_left_out(world: World) -
     world.execute("DELETE FROM crm.contact_prefs WHERE contact_id = %s", world.contact)
     assert world.ingest.disable(world.conversation)
     assert visible() == ([], [])
+
+
+@pytest.mark.parametrize("cited", [True, False], ids=["citation", "context"])
+def test_a_candidate_whose_source_was_edited_is_not_shown(world: World, cited: bool) -> None:
+    source, stamp = world.message(at(-2))
+    edited = world.candidate(at(-1), "Edited away")
+    kept = world.candidate(at(-1), "Prefers tea")
+    # The proposal recorded the revision it read, for what it cites and for its context alike.
+    for table in ("candidate_sources", "candidate_dependencies")[0 if cited else 1 :]:
+        world.execute(
+            f"INSERT INTO knowledge.{table} (candidate_id, message_id, source_version_set) "  # noqa: S608
+            "SELECT id, %s, true FROM knowledge.candidates WHERE ref = %s",
+            source,
+            edited,
+        )
+    assert world.notes(at(0)) == [edited, kept]
+    data = {"timestamp": stamp + 50, "message": "canary edited text"}
+    edit = {"targetSentTimestamp": stamp, "dataMessage": data}
+    assert world.ingest.ingest({"sourceUuid": world.sender, "editMessage": edit}) == source
+    assert world.notes(at(0)) == [kept]
+    world.run(at(18))
+    [text] = world.batches()
+    assert "1 note to review" in text and "Prefers tea" in text and "Edited away" not in text
+    # A new extraction reads the edited message, and the candidate is announced the next day.
+    for table in ("candidate_sources", "candidate_dependencies"):
+        world.execute(
+            f"UPDATE knowledge.{table} link SET source_edited_at = message.edited_at "  # noqa: S608
+            "FROM ingest.messages message WHERE message.id = link.message_id"
+        )
+    world.run(at(18, day=1))
+    assert ["Edited away" in text for text in world.batches()] == [False, True]
+
+
+def test_a_candidate_without_a_recorded_source_version_is_not_shown(world: World) -> None:
+    ref = world.candidate(at(-1), "From an early version")
+    assert world.notes(at(0)) == [ref]
+    world.execute("UPDATE knowledge.candidate_dependencies SET source_version_set = false")
+    assert world.notes(at(0)) == []
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected", "expired", "retracted"])
+def test_a_decided_candidate_is_not_shown(world: World, status: str) -> None:
+    decided, kept = (world.candidate(at(-1), name) for name in ("Decided", "Prefers tea"))
+    world.execute("UPDATE knowledge.candidates SET status = %s WHERE ref = %s", status, decided)
+    assert world.notes(at(0)) == [kept]
+    world.run(at(18))
+    [text] = world.batches()
+    assert "1 note to review" in text and "Decided" not in text
+
+
+def test_a_candidate_untouched_for_30_days_is_not_shown(world: World) -> None:
+    changed = at(17) - timedelta(days=30)  # Exactly 30 days before the batch goes out.
+    world.candidate(changed, "Too old to approve")
+    world.candidate(changed + MINUTE, "Prefers tea")
+    world.run(at(18))
+    [text] = world.batches()
+    assert "1 note to review" in text and "Too old to approve" not in text
+
+
+def test_an_alert_leaves_out_an_ask_older_than_48_hours(world: World) -> None:
+    due = at(9, day=5)
+    world.item(at(10) - timedelta(hours=48, minutes=1), "Old news", due_at=due)
+    world.now = at(10)
+    world.run(at(10, 30))
+    assert world.named("new ask") == []
+    world.item(at(10, 30) - timedelta(hours=48), "Barely new", due_at=due)
+    world.run(at(10, 40))
+    [text] = [text for _, text in world.sent if "new ask" in text]
+    assert "1 new ask" in text and "Barely new" in text and "Old news" not in text

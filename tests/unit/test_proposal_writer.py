@@ -91,7 +91,10 @@ class Database:
         self.items = items
         self.order: dict[str, object] = {
             "later": later,
+            "all_later": later,
+            "waiting": False,
             "quoted": [],
+            "unquoted": True,
             "astray": False,
             "sent": NOW,
         }
@@ -345,14 +348,23 @@ def test_resolution_needs_the_right_author_order_and_an_unambiguous_item(settle:
         closed = {**rival, "status": "done", "closed_at": NOW + timedelta(minutes=minutes)}
         assert run(Database([stored(), closed]), resolution()) == (1, [event])
     linked = Database([stored(), rival])
-    linked.order["quoted"] = [ITEM]
+    linked.order.update(quoted=[ITEM], unquoted=False)
     assert run(linked, resolution()) == (1, ["auto_done"])
+    # Another cited message without a quote may have meant the rival.
+    mixed = Database([stored(), rival])
+    mixed.order["quoted"] = [ITEM]
+    assert run(mixed, resolution()) == (1, ["maybe_done"])
     astray = Database([stored()])
     astray.order["astray"] = True
     assert run(astray, resolution()) == (1, ["maybe_done"])
+    # Older evidence among the cited messages, or an earlier message still to be extracted.
+    for doubt in ({"all_later": False}, {"waiting": True}):
+        unsure = Database([stored()])
+        unsure.order.update(doubt)
+        assert run(unsure, resolution()) == (1, ["maybe_done"])
     for quoted in ([rival["id"]], [ITEM, rival["id"]], [uuid4()]):
         other = Database([stored(), rival])
-        other.order["quoted"] = quoted
+        other.order.update(quoted=quoted, unquoted=False)
         assert run(other, resolution()) == (1, ["maybe_done"])
 
 
@@ -558,3 +570,41 @@ def test_a_vanishing_confidence_becomes_zero() -> None:
     kept = {"kind": "decision", "subject": "A", "text": "B", "sources": ["m1"]}
     for given, expected in ((1e-60, 0.0), (0.0, 0.0), (0.7999, 0.7999), (1.0, 1.0)):
         assert Knowledge.model_validate({**kept, "confidence": given}).confidence == expected
+
+
+def test_example_sources_become_dependencies_and_must_be_current(settle: Any) -> None:
+    behind = SourceRevision(uuid4(), None, None, None)
+    # An example can also come from a message that is in the window itself.
+    shown = SourceRevision(ASK, None, None, None)
+    base = window()
+    base.prompt["examples"] = [{}]
+    prompted = replace(base, example_sources=frozenset({behind, shown}))
+    database = Database([])
+    database.sources.append({**vars(behind)})
+    checked = database.execute
+
+    def scoped(statement: str, values: Any = ()) -> MagicMock:
+        result = checked(statement, values)
+        if statement.startswith("SELECT id, edited_at"):
+            result.fetchall.return_value = [r for r in database.sources if r["id"] in values[1]]
+        return result
+
+    database.execute = scoped  # type: ignore[method-assign]
+    assert settle(database).commit(LEASE, prompted, output(item())).items == 1
+    _, _, _, dependencies, classified, _ = database.writes
+    assert dependencies[1][1] == classified[1][1] == [ASK, REPLY, behind.id]
+    database.sources[-1]["edited_at"] = NOW
+    database.writes.clear()
+    with pytest.raises(StaleSources):
+        settle(database).commit(LEASE, prompted, output(item()))
+    assert database.writes == []
+
+
+def test_a_resolution_records_the_messages_it_took_into_account(settle: Any) -> None:
+    for confidence in (0.9, 0.7):
+        database = Database([stored()])
+        settle(database).commit(
+            LEASE, window(prompted=True), output(resolutions=(resolution(confidence=confidence),))
+        )
+        [covered] = [v for text, v in database.writes if "item_extracted_sources" in text]
+        assert covered[:2] == (ITEM, [ASK, REPLY])

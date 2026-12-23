@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0026"
-down_revision = "0025"
+revision = "0028"
+down_revision = "0027"
 
 SIGNATURES = (
     "core.append_audit(text, uuid, jsonb)",
@@ -24,7 +24,7 @@ def upgrade() -> None:
                 'contact.merged', 'contact.merge_undone', 'contact.vip_set', 'contact.purged',
                 'command.done', 'command.snooze', 'command.why', 'command.who', 'command.open',
                 'command.digest', 'command.approve', 'command.reject', 'command.note',
-                'command.find', 'command.ignore')),
+                'command.find', 'command.ignore', 'command.draft')),
             ADD CONSTRAINT audit_log_object CHECK (
                 CASE WHEN split_part(action, '.', 1) IN ('conversation', 'contact')
                      THEN object_id IS NOT NULL
@@ -94,4 +94,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0026 needs a forward fix to preserve the audit log")
+    raise RuntimeError("Revision 0028 needs a forward fix to preserve the audit log")

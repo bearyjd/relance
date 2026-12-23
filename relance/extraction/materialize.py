@@ -67,7 +67,7 @@ class Known:
 
 @dataclass(frozen=True)
 class Lineage:
-    """Every message behind the prompt: the window and the sources of its open items."""
+    """Every message behind the prompt: the window, its examples and its open items."""
 
     revisions: list[SourceRevision] = field(repr=False)
     # Revisions known to match what the model saw. Feedback capture requires them all.
@@ -93,8 +93,8 @@ class ProposalWriter:
             job.message_id for job in lease.jobs
         }:
             raise ValueError("The extraction window does not cover its leased work")
-        if window.prompt["examples"]:
-            # Example sources are not part of the window, so their erasure could not propagate.
+        if window.prompt["examples"] and not window.example_sources:
+            # Without them the erasure of a message behind an example could not propagate.
             raise ValueError("Correction examples need source revisions before persistence")
         conversation = window.prompt["conversation"]
         request: ExtractionInput = {
@@ -118,8 +118,12 @@ class ProposalWriter:
             ):
                 raise StaleSources("The conversation settings changed")
             verify_sources(connection, window.conversation_id, list(versions.values()))
+            examples = list(window.example_sources)
+            if examples:
+                verify_sources(connection, window.conversation_id, examples)
             known = _load(connection, window)
-            lineage = _lineage(connection, window, known, list(versions.values()))
+            shown = list(dict.fromkeys([*versions.values(), *examples]))
+            lineage = _lineage(connection, window, known, shown)
             batch = _Batch(connection, window, scope["channel"], versions, known, lineage)
             items = batch.items(proposals.items)
             resolutions = sum(batch.resolve(entry) for entry in proposals.resolutions)
@@ -644,6 +648,8 @@ class _Batch:
         order = self._order(item, [self._versions[alias].id for alias in entry.sources])
         if not order["later"]:
             return False
+        # A re-run of these messages must not turn the settled request into a new item.
+        self._cover(item.id)
         # Authorship shows who may settle an item, not which one they meant. Closing needs a
         # reply that identifies this item, or no other item the same evidence could settle.
         # Closing a rival after the reply was sent, here or by the owner, does not say which item
@@ -659,10 +665,17 @@ class _Batch:
             )
         }
         quoted = set(order["quoted"])
+        # A quote speaks only for its own message. Any unquoted one may have meant a rival.
         linked = not order["astray"] and (
-            item.id in quoted and not rivals & quoted if quoted else not rivals
+            not rivals if order["unquoted"] else item.id in quoted and not rivals & quoted
         )
-        if entry.confidence >= MIN_CLOSE_CONFIDENCE and linked and self._authorized(item, entry):
+        if (
+            entry.confidence >= MIN_CLOSE_CONFIDENCE
+            and linked
+            and order["all_later"]
+            and not order["waiting"]
+            and self._authorized(item, entry)
+        ):
             action = Action.WITHDRAWN if advice == "maybe_withdrawn" else Action.AUTO_DONE
             item.state = record_transition(self._connection, item.id, item.state, action)
             return True
@@ -695,7 +708,9 @@ class _Batch:
     def _order(self, item: Known, evidence: list[UUID]) -> DictRow:
         """Compare evidence with the request it settles and the owner's last reopening.
 
-        A request dates from its last edit: earlier evidence answered another text.
+        A request dates from its last edit: earlier evidence answered another text. One newer
+        message makes evidence worth showing, but only evidence that is all newer can close an
+        item. Otherwise any new message would let an old reply count again.
         """
         row = self._connection.execute(
             """
@@ -708,14 +723,36 @@ class _Batch:
                   FROM crm.item_sources link JOIN ingest.messages source
                     ON source.id = link.message_id AND source.conversation_id = %(conversation)s
                  WHERE link.item_id = %(item)s
+            ), waiting AS (
+                -- Messages whose own pass has yet to run, so no item shows what they ask.
+                SELECT author_key, sent_ts_ms, sent_at FROM ingest.messages
+                 WHERE conversation_id = %(conversation)s AND NOT id = ANY(%(fresh)s) AND id IN (
+                     SELECT message_id FROM core.extraction_pending
+                      WHERE conversation_id = %(conversation)s
+                     UNION ALL SELECT message_id FROM ingest.events
+                      WHERE seq > (SELECT seq FROM core.extraction_cursor WHERE singleton))
+            ), span AS (
+                SELECT min(sent_at) AS first, max(sent_at) AS last,
+                       (SELECT max(stated_at) FROM request) AS stated,
+                       COALESCE((SELECT max(at) FROM crm.item_events
+                                  WHERE item_id = %(item)s AND actor = 'user'
+                                    AND event IN ('reopen', 'undo')), '-infinity') AS reopened,
+                       bool_or(quote_author_key IS NULL) AS unquoted
+                  FROM evidence
             )
-            SELECT COALESCE(
-                       (SELECT max(sent_at) FROM evidence) >= (SELECT max(stated_at) FROM request)
-                       AND (SELECT max(sent_at) FROM evidence) > COALESCE(
-                           (SELECT max(at) FROM crm.item_events
-                             WHERE item_id = %(item)s AND actor = 'user'
-                               AND event IN ('reopen', 'undo')), '-infinity'), false) AS later,
-                   (SELECT min(sent_at) FROM evidence) AS sent,
+            SELECT COALESCE(span.last >= span.stated AND span.last > span.reopened, false) AS later,
+                   COALESCE(span.first >= span.stated AND span.first > span.reopened, false)
+                       AS all_later,
+                   span.first AS sent,
+                   span.unquoted,
+                   -- Each cited message may answer an earlier one that is still waiting. Its own
+                   -- quote rules that out, unless the quoted message itself is waiting.
+                   EXISTS (SELECT 1 FROM waiting JOIN evidence
+                               ON CASE WHEN evidence.quote_author_key IS NULL
+                                       THEN waiting.sent_at <= evidence.sent_at
+                                       ELSE waiting.author_key = evidence.quote_author_key
+                                        AND waiting.sent_ts_ms = evidence.quote_ts_ms
+                                  END) AS waiting,
                    -- A quote of anything but this item's own messages points elsewhere. So does
                    -- one whose target was erased or never stored.
                    EXISTS (SELECT 1 FROM evidence WHERE evidence.quote_lost OR (
@@ -733,11 +770,13 @@ class _Batch:
                             AND source.author_key = evidence.quote_author_key
                             AND source.sent_ts_ms = evidence.quote_ts_ms
                            JOIN crm.item_sources link ON link.message_id = source.id) AS quoted
+              FROM span
             """,
             {
                 "conversation": self._window.conversation_id,
                 "evidence": evidence,
                 "item": item.id,
+                "fresh": [source.id for source in self._fresh],
             },
         ).fetchone()
         if row is None:

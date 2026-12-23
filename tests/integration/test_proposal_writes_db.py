@@ -1404,3 +1404,148 @@ def test_a_vanishing_confidence_does_not_block_the_batch(database_url: str) -> N
     faint = decision("Use the fixture", "m1", confidence=1e-60)
     assert chat.write(answer((), (), [faint])) == Written(0, 0, 1)
     assert chat.rows("SELECT confidence FROM knowledge.candidates") == [{"confidence": 0.0}]
+
+
+def test_an_old_reply_with_a_new_message_cannot_close_a_reopened_item(database_url: str) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done")
+    assert chat.write(answer((), [settled(1, "m2")])) == Written(0, 1, 0)
+    chat.close("Send the survey", Action.REOPEN)
+    chat.catch_up()
+    chat.me("Good morning")
+    assert chat.write(answer((), [settled(1, "m2", "m3")])) == Written(0, 1, 0)
+    [item] = chat.items()
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+    # New evidence alone still closes it.
+    chat.me("Sent again")
+    assert chat.write(answer((), [settled(1, "m4")])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
+def test_an_old_reply_with_a_new_message_cannot_close_a_rewritten_request(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    sent = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done")
+    chat.edit(sent, "Could you send the budget")
+    chat.me("Good morning")
+    budget = entry("ask", "p1", "Send the budget", "m1", same_as=1)
+    assert chat.write(answer([budget], [settled(1, "m2", "m3")])) == Written(1, 1, 0)
+    [item] = chat.items()
+    assert (item["summary"], item["status"]) == ("Send the budget", "open")
+    assert item["maybe_done"]
+
+
+@pytest.mark.parametrize("collected", [True, False])
+def test_a_reply_does_not_close_an_item_while_an_earlier_request_waits(
+    database_url: str, collected: bool
+) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    if collected:
+        chat.them("Could you book the room")
+        chat.defer()
+    chat.me("Done")
+    prepared = chat.prepare()
+    if not collected:
+        # The room was asked for before the reply, but reaches Relance after it.
+        chat.clock -= 1000
+        late = chat.clock - 500
+        body: dict[str, object] = {"timestamp": late, "message": "Could you book the room"}
+        assert chat.ingest.ingest({"sourceUuid": chat.contact, "dataMessage": body}) is not None
+        chat.clock += 1000
+    [alias] = prepared.window.new_sources
+    assert chat.commit(prepared, answer((), [settled(1, alias)])) == Written(0, 1, 0)
+    [item] = chat.items()
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+    # A quote says which request was meant, whatever else waits.
+    chat.me("Here it is", quote=(chat.contact, survey))
+    prepared = chat.prepare()
+    quoting = next(
+        alias
+        for alias, source in prepared.window.sources.items()
+        if source.quote_timestamp == survey
+    )
+    assert chat.commit(prepared, answer((), [settled(1, quoting)])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_a_quote_does_not_speak_for_an_unquoted_reply(database_url: str, stored: bool) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.them("Could you book the room")
+    if stored:
+        assert chat.write(answer([{**ROOM, "sources": ["m2"]}])) == Written(1, 0, 0)
+    else:
+        chat.defer()
+    chat.me("Which survey?", quote=(chat.contact, survey))
+    chat.me("Done")
+    prepared = chat.prepare()
+    both = sorted(prepared.window.new_sources)
+    assert chat.commit(prepared, answer((), [settled(1, *both)])) == Written(0, 1, 0)
+    item = chat.items()[0]
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+    # Replies that all quote the request still close it.
+    chat.me("Here it is", quote=(chat.contact, survey))
+    chat.me("And the second page", quote=(chat.contact, survey))
+    prepared = chat.prepare()
+    both = sorted(prepared.window.new_sources)
+    assert chat.commit(prepared, answer((), [settled(1, *both)])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
+def test_an_unquoted_reply_from_before_a_waiting_request_still_counts(database_url: str) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done")
+    prepared = chat.prepare()
+    chat.leases.release(prepared.lease)
+    waiting = chat.message(chat.them("Could you book the room"))
+    chat.me("Here it is", quote=(chat.contact, survey))
+    chat.collect()
+    chat.run(
+        "UPDATE core.extraction_pending SET ready_at = now() + interval '1 hour' "
+        "WHERE message_id = %s",
+        waiting,
+    )
+    prepared = chat.prepare()
+    both = sorted(prepared.window.new_sources)
+    assert len(both) == 2
+    assert chat.commit(prepared, answer((), [settled(1, *both)])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
+def test_a_message_sent_after_the_reply_does_not_make_it_doubtful(database_url: str) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done")
+    prepared = chat.prepare()
+    chat.them("Could you book the room")
+    assert chat.commit(prepared, answer((), [settled(1, "m2")])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
+@pytest.mark.parametrize("confidence", [0.9, 0.6])
+def test_rerunning_a_request_and_the_reply_that_settled_it_adds_nothing(
+    database_url: str, confidence: float
+) -> None:
+    chat = Chat(database_url)
+    ask = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    reply = chat.me("Done")
+    assert chat.write(answer((), [settled(1, "m2", confidence=confidence)])) == Written(0, 1, 0)
+    before = chat.derived()
+    for summary in ("Send the survey", "Send over the survey"):
+        chat.requeue(ask, reply)
+        again = {**SURVEY, "summary": summary, "sources": ["m1", "m2"]}
+        assert chat.write(answer([again])) == Written(0, 0, 0)
+    assert chat.derived() == before

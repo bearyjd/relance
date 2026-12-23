@@ -27,7 +27,6 @@ def test_owner_snooze_and_system_wake() -> None:
         (Action.DONE, "user"),
         (Action.AUTO_DONE, "auto"),
         (Action.WITHDRAWN, "withdrawn"),
-        (Action.AGED_OUT, "aged_out"),
     ],
 )
 def test_completion_of_a_snoozed_item_clears_its_timer(action: Action, resolution: str) -> None:
@@ -36,6 +35,14 @@ def test_completion_of_a_snoozed_item_clears_its_timer(action: Action, resolutio
     assert done.status == "done" and done.resolution == resolution
     assert done.snoozed_until is None and done.closed_at == NOW
     assert plan_transition(done, Action.REOPEN, NOW) == ItemState("open", "fyi", OLD)
+
+
+def test_only_an_open_item_ages_out() -> None:
+    done = plan_transition(ItemState("open", "fyi", OLD), Action.AGED_OUT, NOW)
+    assert done.status == "done" and done.resolution == "aged_out" and done.closed_at == NOW
+    with pytest.raises(InvalidTransition, match="current state"):
+        sleeping = ItemState("snoozed", "fyi", OLD, NOW + timedelta(days=1))
+        plan_transition(sleeping, Action.AGED_OUT, NOW)
 
 
 @pytest.mark.parametrize(

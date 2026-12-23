@@ -356,7 +356,7 @@ def test_each_command_that_runs_is_recorded_by_verb_alone(world: World) -> None:
         Verb.APPROVE: Command(Verb.APPROVE, ref=approved, written=now),
         Verb.REJECT: Command(Verb.REJECT, ref=rejected, written=now),
     }
-    assert set(Verb) - set(commands) == {Verb.DRAFT}  # It does nothing yet.
+    assert set(Verb) - set(commands) == {Verb.DRAFT}  # Off by default; see the next test.
     for verb, command in commands.items():
         replies: list[str] = []
 
@@ -374,6 +374,21 @@ def test_each_command_that_runs_is_recorded_by_verb_alone(world: World) -> None:
         before = world.log()
         runner.run(refused, ())
         assert world.log() == before
+
+
+def test_an_accepted_draft_request_is_recorded_and_a_refused_one_is_not(world: World) -> None:
+    item, _, _, _ = seed(world)
+    runner = CommandRunner(world.urls["relay"], "https://relance.example", drafts=True)
+    command = Command(Verb.DRAFT, ref=item, written=datetime.now(UTC) + timedelta(seconds=1))
+    assert world.new(lambda: runner.run(command, ())) == []  # No message to answer yet.
+    world.db(
+        "INSERT INTO crm.item_sources (item_id, message_id, origin) "
+        "SELECT item.id, message.id, true FROM crm.items item, ingest.messages message "
+        "WHERE item.ref = %s",
+        item,
+    )
+    later = Command(Verb.DRAFT, ref=item, written=datetime.now(UTC) + timedelta(seconds=1))
+    assert world.new(lambda: runner.run(later, ())) == [("owner", "command.draft", None, None, {})]
 
 
 def test_no_service_can_write_or_change_the_log_directly(world: World) -> None:
@@ -547,5 +562,5 @@ def test_every_action_the_database_accepts_has_a_label(world: World) -> None:
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'audit_log_action'"
     )
     actions = set(re.findall(r"'([a-z_.]+)'", rule))
-    verbs = {f"command.{verb}" for verb in Verb if verb != Verb.DRAFT}
+    verbs = {f"command.{verb}" for verb in Verb}
     assert actions == set(audit.LABELS) | verbs
