@@ -87,7 +87,8 @@ services:
     build:
       context: tools/fake-signal
       dockerfile: Containerfile
-    command: ["--socket", "/run/fake-signal/signal.sock", "--mode", "${RELANCE_FAKE_SIGNAL_MODE:-replay}"]
+    command: ["--socket", "/run/fake-signal/signal.sock", "--mode", "${RELANCE_FAKE_SIGNAL_MODE:-replay}",
+              "--phone", "/run/fake-signal"]
     network_mode: none
     read_only: true
     cap_drop: [ALL]
