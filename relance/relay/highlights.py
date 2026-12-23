@@ -19,6 +19,7 @@ from .store import Draft, Highlight, Item, Ref, Snapshot
 MAX_NAME = 40
 MAX_SUMMARY = 160
 LINK = "[link]"
+MAX_SOURCE = 4000  # Characters of other people's text that are looked at.
 # A token holding any of these is replaced whole. Phones also link bare domains, so anything
 # shaped like one goes too, except a name ending in a common file type that is no domain.
 URL = re.compile(
@@ -126,11 +127,11 @@ def _linked(word: str) -> bool:
 
 def plain(text: str, limit: int) -> str:
     """Put other people's text on one line without links or invisible characters."""
-    text = INVISIBLE.sub("", unicodedata.normalize("NFKC", text))
+    text = INVISIBLE.sub("", unicodedata.normalize("NFKC", text[:MAX_SOURCE]))
     text = "".join(
         " " if unicodedata.category(char) == "Cc" else char
         for char in text
-        if unicodedata.category(char) != "Cf"
+        if unicodedata.category(char) not in {"Cf", "Cs"}
     )
     words = [LINK if _linked(word) else word for word in text.split()]
     joined = " ".join(words)

@@ -17,6 +17,7 @@ from relance.ingest import pull
 from relance.ingest.store import IngestStore
 from relance.relay import app as relay_app
 from relance.relay import service
+from relance.relay.actions import CommandRunner
 from relance.relay.commands import Command, Quoted, Verb
 from relance.relay.gateway.app import GatewayTokens
 from relance.relay.gateway.app import create_app as create_gateway
@@ -470,6 +471,39 @@ def test_the_deployed_relay_runs_commands_and_answers(
     assert headers == {"Authorization": "Bearer SEND"}
     assert environment.claim.call_args.args[1:] == ("draft", "received")
     assert environment.finish.call_args.args[1] == "done"
+
+
+def test_the_simulator_turns_drafts_on_in_the_deployed_relay(
+    environment: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "simulator")
+    monkeypatch.setenv("RELANCE_EXTRACTION", "simulator")
+    delivering, answered = threading.Event(), threading.Event()
+    posted: list[object] = []
+
+    async def post(self: httpx2.AsyncClient, url: str, **options: Any) -> httpx2.Response:
+        posted.append(options["json"])
+        request = httpx2.Request("POST", "http://gateway")
+        return httpx2.Response(200, json={"timestamp": NOW_MS}, request=request)
+
+    async def one_frame(relay: Relay, *_: object) -> None:
+        await relay.handle(frame("draft 12", int(datetime.now(UTC).timestamp() * 1000)))
+        answered.set()
+        await asyncio.Event().wait()
+
+    async def deliver(*_: object) -> None:
+        delivering.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(httpx2.AsyncClient, "post", post)
+    monkeypatch.setattr(relay_app, "follow", one_frame)
+    monkeypatch.setattr(relay_app, "deliver_drafts", deliver)
+    monkeypatch.setattr("relance.relay.actions.connect", MagicMock())
+    monkeypatch.setattr(CommandRunner, "_draft", lambda *_: Message("ack", "Drafting."))
+    with TestClient(relay_app.from_env()) as client:
+        assert answered.wait(5) and delivering.wait(5)
+        assert 'task="drafts"' in client.get("/metrics").text
+    assert posted == [{"text": f"{TAG}Drafting."}]
 
 
 def test_health_follows_the_database_and_the_follower(
