@@ -28,6 +28,12 @@ URL = re.compile(
     r"|\b\d{1,3}(?:\.\d{1,3}){3}\b",
     re.IGNORECASE,
 )
+# Characters Unicode draws as nothing (Default_Ignorable_Code_Point) that are not format
+# characters: joiners, variation selectors, letter fillers and reserved ones.
+INVISIBLE = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2065\u3164\ufe00-\ufe0f\uffa0\ufff0-\ufff8"
+    r"\U000e0000-\U000e0fff]"
+)
 
 
 @dataclass(frozen=True)
@@ -108,15 +114,25 @@ def web_origin(value: str) -> str:
     return value
 
 
+def _linked(word: str) -> bool:
+    """Say whether a phone could turn this word into a link.
+
+    Many scripts write vowels as combining marks, which are not letters to a regular expression,
+    so a domain is also looked for with the marks taken out.
+    """
+    bare = "".join(char for char in word if not unicodedata.category(char).startswith("M"))
+    return any(URL.search(form) for form in (word, bare))
+
+
 def plain(text: str, limit: int) -> str:
     """Put other people's text on one line without links or invisible characters."""
-    text = unicodedata.normalize("NFKC", text)
+    text = INVISIBLE.sub("", unicodedata.normalize("NFKC", text))
     text = "".join(
         " " if unicodedata.category(char) == "Cc" else char
         for char in text
         if unicodedata.category(char) != "Cf"
     )
-    words = [LINK if URL.search(word) else word for word in text.split()]
+    words = [LINK if _linked(word) else word for word in text.split()]
     joined = " ".join(words)
     return joined if len(joined) <= limit else joined[: limit - 1].rstrip() + "…"
 
