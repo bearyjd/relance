@@ -71,6 +71,15 @@ class Draft:
     keys: tuple[str, ...] = ()  # What later highlights of this kind must not repeat.
 
 
+@dataclass(frozen=True)
+class TakenDraft:
+    """The answer to one `draft N`. No reply means that there is no draft."""
+
+    item: Ref
+    channel: str | None
+    reply: str | None = field(repr=False)
+
+
 def insert_outbound(connection: psycopg.Connection, kind: str, refs: Sequence[Ref]) -> int:
     row = connection.execute(
         "INSERT INTO relay.outbound (type) VALUES (%s) RETURNING id", (kind,)
@@ -233,6 +242,18 @@ class RelayStore:
                     (kind, key, outbound, now),
                 )
         return None if draft is None or outbound is None else (outbound, draft)
+
+    def take_draft(self) -> tuple[int, TakenDraft] | None:
+        """Remove one answered request and commit the intent to send it, in one transaction."""
+        with self._connect() as connection:
+            connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+            row = connection.execute("SELECT * FROM relay.take_draft()").fetchone()
+            if row is None:
+                return None
+            number, channel, version, reply = row
+            # Without a draft the item may have changed, so a quote-reply must not vouch for it.
+            item = Ref("item", number, None if reply is None else version)
+            return insert_outbound(connection, "draft", [item]), TakenDraft(item, channel, reply)
 
     def release_highlight(self, outbound: int) -> None:
         """Forget a highlight that certainly was not sent, so that it is tried again."""

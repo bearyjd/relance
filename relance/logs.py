@@ -28,6 +28,8 @@ JOBS = frozenset(
         "expire_candidates",
         "expire_bodies",
         "deliver_vault",
+        "prune_drafts",
+        "write_drafts",
     }
 )
 EVENTS = frozenset(
@@ -37,6 +39,9 @@ EVENTS = frozenset(
         "bridge_history_cut_short",
         "bridge_read_failed",
         "command_failed",
+        "draft_delivery_failed",
+        "draft_failed",
+        "draft_not_confirmed",
         "extraction_dispatch_disabled",
         "extraction_dispatch_simulated",
         "extraction_output_at_limit",
