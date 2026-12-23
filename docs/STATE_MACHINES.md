@@ -21,6 +21,9 @@ stateDiagram-v2
 - `resolution` on `done`: `user`, `auto`, `withdrawn`, `aged_out` (an `fyi` after 7 days).
 - `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections.
 - The pipeline never dismisses, never reopens a `done` or `dismissed` item, and never snoozes.
+  It never closes an item on evidence sent before the owner last reopened it.
+- Pipeline events that keep the status: `merge_sources`, `refresh` (an edited source replaced the
+  text), `maybe_done` and `maybe_withdrawn` (both set the `maybe_done` flag).
 - `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.
 - The worker ages out an open `fyi` 7 days after it was created or last changed, so an undone or
   woken one gets another 7 days. It leaves a snoozed `fyi` alone until it wakes.
@@ -62,7 +65,9 @@ stateDiagram-v2
 - The vault service rechecks consent and sources before each `upsert` and holds it as pending while
   either check fails. A `retract` always runs and wins over an `upsert` of the same note.
 - Retention ageing out a body does **not** retract: the sender did not ask for that.
-- `rejected` text is kept 30 days so it is not proposed again.
+- `rejected` text is kept 30 days so it is not proposed again. The writer that commits leased
+  extraction work also refuses other wording of the same kind from the same unchanged messages, with
+  no time limit, because that check needs only message revisions.
 - Manual notes (`note <text>`, web) skip the candidate machine.
 
 ### Knowledge dispatch and consent

@@ -144,12 +144,12 @@ A message is identified by (conversation, author, sent timestamp).
 | Text | Stored encrypted. |
 | Sent by you from phone or desktop | Arrives as `syncMessage.sentMessage`; stored `from_me` if the conversation is enabled. Drives resolution. |
 | Note to Self | Control channel only. Never stored as a message, never extracted. `note <text>` is the one way content enters. |
-| Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. |
+| Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. If the target was erased or never stored, only `messages.quote_lost` records that the reply quoted something. |
 | Link previews, contact cards | Discarded. A contact card is stored as `[contact card]`. |
 | Attachments | Never downloaded. Type, size and encrypted filename kept; the caption is the body. |
 | Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats. Transcription is out of scope, so asks inside voice notes are missed. |
 | Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. |
-| Edits | Body replaced, no history kept, segment re-extracted, derived items updated. |
+| Edits | Body replaced, no history kept, segment re-extracted, derived items updated when the new proposal names them. |
 | Remote and admin deletes | Body erased, derived summaries and knowledge text redacted, sinks retracted. A tombstone handles a delete arriving first. |
 | Disappearing | **Kept after the timer** (owner's choice) and treated like any other message: normal retention, extraction and knowledge. The timer length is recorded and shown as a badge. |
 | View-once | Dropped. |
@@ -187,15 +187,17 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   lease. Claimed source sequences describe the consumed feed. Any future dispatch decision must
   verify current ingest authorization and revisions independently of that watermark. A source change invalidates the
   entire batch lease. Releases and transient-failure retries leave the pending work intact.
-  A writer can acknowledge work only once it verifies the full input provenance and can commit
-  its derivatives and acknowledgement together. This deployment has no acknowledgement path yet.
+  `ProposalWriter` is the only acknowledgement path. One transaction locks the cursor and then the
+  conversation, checks the lease, the consent generation, every source revision and that prompted items are still open, writes the
+  derivatives and removes the leased work. Any failure keeps the work and writes nothing. No
+  deployed worker calls it yet.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
   Ingest reads the enabled policy and bounded records in one PostgreSQL snapshot. Quotes use unique
   earlier targets present in the same window. Local aliases and raw evidence versions stay scoped to that window.
   Deploy the ingest window route before consumers. An older server's route-level 404 is a read failure.
-- **Persistence boundary:** the window only prepares a request. Before enabling any result writer, bind
-  results to the source versions and enabled policy inside the commit boundary with ingest mutation and
-  erasure processing. A second HTTP read followed by an independent write can still race a source change.
+- **Persistence boundary:** the window only prepares a request. The writer binds results to the
+  source versions and enabled policy while it holds the conversation row that ingest mutations and
+  erasures lock. A second HTTP read followed by an independent write could still race a source change.
   Model dispatch needs the same explicit ordering against allowlist changes and source deletion. A prepared
   snapshot is never an authorization to dispatch.
 - **Size limits:** serialized requests drop optional context before failing oversized new batches.
@@ -206,10 +208,14 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   use every trusted message shown in a request, even when the model omits it from the citations.
   Add those dependencies in the same transaction as the derivative. Preserve them when adding
   evidence to a derivative. The redaction consumer checks both relations and clears the scoped
-  derivative when any linked source is erased.
+  derivative when any linked source is erased. An open item's summary in the prompt brings that
+  item's own sources and dependencies with it.
 - **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
-- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done.
-- **Dedupe:** merge into an open item of the same kind with overlapping sources or a model-proposed `same_as`. Dismissed items are not recreated from the same sources.
+- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done. The evidence must also be no older than the latest send or edit of the item's sources and newer than your last reopening. If it quotes a message, that must be a source of this item and of no other open item the evidence could settle; a quote of anything else points elsewhere, including one whose target was erased or never stored. Without a quote, no other item that was open when the evidence was sent may fit, even if you closed it since. The model only suggests who the counterparty is, so stored authorship must back it: a withdrawal needs the counterparty to have written a message the summary came from (`crm.item_sources.origin`), and in a group none of those messages may come from a third person. Weaker evidence from the right party only sets "maybe done".
+- **Dedupe:** merge into an open item of the same kind and person when the model proposes `same_as`, or when sources overlap and the text matches. Overlap with different text is kept as a separate item, because one message can hold several requests. The exception is a dismissed item: it blocks any proposal of its kind and person that cites only its messages, whatever the wording and even after an edit. It also blocks one that repeats its text and cites any of its messages, and so does an item you marked done. An item the pipeline closed does not, because the repeat may mean that closing it was wrong. A request added by editing a dismissed message is therefore not shown. Evidence an earlier pass already covered, with its text unchanged, adds nothing, so closed and dismissed items are not recreated from the same sources. `crm.item_extracted_sources` records which messages were new input to the passes behind an item. A message that was only context there still gets its own pass. Citing a different covered message with the same text is also a re-run.
+- **Edits:** a proposal replaces an item's text only when it cites an edited message the text came from and names the item with `same_as` or repeats its text. An edit changes only its author's words: if the other side wrote an unchanged message behind the text, the proposal must cite it too, and the owner's unchanged words always keep a commitment's text. In a group, neither the old nor the new text may rest on a third person's message. A message that was only merged into the item later cannot replace its text. Any other proposal becomes a separate item and the old one stays open, because an edit can add a request.
+- **Rebuilding after an erased quote:** erasure removes the item's text, so a new proposal is matched by kind and person among the redacted items from that evidence, or against all of them if none fits. If all those were closed, it adds nothing. If one was still open, it is stored again, which can also bring back a closed sibling of the same kind and person.
+- **Knowledge re-runs:** `knowledge.candidate_extracted_sources` is the counterpart for candidates. Evidence an earlier pass took as new input, with its text unchanged, adds no candidate, whatever its wording or kind and whatever the owner decided. A rejection also covers any later proposal of its kind that cites only the same unchanged messages. An edited message is new evidence. After an erased quote, a candidate returns unless the matching ones were rejected or expired.
 - **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. The digest follows the brief: oldest first, plus everything due today.
 
 **Trade-off:** CI uses `FakeLLM`, so CI numbers prove the pipeline, not the model. Model quality is only known once you label real segments and run the eval locally.

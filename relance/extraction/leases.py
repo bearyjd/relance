@@ -1,5 +1,7 @@
-"""Claim body-free extraction jobs and persist retries or releases."""
+"""Claim body-free extraction jobs and persist retries, releases or acknowledgements."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
@@ -25,6 +27,10 @@ class Lease:
     conversation: UUID
     jobs: tuple[Work, ...] = field(repr=False)
     expires_at: datetime
+
+
+class LostLease(RuntimeError):
+    """The leased work was changed, reclaimed, expired or lost its conversation consent."""
 
 
 class Leases:
@@ -140,6 +146,31 @@ class Leases:
                 ),
             )
             return True
+
+    @contextmanager
+    def settle(self, lease: Lease) -> Iterator[tuple[Connection, DictRow]]:
+        """Write derivatives and acknowledge their leased work in one transaction.
+
+        The cursor lock orders this against the redaction consumer and other writers. The
+        conversation lock orders it against ingest mutations and consent changes. Leaving the
+        block removes the leased jobs. An exception rolls back everything and keeps them.
+        """
+        with self._connect() as connection:
+            self._locked_time(connection)
+            scope = connection.execute(
+                "SELECT xmin::text AS version, channel, knowledge_enabled, knowledge_generation "
+                "FROM ingest.conversations WHERE id = %s AND enabled FOR UPDATE",
+                (lease.conversation,),
+            ).fetchone()
+            if scope is None or not self._current_rows(connection, lease, str(scope["version"])):
+                raise LostLease("The extraction lease is no longer current")
+            yield connection, scope
+            finished = connection.execute(
+                "DELETE FROM core.extraction_pending WHERE lease_id = %s AND conversation_id = %s",
+                (lease.id, lease.conversation),
+            )
+            if finished.rowcount != len(lease.jobs):
+                raise LostLease("The leased work changed before its acknowledgement")
 
     @staticmethod
     def _current_rows(connection: Connection, lease: Lease, permission: str) -> list[DictRow]:

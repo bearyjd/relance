@@ -47,10 +47,11 @@ class SourceVersion:
 class Window:
     conversation_id: UUID
     new_sources: frozenset[str]
-    request: ExtractionInput = field(repr=False)
+    prompt: ExtractionInput = field(repr=False)
     sources: dict[str, SourceVersion] = field(repr=False)
     participants: dict[str, UUID | None] = field(repr=False)
     references: dict[int, int] = field(repr=False)
+    knowledge_generation: int | None = None
 
 
 def build_window(
@@ -174,6 +175,7 @@ def build_window(
         sources,
         participants,
         references,
+        snapshot.knowledge_generation,
     )
 
 

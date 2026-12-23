@@ -228,6 +228,13 @@ def test_edits_and_redactions(deployment: Deployment) -> None:
     assert deployment.rows(
         "SELECT count(*) FROM ingest.messages WHERE quote_ts_ms IS NOT NULL"
     ) == [(0,)]
+    # Both a reply whose target was erased and one whose target is unknown keep only a mark.
+    unknown = {"m.relates_to": {"m.in_reply_to": {"event_id": "$unknown"}}}
+    server.message(ROOM, ROBIN, "a reply to something else", now + 31, **unknown)
+    deployment.read()
+    assert deployment.rows(
+        "SELECT quote_lost FROM ingest.messages WHERE body_enc IS NOT NULL ORDER BY sent_ts_ms"
+    ) == [(True,), (True,)]
 
 
 def test_a_disabled_room_takes_deletions_and_nothing_else(deployment: Deployment) -> None:
