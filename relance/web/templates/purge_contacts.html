@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<p>Everyone Relance knows, including people who only reacted and people from disabled conversations. The next page shows what a purge removes, and asks before it does.</p>
+{% if people %}
+  <ul class="rows">
+  {% for person in people %}
+    <li><span>{{ person.channel | channel_tag }}<bdi class="name">{{ person.name }}</bdi></span><a href="/purge/contact/{{ person.id }}" aria-label="Purge {{ person.name }}">Purge</a></li>
+  {% endfor %}
+  </ul>
+{% else %}
+  <p>No contacts {{ "on this page" if page > 1 else "to purge" }}.</p>
+{% endif %}
+{% if page > 1 or more %}
+  <p>{% if page > 1 %}<a href="/purge/contact?page={{ page - 1 }}">Previous page</a>{% endif %}
+  {% if more %}<a href="/purge/contact?page={{ page + 1 }}">Next page</a>{% endif %}</p>
+{% endif %}
+{% endblock %}

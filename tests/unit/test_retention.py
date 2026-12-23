@@ -52,7 +52,7 @@ def test_an_expired_message_leaves_the_queue_without_a_redaction(
     connect = MagicMock()
     execute = connect.return_value.__enter__.return_value.execute
     scope, message = uuid4(), uuid4()
-    execute.return_value.fetchone.side_effect = [(0,), None]
+    execute.return_value.fetchone.side_effect = [(0, 0), None]
     monkeypatch.setattr(psycopg, "connect", connect)
     queue = ExtractionQueue("unused")
     redactions = MagicMock()

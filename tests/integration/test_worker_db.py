@@ -167,6 +167,7 @@ def test_every_worker_connection_bounds_a_vanished_database(
     monkeypatch.setattr(psycopg, "connect", record)
     assert set(stack.run(datetime.now(UTC))) == {
         "collect",
+        "advance_purges",
         "wake_items",
         "age_out_items",
         "expire_candidates",
@@ -175,9 +176,9 @@ def test_every_worker_connection_bounds_a_vanished_database(
     }
     assert ExtractionQueue(stack.worker).pending() == 1
     DerivedRedactions(stack.worker).apply(SourceEvent("message.erased", scope, erased))
-    # Two for collection, one for each transition, retention and drafts, one for health, one
-    # redaction.
-    assert len(settings) == 9
+    # One for a purge step, two for collection, one for each transition, retention and drafts,
+    # one for health, one redaction.
+    assert len(settings) == 10
     for used in settings:
         assert {name: used.get(name) for name in LIMITS} == {
             name: str(value) for name, value in LIMITS.items()

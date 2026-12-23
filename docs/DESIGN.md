@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model, purge and backups. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model and backups. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
 
 ## Accepted readings of the brief
 
@@ -76,17 +76,19 @@ signal-cli acknowledges to Signal's server once it has cached an envelope, not o
 
 ### Splitting consumers
 
-The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes, expiry and purge are events too. Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
+The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes and expiry are events too. A purge is not: see [Purge](#purge). Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
 
 ### Worker
 
 `relance.worker` runs a short list of named jobs (`build_jobs`), each on its own schedule. A failing
-job retries after 5 seconds, doubling up to 5 minutes, and the others carry on. Every job commits or
+job retries after 5 seconds, doubling up to 5 minutes unless the table says otherwise, and the others
+carry on. Every job commits or
 rolls back as a whole, so a restart resumes from the database.
 
 | Job | Every | Runs when |
 |---|---|---|
 | `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `advance_purges`: up to 20 committed steps of the [purges](#purge) that are due | 5 s, also after a failure | always |
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
 | `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
@@ -221,7 +223,7 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   from the current cursor and does not replay history skipped while disabled. A remote erasure removes
   pending work without leaving a second message or conversation identifier in the queue. Ingest's
   existing event order and tombstones prevent later edits of a remotely erased message.
-  Any future contact or conversation purge must clear remaining pending jobs and derived rows.
+  A [purge](#purge) clears the pending work and derived rows of what it removes.
   Leases carry only message identifiers and sequence numbers, scoped to the current allowlist
   row version in PostgreSQL. A disabled or re-enabled conversation cannot defer an earlier
   lease. Claimed source sequences describe the consumed feed. Any future dispatch decision must
@@ -366,6 +368,46 @@ disabled ones refuse. The web role has no write access to messages: two database
   queued extraction work and the correction examples that quote them. The row stays, so a second delivery, a
   late edit or a new import cannot bring the text back. It publishes `message.expired`, which redacts nothing.
   A delete-for-everyone that arrives after a body expired is still applied to the items and notes.
+
+### Purge
+
+The owner opens `/purge/contact/<id>` or `/purge/conversation/<id>` from Contacts or Settings.
+`/purge/contact` lists the name of everyone who can be purged, including people who only reacted and people
+whose conversations are all disabled. The page of a purge shows what goes, lists messages elsewhere that match the name (reading R4), and needs a confirmation of
+exactly the scope it showed. A scope that changed meanwhile is refused.
+
+The name search uses each part of the person's names and of the titles of their one-to-one
+conversations, and the page lists the parts it searched for and those it skipped. Counts and lists that
+take too long are replaced by a note, so a large history never blocks the purge.
+
+- **A contact** includes the contacts merged into it. Its one-to-one conversations go whole, with your
+  own messages, unless someone else wrote there too. In groups only its messages and reactions go. A
+  WhatsApp chat is its one-to-one conversation if it wrote or reacted there: a bridged room's ID names
+  nobody, so one in which only you wrote is not linked to anyone, and the page says so.
+- **A conversation** goes whole, with the people who appear nowhere else.
+- **Derived rows** go with any message that was used to make them, even as context: items, candidates,
+  their notes, events and corrections. This is the rule remote erasure follows. Other people's replies
+  stay and lose the reference to the message they quoted; `quote_lost` still says that they quoted one.
+  A suggested reply that waits to be sent goes with its item.
+
+`core.web_request_purge` records the purge and detaches its target in one commit, after waiting for
+writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
+being purged. The request gives up after 4 seconds in all, and a step does too, because Signal ingest
+waits 5 seconds for a conversation and then loses the message. The worker's `advance_purges` job calls `core.advance_purge`, which commits up to 100 messages at a
+time with everything derived from them, and picks its rows by what is left. An interrupted purge therefore
+resumes at the next run. A purge whose step fails waits 5 seconds, then longer each time up to 5 minutes,
+while the others go on, and Settings says so. Each step also invalidates a page of events the collector has already read.
+When the database is clean the purge forgets its IDs. Its row goes once the vault has removed every file.
+Neither role can delete a message itself: both only execute these functions.
+
+The bridge reads events again when one room's read fails, so a purged message could come back that way.
+For events linked since the bridge last saved its position, the step therefore keeps the row in
+`ingest.bridge_events`: the conversation, the random event ID and the mark `purged`. The bridge skips
+them, and the worker deletes them once the position has moved on. After a complete read nothing is kept.
+A message the bridge had not stored before the purge is a new one, like a Signal message still on its way.
+
+`tests/integration/test_purge_db.py` reads tables and columns from the catalogue. A new column that is
+neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge.
 
 ## LLM providers and redaction
 

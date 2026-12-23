@@ -37,7 +37,7 @@ stateDiagram-v2
 - The worker skips an item or candidate that another transaction has locked and looks again on
   its next run, so an owner action in progress always wins.
 - Auto-closed items stay in "Recently closed" for 7 days with one-click undo.
-- Purge removes the item and its events.
+- Purge removes the item with its events and corrections.
 
 ## Knowledge candidate
 
@@ -64,8 +64,7 @@ stateDiagram-v2
   was erased no longer blocks approval of matching text. Approval checks the candidate
   revision the owner saw and the exact revisions of its linked messages. The transaction holds
   the conversation row through this check and the write. Ingest mutations take the same row
-  exclusively, including remote erasures, edits and retention. A future purge writer must use
-  the same ordering before changing the source rows.
+  exclusively, including remote erasures, edits, retention and purges.
 - A pending candidate older than 30 days cannot be approved or edited. Candidates created before
   source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.

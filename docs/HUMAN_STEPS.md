@@ -10,12 +10,11 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 |---|---|
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction stays off until you decide. No setting turns it on |
 | [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
-| [PR #74](https://github.com/bearyjd/relance/pull/74), purge: two high findings after three review rounds | Backups and the audit log wait for it |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
 
-**Before you enable real conversations,** know that this version cannot purge a contact or
-conversation, and makes no backups. Delete-for-everyone does work, and message text is erased after 90 days
-(see [Background worker](#background-worker)).
+**Before you enable real conversations,** know that this version makes no backups. Delete-for-everyone and
+[purge](#purge-a-contact-or-conversation) do work, and message text is erased after 90 days (see
+[Background worker](#background-worker)).
 
 ## 0. Try it with fictional data
 
@@ -348,7 +347,7 @@ back in it. Do not return a restored copy to service until those deletions have 
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0027:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0028:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -420,7 +419,8 @@ suggested reply; without it, drafts are unavailable. A live stack with this file
 start. The overlay also gives the worker the field key and more database rights. To take both back,
 run `up -d` without it.
 
-`retention` shows the jobs that erase old text and unsent drafts. The status is `degraded` while a job is failing or
+`retention` shows the jobs that erase old text and unsent drafts, and `purge` the job that works through
+purges. The status is `degraded` while a job is failing or
 overdue. If a job stays overdue with no failures, it is hanging: restart the `worker` service.
 
 ## Knowledge vault
@@ -439,6 +439,16 @@ files there: a file the service cannot read keeps removals retrying.
 
 Check it like the worker, with `vault` as the service name. `pending` counts notes waiting for consent
 or for a retry. While `retrying` is above zero, look for `vault_delivery_failed` in the service's log.
+
+## Purge a contact or conversation
+
+Use the Purge link on a contact's page or in Settings. For someone without a contact page, use "Choose a
+contact to purge" in Settings. The worker does the removing, and Settings shows the purge until the
+vault has finished too. A WhatsApp chat in which only you wrote is not linked to anyone: purge it
+from Settings. Messages from a purged person that reach Relance later, for example because the WhatsApp
+bridge was behind, are stored as a new contact. If a purge stays in Settings, check the `worker` and `vault` services
+as described above. If you made a labelled evaluation set and the labelling page is off, delete
+`data/eval/labelled.jsonl` or turn the page on until the segments are gone.
 
 ## Logs, health and metrics
 

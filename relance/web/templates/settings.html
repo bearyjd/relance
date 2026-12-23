@@ -1,5 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
+{% if running %}
+<h2>Purges in progress</h2>
+<ul class="rows">
+{% for purge in running %}
+  <li><div>{{ purge.kind | capitalize }}<small>Requested {{ purge.requested_at }}. {{ "Waiting for the vault to remove its files." if purge.cleared else "The last step failed and will be tried again." if purge.failing else "Removing data." }}</small></div></li>
+{% endfor %}
+</ul>
+<p>A purge leaves this list when nothing remains. If the labelling page is on, the labelled set follows within a minute.</p>
+{% endif %}
 <h2>Enabled conversations</h2>
 {% if configured %}
 <ul class="rows">
@@ -23,6 +32,7 @@
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <button class="quiet" aria-label="Disable {{ row.title }}">Disable</button>
       </form>
+      {% if purges_enabled %}<a href="/purge/conversation/{{ row.id }}" aria-label="Purge {{ row.title }}">Purge</a>{% endif %}
     </div>
   </li>
 {% endfor %}
@@ -62,6 +72,19 @@
   </li>
 {% endfor %}
 </ul>
+{% endif %}
+{% if signal_off and purges_enabled %}
+<h2>Disabled Signal conversations</h2>
+<p>Relance stores nothing new from these, and keeps what it has until you purge it.</p>
+<ul class="rows">
+{% for row in signal_off %}
+  <li><div>{{ row.title }}</div><a href="/purge/conversation/{{ row.id }}" aria-label="Purge {{ row.title }}">Purge</a></li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if purges_enabled %}
+<h2>Purge a contact</h2>
+<p><a href="/purge/contact">Choose a contact to purge</a>, including people from disabled conversations.</p>
 {% endif %}
 {% if bridge_enabled %}
 <h2>WhatsApp bridge</h2>
@@ -103,6 +126,7 @@
         <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
       </label>
       <button aria-label="Enable {{ row.title }}">Enable</button>
+      {% if purges_enabled %}<a href="/purge/conversation/{{ row.id }}" aria-label="Purge {{ row.title }}">Purge</a>{% endif %}
     </form>
   </li>
 {% endfor %}
