@@ -1,0 +1,17 @@
+# Optional, simulator only: the worker extracts items and note candidates from the synthetic
+# conversations with a rule-based stand-in for a model. Nothing leaves the worker. A live
+# deployment that adds this file does not start.
+services:
+  initialize:
+    environment:
+      RELANCE_EXTRACTION: simulator
+  migrate:
+    environment:
+      RELANCE_EXTRACTION: simulator
+  worker:
+    environment:
+      RELANCE_EXTRACTION: simulator
+      RELANCE_FIELD_KEY_FILE: /run/relance/field/value
+    volumes:
+      # Opens the owner's corrections, which are encrypted, for use as examples.
+      - field:/run/relance/field:ro

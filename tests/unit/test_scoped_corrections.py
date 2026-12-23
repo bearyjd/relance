@@ -7,6 +7,7 @@ import pytest
 
 from relance.crm.corrections import CorrectionStore
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.ingest.versions import SourceRevision
 
 
 def cursor(*, row: object = None, rows: list[dict[str, object]] | None = None) -> MagicMock:
@@ -75,13 +76,20 @@ def test_correction_loader_returns_generic_errors_for_unreadable_rows(
         "wrong_enc": protector.protect("correction_wrong", row_id, "Synthetic task"),
         "right_enc": protector.protect("correction_right", row_id, "Not synthetic work"),
     }
-    connection.execute.side_effect = [cursor(rows=[row])]
-    examples = store.load(scope)
-    assert len(examples) == 1 and examples[0].action == "not_a_task"
-    assert examples[0].excerpt == "Private synthetic evidence"
-    assert connection.execute.call_args.args[1][0] == scope
+    revision = SourceRevision(uuid4(), None, None, None)
 
-    connection.execute.side_effect = [cursor(rows=[{**row, "wrong_enc": row["input_enc"]}])]
+    def linked() -> MagicMock:
+        return cursor(rows=[{"correction_id": row_id, **vars(revision)}])
+
+    connection.execute.side_effect = [cursor(rows=[row]), linked()]
+    [found] = store.load(scope)
+    assert found.conversation_id == scope and found.sources == (revision,)
+    assert found.example.action == "not_a_task"
+    assert found.example.excerpt == "Private synthetic evidence"
+    assert connection.execute.call_args_list[0].args[1][0] == scope
+
+    unreadable = cursor(rows=[{**row, "wrong_enc": row["input_enc"]}])
+    connection.execute.side_effect = [unreadable, linked()]
     with pytest.raises(InvalidProtectedField, match="Correction examples could not be read"):
         store.load(scope)
 

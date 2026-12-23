@@ -2,12 +2,14 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
+
+from relance.db.limits import LIMITS
 
 from .schedule import MAX_BATCH, eligible_at, retry_at
 
@@ -38,9 +40,7 @@ class Leases:
         self._url = url
 
     def _connect(self) -> Connection:
-        connection = psycopg.connect(
-            self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
-        )
+        connection = psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
         return connection
 
@@ -64,6 +64,16 @@ class Leases:
             (conversation,),
         ).fetchone()
         return str(row["version"]) if row is not None else None
+
+    def ready(self) -> list[UUID]:
+        """List conversations with work past its retry delay, the longest waiting first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT conversation_id FROM core.extraction_pending "
+                "WHERE ready_at <= clock_timestamp() "
+                "GROUP BY conversation_id ORDER BY min(event_seq)"
+            ).fetchall()
+        return [row["conversation_id"] for row in rows]
 
     def claim(self, conversation: UUID, *, priority: bool = False) -> Lease | None:
         with self._connect() as connection:
@@ -109,6 +119,21 @@ class Leases:
                 (lease_id, deadline, permission, conversation, [work.message_id for work in jobs]),
             )
             return Lease(lease_id, conversation, jobs, deadline)
+
+    def narrow(self, lease: Lease, count: int) -> Lease:
+        """Keep the first jobs of a lease and return the others, which stay ready to claim."""
+        if not 0 < count < len(lease.jobs):
+            raise ValueError("A narrowed lease keeps some of its jobs and returns the others")
+        kept = replace(lease, jobs=lease.jobs[:count])
+        with self._connect() as connection:
+            self._locked_time(connection)
+            connection.execute(
+                "UPDATE core.extraction_pending SET lease_id = NULL, lease_until = NULL, "
+                "lease_scope_xid = NULL "
+                "WHERE lease_id = %s AND conversation_id = %s AND NOT message_id = ANY(%s)",
+                (lease.id, lease.conversation, [job.message_id for job in kept.jobs]),
+            )
+        return kept
 
     def release(self, lease: Lease) -> bool:
         """Release a lease without acknowledging or removing any extraction work."""

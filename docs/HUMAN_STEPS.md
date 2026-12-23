@@ -357,7 +357,8 @@ settings that `compose.yaml` gives the `web` service.
 
 The Compose migration service keeps the database bootstrap credential. Web,
 ingest, the worker, the vault and the relay use separate generated database users.
-The worker, the vault and the relay have no field key. The first provisioning
+The worker, the vault and the relay have no field key; only the simulator overlay
+`compose.extraction.yaml` gives it to the worker. The first provisioning
 transaction binds the database to its deployment mode, owner ACI, and field
 key. Preserve the `field` volume together with the database backup. A database
 with a missing or different field key must recover its matching key before
@@ -375,6 +376,13 @@ relance exec -T worker python -c \
 ```
 
 It reports extraction dispatch as `disabled` and counts the messages waiting for it.
+
+To see items and note candidates from the synthetic conversations, add `compose.extraction.yaml` to
+the simulator stack. A conversation is read once it has been quiet for 10 minutes. It uses simple
+rules, not a model, and nothing leaves the machine. A live stack
+with this file refuses to start. The overlay also gives the worker the field key and more database
+rights. To take both back, run `up -d` without it.
+
 The status is `degraded` while a job is failing or overdue. If a job stays overdue
 with no failures, it is hanging: restart the `worker` service.
 

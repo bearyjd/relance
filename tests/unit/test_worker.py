@@ -264,3 +264,68 @@ def test_pending_work_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     result.fetchone.return_value = None
     with pytest.raises(RuntimeError, match="count pending"):
         ExtractionQueue("unused").pending()
+
+
+def extracting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    token, key = tmp_path / "token", tmp_path / "key"
+    token.write_text("synthetic\n")
+    key.write_bytes(bytes(32))
+    key.chmod(0o400)
+    for name, value in {
+        "RELANCE_DEPLOY_MODE": "simulator",
+        "RELANCE_EXTRACTION": "simulator",
+        "DATABASE_URL": "unused",
+        "RELANCE_INGEST_ORIGIN": "http://ingest:8000",
+        "RELANCE_INGEST_READ_TOKEN_FILE": str(token),
+        "RELANCE_FIELD_KEY_FILE": str(key),
+        "RELANCE_CRM_ENABLED": "true",
+        "RELANCE_KNOWLEDGE_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_only_the_simulator_registers_the_extraction_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extracting(tmp_path, monkeypatch)
+    built: list[Worker] = []
+
+    def create(worker: Worker, *_: object, simulated: bool) -> bool:
+        built.append(worker)
+        return simulated
+
+    monkeypatch.setattr("relance.worker.create_app", create)
+    assert from_env() and "extract" in built[-1].states
+    monkeypatch.setenv("RELANCE_CRM_ENABLED", "false")
+    assert from_env() and "extract" in built[-1].states
+    # With both consumers off a result would be thrown away, so the work stays queued.
+    monkeypatch.setenv("RELANCE_KNOWLEDGE_ENABLED", "false")
+    assert not from_env() and "extract" not in built[-1].states
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "live")
+    with pytest.raises(ValueError, match="only in the simulator"):
+        from_env()
+    monkeypatch.delenv("RELANCE_DEPLOY_MODE")
+    with pytest.raises(ValueError, match="only in the simulator"):
+        from_env()
+
+
+def test_health_names_the_simulated_dispatch(caplog: pytest.LogCaptureFixture) -> None:
+    queue = MagicMock()
+    queue.pending.return_value = 2
+    worker = Worker([Job("fixture", 60, returning(0))])
+    with TestClient(create_app(worker, queue, AsyncMock(), simulated=True)) as client:
+        body = client.get("/healthz").json()
+    assert body["extraction"] == {"dispatch": "simulated", "pending": 2}
+    assert "extraction_dispatch_simulated" in caplog.text
+
+
+def test_only_the_extraction_overlay_mounts_the_field_key_in_the_worker() -> None:
+    root = Path(__file__).parents[2]
+    base = (root / "compose.yaml").read_text().split("\n  worker:\n")[1].split("\n\n")[0]
+    assert "field" not in base and "RELANCE_EXTRACTION" not in base
+    overlay = (root / "compose.extraction.yaml").read_text()
+    # The volume setup refuses the setting in a live deployment before anything else starts.
+    for service in ("initialize", "migrate", "worker"):
+        part = overlay.split(f"\n  {service}:\n")[1]
+        assert part.startswith("    environment:\n      RELANCE_EXTRACTION: simulator\n")
+    assert overlay.count("field:/run/relance/field:ro") == 1

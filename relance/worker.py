@@ -15,6 +15,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 
 from relance.crm.items import Action, ItemStore
+from relance.db.fields import FieldProtector
+from relance.extraction.mode import simulated_extraction
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
 from relance.knowledge.candidates import CandidateStore
@@ -25,8 +27,6 @@ logger = logging.getLogger(__name__)
 BATCH = 100
 FIRST_RETRY = 5.0
 MAX_RETRY = 300.0
-# No deployment mode dispatches extraction yet, so no setting turns it on.
-EXTRACTION = "disabled"
 
 
 def utc_now() -> datetime:
@@ -198,11 +198,15 @@ def job_app(
     return app
 
 
-def create_app(worker: Worker, queue: ExtractionQueue, ingest: IngestReader) -> FastAPI:
-    log_event(logger, logging.WARNING, "extraction_dispatch_disabled")
+def create_app(
+    worker: Worker, queue: ExtractionQueue, ingest: IngestReader, *, simulated: bool = False
+) -> FastAPI:
+    dispatch = "simulated" if simulated else "disabled"
+    event = "extraction_dispatch_simulated" if simulated else "extraction_dispatch_disabled"
+    log_event(logger, logging.WARNING, event)
 
     def report() -> tuple[bool, dict[str, Any]]:
-        return True, {"extraction": {"dispatch": EXTRACTION, "pending": queue.pending()}}
+        return True, {"extraction": {"dispatch": dispatch, "pending": queue.pending()}}
 
     def measure() -> list[Sample]:
         backlog = queue.backlog()
@@ -225,16 +229,27 @@ def enabled(name: str) -> bool:
     return value == "true"
 
 
+def extraction_job(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) -> Job:
+    # Imported here, so a worker with extraction disabled loads no code that can run a model.
+    from relance.extraction.dispatch import simulated
+
+    # The key opens the owner's corrections. Message text comes from ingest already decrypted.
+    protector = FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"]))
+    extractor = simulated(url, ingest, protector, crm=crm, knowledge=knowledge)
+    # A pass that stored something runs again at once, until no conversation has work left.
+    return Job("extract", 10, extractor.run, batch=1)
+
+
 def from_env() -> FastAPI:
     url = os.environ["DATABASE_URL"]
     ingest = IngestReader(
         os.environ["RELANCE_INGEST_ORIGIN"],
         Path(os.environ["RELANCE_INGEST_READ_TOKEN_FILE"]).read_text().strip(),
     )
-    jobs = build_jobs(
-        url,
-        ingest,
-        crm=enabled("RELANCE_CRM_ENABLED"),
-        knowledge=enabled("RELANCE_KNOWLEDGE_ENABLED"),
-    )
-    return create_app(Worker(jobs), ExtractionQueue(url), ingest)
+    crm, knowledge = enabled("RELANCE_CRM_ENABLED"), enabled("RELANCE_KNOWLEDGE_ENABLED")
+    jobs = build_jobs(url, ingest, crm=crm, knowledge=knowledge)
+    # With both consumers off nothing would use a result, so the work is kept.
+    extract = simulated_extraction() and (crm or knowledge)
+    if extract:
+        jobs.append(extraction_job(url, ingest, crm=crm, knowledge=knowledge))
+    return create_app(Worker(jobs), ExtractionQueue(url), ingest, simulated=extract)

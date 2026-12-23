@@ -6,12 +6,15 @@ import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.db.limits import LIMITS
 from relance.extraction.examples import (
     MAX_EXAMPLE_INPUT,
     MAX_EXAMPLES,
     CorrectionExample,
     Feedback,
+    ScopedExample,
 )
+from relance.ingest.versions import SourceRevision
 
 
 def prune_stale_corrections(
@@ -166,16 +169,17 @@ class CorrectionStore:
         )
         return True
 
-    def load(self, conversation: UUID) -> list[CorrectionExample]:
+    def load(self, conversation: UUID) -> list[ScopedExample]:
+        """Return the newest examples of this conversation, never those of another one."""
         try:
             return self._load(conversation)
         except (InvalidProtectedField, ValueError):
             raise InvalidProtectedField("Correction examples could not be read") from None
 
-    def _load(self, conversation: UUID) -> list[CorrectionExample]:
-        with psycopg.connect(
-            self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as connection:
+    def _load(self, conversation: UUID) -> list[ScopedExample]:
+        with psycopg.connect(self._url, row_factory=dict_row, **LIMITS) as connection:
+            # Both reads must see the same corrections.
+            connection.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
             rows = connection.execute(
                 """
                 SELECT correction.id, correction.action, correction.input_enc,
@@ -205,21 +209,28 @@ class CorrectionStore:
                 """,
                 (conversation, MAX_EXAMPLES),
             ).fetchall()
-        samples: list[CorrectionExample] = []
+            linked = connection.execute(
+                "SELECT correction_id, message_id AS id, edited_at, quote_author_key, quote_ts_ms "
+                "FROM crm.correction_sources WHERE correction_id = ANY(%s)",
+                ([row["id"] for row in rows],),
+            ).fetchall()
+        sources: dict[UUID, list[SourceRevision]] = {}
+        for link in linked:
+            sources.setdefault(link.pop("correction_id"), []).append(SourceRevision(**link))
+        samples: list[ScopedExample] = []
         for record in rows:
             row_id, version = record["id"], record["key_version"]
-            samples.append(
-                CorrectionExample(
-                    action=record["action"],
-                    excerpt=self._protector.reveal(
-                        "correction_input", row_id, record["input_enc"], key_version=version
-                    ),
-                    previous=self._protector.reveal(
-                        "correction_wrong", row_id, record["wrong_enc"], key_version=version
-                    ),
-                    corrected=self._protector.reveal(
-                        "correction_right", row_id, record["right_enc"], key_version=version
-                    ),
-                )
+            example = CorrectionExample(
+                action=record["action"],
+                excerpt=self._protector.reveal(
+                    "correction_input", row_id, record["input_enc"], key_version=version
+                ),
+                previous=self._protector.reveal(
+                    "correction_wrong", row_id, record["wrong_enc"], key_version=version
+                ),
+                corrected=self._protector.reveal(
+                    "correction_right", row_id, record["right_enc"], key_version=version
+                ),
             )
+            samples.append(ScopedExample(conversation, example, tuple(sources[row_id])))
         return samples
