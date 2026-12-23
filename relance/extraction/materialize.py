@@ -120,7 +120,9 @@ class ProposalWriter:
             verify_sources(connection, window.conversation_id, list(versions.values()))
             examples = list(window.example_sources)
             if examples:
-                verify_sources(connection, window.conversation_id, examples)
+                verify_sources(
+                    connection, window.conversation_id, examples, expired=window.expired_sources
+                )
             known = _load(connection, window)
             shown = list(dict.fromkeys([*versions.values(), *examples]))
             lineage = _lineage(connection, window, known, shown)

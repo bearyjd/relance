@@ -184,7 +184,8 @@ GRANTS = (
     "source_redacted, created_at, updated_at, closed_at), "
     "UPDATE (summary, due_at, due_hint, source_redacted, status, snoozed_until, resolution, "
     "dismiss_reason, closed_at, updated_at) ON crm.items TO relance_worker",
-    "GRANT SELECT ON crm.item_source_privacy, crm.correction_sources TO relance_worker",
+    "GRANT SELECT ON crm.item_source_privacy, crm.item_sources, crm.correction_sources "
+    "TO relance_worker",
     "GRANT INSERT ON crm.item_events TO relance_worker",
     "GRANT SELECT (id, conversation_id, item_id, source_message_ids), DELETE "
     "ON crm.corrections TO relance_worker",

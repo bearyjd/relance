@@ -58,6 +58,8 @@ class Window:
     knowledge_generation: int | None = None
     # Every message behind the examples in the prompt.
     example_sources: frozenset[SourceRevision] = field(default=frozenset(), repr=False)
+    # Those whose text had already expired when the prompt was built.
+    expired_sources: frozenset[UUID] = field(default=frozenset(), repr=False)
 
 
 def build_window(
@@ -179,6 +181,7 @@ def build_window(
     }
     participants = {alias: identity for alias, identity in participants.items() if alias in used}
     request["participants"] = list(participants)
+    shown = examples[: len(request["examples"])]
     return Window(
         snapshot.conversation_id,
         frozenset(message["mid"] for message in request["new"]),
@@ -187,7 +190,8 @@ def build_window(
         participants,
         references,
         snapshot.knowledge_generation,
-        frozenset(source for row in examples[: len(request["examples"])] for source in row.sources),
+        frozenset(source for row in shown for source in row.sources),
+        frozenset(source for row in shown for source in row.expired),
     )
 
 

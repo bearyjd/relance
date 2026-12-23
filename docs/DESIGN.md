@@ -248,7 +248,10 @@ Done, Not-a-task and Wrong record encrypted feedback when reviewable sources are
 Each example keeps a bounded input excerpt, the model's item classification, and the owner's decision.
 A source longer than the excerpt budget is omitted, so clipping never exposes part of an identifier.
 The feedback captures the full set of privacy dependencies and their source revisions. An edit or
-erasure invalidates the saved example, even when it affected an uncited input. Extraction adds up to 6 examples, all from the **same conversation**. They do not follow a contact into another chat: real text never crosses into another conversation's prompt. Everything extracted with an example in the prompt depends on that example's sources, so erasing one redacts it, and a changed one makes the pass start again. Examples die with their source messages.
+erasure invalidates the saved example, even when it affected an uncited input. Retention is narrower: an
+example goes when a message its item cites expires, but not when one that was only behind the prompt does.
+That one stays recorded, so a later delete-for-everyone still removes the example. An example is used only
+while its item shows the same owner decision, so undoing it takes the example out of later prompts. Extraction adds up to 6 examples, all from the **same conversation**. They do not follow a contact into another chat: real text never crosses into another conversation's prompt. Everything extracted with an example in the prompt depends on that example's sources, so erasing one redacts it, and a changed one makes the pass start again. Examples die with their source messages.
 **Trade-off:** slower learning than a global pool, in exchange for no cross-conversation leakage.
 
 ## Q5. Identity

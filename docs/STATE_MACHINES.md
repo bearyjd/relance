@@ -20,7 +20,8 @@ stateDiagram-v2
 
 - `resolution` on `done`: `user`, `auto`, `withdrawn`, `aged_out` (an `fyi` after 7 days).
   The pipeline no longer closes an item as `withdrawn`. Rows closed that way earlier keep it.
-- `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections.
+- `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections, as does `done` by the user. A correction
+  counts only while the item shows that decision, so `undo` and `reopen` take it out of later prompts.
 - The pipeline never dismisses, never reopens a `done` or `dismissed` item, and never snoozes.
   It never closes an item on evidence sent before the owner last reopened it or kept it open. That
   holds for every message it cites, so adding a new one does not renew an old reply.

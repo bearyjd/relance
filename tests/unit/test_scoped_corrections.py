@@ -76,14 +76,19 @@ def test_correction_loader_returns_generic_errors_for_unreadable_rows(
         "wrong_enc": protector.protect("correction_wrong", row_id, "Synthetic task"),
         "right_enc": protector.protect("correction_right", row_id, "Not synthetic work"),
     }
-    revision = SourceRevision(uuid4(), None, None, None)
+    revision, gone = SourceRevision(uuid4(), None, None, None), uuid4()
 
     def linked() -> MagicMock:
-        return cursor(rows=[{"correction_id": row_id, **vars(revision)}])
+        kept = {"correction_id": row_id, "expired": False, **vars(revision)}
+        return cursor(rows=[kept, {**kept, "expired": True, "id": gone}])
 
     connection.execute.side_effect = [cursor(rows=[row]), linked()]
     [found] = store.load(scope)
-    assert found.conversation_id == scope and found.sources == (revision,)
+    assert found.conversation_id == scope and found.sources == (
+        revision,
+        SourceRevision(gone, None, None, None),
+    )
+    assert found.expired == {gone}
     assert found.example.action == "not_a_task"
     assert found.example.excerpt == "Private synthetic evidence"
     assert connection.execute.call_args_list[0].args[1][0] == scope
