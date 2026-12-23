@@ -270,7 +270,13 @@ the bridge yourself, keep them private, and post nothing in those rooms.
 Look for `bridge_read_failed`, `bridge_failed` and `bridge_history_cut_short` in the ingest log: the
 health check does not report this adapter.
 To turn it off, run `up -d` without the overlay. Deletions made on WhatsApp while it is
-off are applied when you turn it on again. Messages are caught up to 10,000 events per room.
+off are applied when you turn it on again. Messages are caught up to 10,000 events per room, or
+64 MiB of text held in memory if that comes first. Older messages in that gap are not stored, their
+deletions still apply, and `bridge_history_cut_short` is logged.
+
+The overlay gives `ingest` 1 GiB for this. No service restarts by itself. One that reaches its memory limit is killed (exit code 137 in
+`relance ps -a`): `relance -f compose.bridge.yaml up -d` starts it again. If `ingest` is killed again
+and again, raise its `mem_limit` in `compose.bridge.yaml`.
 
 Disappearing messages are kept, as for Signal: the bridge bot's "Message disappeared" redaction is
 ignored. One whose timer ran out before the adapter read it cannot be stored. Bridged messages carry

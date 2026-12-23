@@ -1,8 +1,10 @@
 """P5-08: every service of every compose file is hardened, or an exception below says why not.
 
-Compose files are found by name and each one is laid over compose.yaml, as it is run, so a new
-service or a new overlay is checked without touching this file. A new exception is an edit here,
-with its reason.
+Compose files are found by name. The overlays listed below are laid over compose.yaml, as they are
+run. Any other file is checked on its own, so that it is judged by what it declares, and its
+services are named file:service, so that no exception of compose.yaml reaches them. A new service
+in a listed file, or a new standalone file, is checked without touching this file. A new overlay or
+exception is an edit here.
 """
 
 import copy
@@ -17,6 +19,10 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "compose.yaml"
+SIGNAL = "compose.signal.yaml"
+BRIDGE = "compose.bridge.yaml"
+LABELLING = "compose.labelling.yaml"
+OVERLAYS = (BRIDGE, LABELLING, SIGNAL)
 NOT_SEARCHED = {".git", ".venv", "data", "node_modules"}
 Document = dict[str, Any]
 
@@ -42,32 +48,52 @@ ADDED_CAPABILITIES = {
     "migrate": frozenset({"CHOWN", "DAC_OVERRIDE", "FOWNER"}),
 }
 INITIALIZE_WRITES = "first-start setup writes this secret, or hands the directory over"
+# A mount is (service, source, target), so that an exception allows that source and no other. The
+# first of each value is the overlay the exception belongs to: it does not hold without that file.
 WRITABLE_MOUNTS = {
-    ("postgres", "/var/lib/postgresql/data"): "the database itself",
-    ("migrate", "/run/relance/field"): "the field key is created here once",
-    ("fake-signal", "/run/fake-signal"): "the simulator creates its socket here",
-    ("vault", "/run/relance/vault"): "the notes the vault service writes and removes",
-    ("web", "/app/data/eval"): "labelling overlay only: the eval set the owner labels",
+    ("postgres", "pgdata", "/var/lib/postgresql/data"): (BASE, "the database itself"),
+    ("migrate", "field", "/run/relance/field"): (BASE, "the field key is created here once"),
+    ("fake-signal", "signal-socket", "/run/fake-signal"): (BASE, "the simulator's socket"),
+    ("vault", "vault", "/run/relance/vault"): (BASE, "the notes the vault writes and removes"),
+    ("web", "./data/eval", "/app/data/eval"): (LABELLING, "the eval set the owner labels"),
+    ("initialize", "signal-socket", "/run/relance/socket"): (BASE, INITIALIZE_WRITES),
     **{
-        ("initialize", f"/run/relance/{name}"): INITIALIZE_WRITES
+        ("initialize", name, f"/run/relance/{name}"): (BASE, INITIALIZE_WRITES)
         for name in (
             "gateway-ingest gateway-self gateway-send gateway-discovery ingest-read web-password "
-            "web-db ingest-db worker-db relay-db vault-db vault socket"
+            "web-db ingest-db worker-db relay-db vault-db vault"
         ).split()
     },
 }
 HOST_PATHS = {
-    ("gateway", "/run/relance/socket"): "the live signal-cli socket, which runs on the host",
-    ("ingest", "/run/relance/matrix-token"): "bridge overlay only: the owner's access token",
-    ("web", "/app/data/eval"): "labelling overlay only: the eval set stays in the checkout",
+    (
+        "gateway",
+        "${RELANCE_LIVE_SOCKET_DIR:?provide the live Signal socket directory}",
+        "/run/relance/socket",
+    ): (SIGNAL, "the live signal-cli socket, which runs on the host"),
+    (
+        "ingest",
+        "${RELANCE_MATRIX_TOKEN_PATH:?provide the access token file}",
+        "/run/relance/matrix-token",
+    ): (BRIDGE, "the owner's access token"),
+    ("web", "./data/eval", "/app/data/eval"): (LABELLING, "the eval set stays in the checkout"),
 }
 OUTBOUND = {
-    ("gateway", "alerts"): "the optional content-free ntfy ping leaves from the gateway",
-    ("web", "frontend"): "a published port needs a network that is not internal",
-    ("ingest", "matrix"): "bridge overlay only: the owner's homeserver",
+    ("gateway", "alerts"): (BASE, "the optional content-free ntfy ping leaves from the gateway"),
+    ("web", "frontend"): (BASE, "a published port needs a network that is not internal"),
+    ("ingest", "matrix"): (BRIDGE, "the owner's homeserver"),
 }
+# In memory, so writable under a read-only root.
+TEMPORARY = "/tmp"  # noqa: S108 - the path inside a container, read from a compose file
+TMPFS = {"postgres": [TEMPORARY, "/run/postgresql"]}  # it creates its socket in the second
 # The only published port: the web UI, on loopback.
 PUBLISHED = {"web": ["127.0.0.1:${RELANCE_PORT:-8000}:8000"]}
+
+
+def allowed(
+    exceptions: Mapping[Any, tuple[str, str]], key: object, layers: tuple[str, ...]
+) -> bool:
+    return key in exceptions and exceptions[key][0] in (BASE, *layers)
 
 
 def compose_files(root: Path = ROOT) -> list[str]:
@@ -80,8 +106,8 @@ def compose_files(root: Path = ROOT) -> list[str]:
     return sorted(found)
 
 
-def load(name: str) -> Document:
-    document = yaml.safe_load((ROOT / name).read_text())
+def load(name: str, root: Path = ROOT) -> Document:
+    document = yaml.safe_load((root / name).read_text())
     assert isinstance(document, dict), name
     return document
 
@@ -97,8 +123,7 @@ def split_mount(mount: object) -> tuple[str, str, bool]:
         source = str(mount.get("source", "")) if mount.get("type") == "volume" else ""
         return source, mount["target"], mount.get("read_only") is True
     # A colon inside ${NAME:-default} does not separate the parts.
-    text = re.sub(r"\$\{[^}]*\}", "${}", str(mount))
-    source, target, *options = text.split(":")
+    source, target, *options = re.split(r":(?![^{}]*\})", str(mount))
     return source, target, bool(options) and "ro" in options[0].split(",")
 
 
@@ -118,17 +143,21 @@ def merge(base: Any, over: Any, key: str = "") -> Any:
     return over
 
 
-def configurations() -> dict[str, Document]:
-    """The base alone, each other file over it, and all of them together."""
-    names = compose_files()
+def configurations(root: Path = ROOT) -> dict[str, tuple[Document, tuple[str, ...]]]:
+    """Each configuration with the overlays in it."""
     base = load(BASE)
-    result = {BASE: base}
+    result: dict[str, tuple[Document, tuple[str, ...]]] = {BASE: (base, ())}
     everything = base
-    for name in names:
-        if name != BASE:
-            result[name] = merge(base, load(name))
-            everything = merge(everything, load(name))
-    result["all files"] = everything
+    for name in compose_files(root):
+        if name in OVERLAYS:
+            overlay = load(name, root)
+            result[name] = (merge(base, overlay), (name,))
+            everything = merge(everything, overlay)
+        elif name != BASE:
+            document = load(name, root)
+            services = {f"{name}:{key}": value for key, value in document["services"].items()}
+            result[name] = ({**document, "services": services}, ())
+    result["all files"] = (everything, OVERLAYS)
     return result
 
 
@@ -193,6 +222,9 @@ def service_problems(name: str, service: Mapping[str, Any]) -> Iterator[str]:
         yield "does not drop all capabilities"
     if set(service.get("cap_add", [])) != ADDED_CAPABILITIES.get(name, frozenset()):
         yield "added capabilities differ from the listed ones"
+    tmpfs = service.get("tmpfs", [])
+    if not set([tmpfs] if isinstance(tmpfs, str) else tmpfs) <= set(TMPFS.get(name, [TEMPORARY])):
+        yield "has a tmpfs that is not listed"
     if service.get("security_opt") != ["no-new-privileges:true"]:
         yield "security_opt is not exactly no-new-privileges"
     for key in ("mem_limit", "cpus", "pids_limit"):
@@ -201,13 +233,23 @@ def service_problems(name: str, service: Mapping[str, Any]) -> Iterator[str]:
     yield from image_problems(service)
     if service.get("ports", []) != PUBLISHED.get(name, []):
         yield "published ports differ from the listed ones"
+
+
+def mount_problems(
+    name: str, service: Mapping[str, Any], volumes: Document, layers: tuple[str, ...]
+) -> Iterator[str]:
     for mount in service.get("volumes", []):
-        _, target, read_only = split_mount(mount)
-        if not read_only and (name, target) not in WRITABLE_MOUNTS:
+        source, target, read_only = split_mount(mount)
+        key = (name, source, target)
+        if not read_only and not allowed(WRITABLE_MOUNTS, key, layers):
             yield f"writable mount {target}"
+        if source not in volumes and not allowed(HOST_PATHS, key, layers):
+            yield f"mounts a host path at {target}"
 
 
-def network_problems(name: str, service: Mapping[str, Any], networks: Document) -> Iterator[str]:
+def network_problems(
+    name: str, service: Mapping[str, Any], networks: Document, layers: tuple[str, ...]
+) -> Iterator[str]:
     if "network_mode" in service:
         if service["network_mode"] != "none" or "networks" in service:
             yield "network_mode is not none"
@@ -215,11 +257,11 @@ def network_problems(name: str, service: Mapping[str, Any], networks: Document) 
     # Without either, Compose joins the default network, which reaches the internet.
     for network in service.get("networks", ["default"]):
         internal = (networks.get(network) or {}).get("internal") is True
-        if not internal and (name, network) not in OUTBOUND:
+        if not internal and not allowed(OUTBOUND, (name, network), layers):
             yield f"joins {network}, which is not internal"
 
 
-def problems(document: Document) -> list[str]:
+def problems(document: Document, layers: tuple[str, ...] = ()) -> list[str]:
     found = []
     for key in sorted(set(document) - {"services", "networks", "volumes"}):
         if not key.startswith("x-"):
@@ -232,18 +274,18 @@ def problems(document: Document) -> list[str]:
     # A driver option can turn a named volume into a mount of any host path.
     found += [f"volume {name}: has settings" for name, volume in volumes.items() if volume]
     for name, service in document["services"].items():
-        reasons = [*service_problems(name, service), *network_problems(name, service, networks)]
-        for mount in service.get("volumes", []):
-            source, target, _ = split_mount(mount)
-            if source not in volumes and (name, target) not in HOST_PATHS:
-                reasons.append(f"mounts a host path at {target}")
+        reasons = [
+            *service_problems(name, service),
+            *mount_problems(name, service, volumes, layers),
+            *network_problems(name, service, networks, layers),
+        ]
         found += [f"{name}: {reason}" for reason in reasons]
     return found
 
 
 def test_the_search_finds_every_compose_file() -> None:
     top = {path.name for path in ROOT.glob("*compose*.y*ml")}
-    assert {BASE, "compose.signal.yaml"} <= top <= set(compose_files())
+    assert {BASE, *OVERLAYS} <= top <= set(compose_files())
 
 
 def test_the_search_finds_files_added_anywhere(tmp_path: Path) -> None:
@@ -256,24 +298,74 @@ def test_the_search_finds_files_added_anywhere(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("name", sorted(configurations()))
 def test_every_service_is_hardened(name: str) -> None:
-    assert problems(configurations()[name]) == []
+    assert problems(*configurations()[name]) == []
 
 
 def test_every_exception_is_still_needed() -> None:
-    services = configurations()["all files"]["services"]
-    networks = configurations()["all files"]["networks"]
-    mounts = {
-        (name, target): (source, read_only)
-        for name, service in services.items()
-        for source, target, read_only in map(split_mount, service.get("volumes", []))
-    }
-    assert set(ROOT_USER) | set(ADDED_CAPABILITIES) | set(PUBLISHED) <= set(services)
-    assert set(WRITABLE_MOUNTS) <= {key for key, (_, read_only) in mounts.items() if not read_only}
-    volumes = configurations()["all files"]["volumes"]
-    assert set(HOST_PATHS) <= {key for key, (source, _) in mounts.items() if source not in volumes}
-    for name, network in OUTBOUND:
-        assert network in services[name]["networks"]
-        assert (networks[network] or {}).get("internal") is not True
+    found = configurations()
+    services = found["all files"][0]["services"]
+    assert set(ROOT_USER) | set(ADDED_CAPABILITIES) | set(PUBLISHED) | set(TMPFS) <= set(services)
+    for key, (layer, _) in WRITABLE_MOUNTS.items():
+        document = found[layer][0]
+        mounts = document["services"][key[0]]["volumes"]
+        assert (*key[1:], False) in map(split_mount, mounts), key
+    for key, (layer, _) in HOST_PATHS.items():
+        document = found[layer][0]
+        mounts = document["services"][key[0]]["volumes"]
+        assert key[1:] in [split_mount(mount)[:2] for mount in mounts], key
+        assert key[1] not in document["volumes"]
+    for (name, network), (layer, _) in OUTBOUND.items():
+        document = found[layer][0]
+        assert network in document["services"][name]["networks"]
+        assert (document["networks"][network] or {}).get("internal") is not True
+
+
+@pytest.mark.parametrize(
+    "file,service",
+    [
+        # A service named like one of compose.yaml's inherits nothing from it.
+        ("compose.restore.yaml", "postgres"),
+        # Nor do the root and network exceptions reach it.
+        ("ops/compose.restore.yaml", "migrate"),
+    ],
+)
+def test_a_standalone_file_is_checked_alone(tmp_path: Path, file: str, service: str) -> None:
+    hardened = load(BASE)["services"][service]
+    (tmp_path / "ops").mkdir()
+    bare = {"services": {service: {"image": hardened["image"]}}}
+    (tmp_path / BASE).write_text("services: {}\n")
+    (tmp_path / file).write_text(yaml.safe_dump(bare))
+    found = problems(*configurations(tmp_path)[file])
+    assert f"{file}:{service}: root filesystem is writable" in found
+    assert f"{file}:{service}: does not set a non-root user and group" in found
+
+
+@pytest.mark.parametrize(
+    "service,mount",
+    [
+        ("gateway", "/:/run/relance/socket:ro"),
+        ("ingest", "/:/run/relance/matrix-token:ro"),
+        ("web", "/var/run/docker.sock:/app/data/eval"),
+        ("web", "pgdata:/app/data/eval"),
+        ("vault", "field:/run/relance/vault"),
+    ],
+)
+def test_an_exception_allows_only_its_own_source(service: str, mount: str) -> None:
+    document, layers = configurations()["all files"]
+    document = copy.deepcopy(document)
+    mounts = document["services"][service].get("volumes", [])
+    kept = [other for other in mounts if target_of(other) != target_of(mount)]
+    document["services"][service]["volumes"] = [*kept, mount]
+    assert any(problem.startswith(f"{service}: ") for problem in problems(document, layers))
+
+
+def test_an_overlay_exception_does_not_hold_without_the_overlay() -> None:
+    for name in OVERLAYS:
+        document, layers = configurations()[name]
+        assert layers == (name,)
+        assert problems(document) != [], name
+    live = configurations()[SIGNAL][0]
+    assert problems(live) == ["gateway: mounts a host path at /run/relance/socket"]
 
 
 def removals(document: Document) -> Iterator[tuple[str, Document]]:
@@ -312,10 +404,10 @@ def removals(document: Document) -> Iterator[tuple[str, Document]]:
 
 
 def test_removing_any_one_setting_is_caught() -> None:
-    document = configurations()["all files"]
+    document, layers = configurations()["all files"]
     cases = dict(removals(document))
     assert len(cases) > 8 * len(document["services"])
-    assert [case for case, broken in cases.items() if not problems(broken)] == []
+    assert [case for case, broken in cases.items() if not problems(broken, layers)] == []
 
 
 @pytest.mark.parametrize(
@@ -335,6 +427,8 @@ def test_removing_any_one_setting_is_caught() -> None:
         {"volumes": ["pgdata:/backups"]},
         {"volumes": [{"type": "bind", "source": "vault", "target": "/v", "read_only": True}]},
         {"networks": ["frontend"]},
+        {"tmpfs": [TEMPORARY, "/app"]},
+        {"tmpfs": "/app"},
     ],
 )
 def test_weakening_a_service_is_caught(added: Document) -> None:

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -231,15 +232,20 @@ def test_an_unusable_history_token_ends_the_gap() -> None:
     reader = MagicMock()
     joined = {"timeline": {"limited": True, "events": []}}
     room = Room(uuid4(), True, 0)
-    assert asyncio.run(matrix._timeline(reader, ROOM, room, joined, "s1")) == []
+    store = FakeStore(True, "s1")
+
+    def timeline() -> list[Any]:
+        return asyncio.run(matrix._timeline(reader, store, ROOM, room, joined, "s1"))
+
+    assert timeline() == []
     reader.history = AsyncMock(return_value=([], "t1"))
     joined["timeline"]["prev_batch"] = "t2"
-    assert asyncio.run(matrix._timeline(reader, ROOM, room, joined, "s1")) == []
+    assert timeline() == []
     assert reader.history.await_count == 2  # the second answer repeats its token
     # An empty page with a new token is not the end.
     older = event({"msgtype": "m.text", "body": "older"})
     reader.history = AsyncMock(side_effect=[([], "t1"), ([older], "")])
-    assert asyncio.run(matrix._timeline(reader, ROOM, room, joined, "s1")) == [older]
+    assert timeline() == [Message("$one", DANA, 1000, "text", "older")]
 
 
 @pytest.mark.parametrize(
@@ -607,6 +613,26 @@ def test_deletions_are_read_past_the_message_limit(
     assert [item.body for item in store.applied[1:]] == [f"later {index}" for index in range(2, 8)]
     assert "bridge_history_cut_short" in [record.getMessage() for record in caplog.records]
     assert store.since == "s10"
+
+
+def test_a_gap_of_large_messages_is_cut_short_by_size(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The largest text Matrix carries, made four bytes a character in memory by one emoji.
+    body = "x" * 60_000 + "\N{GRINNING FACE}"
+    monkeypatch.setattr(matrix, "MAX_GAP_BYTES", 3 * sys.getsizeof(body))
+    server = filled(1)
+    store = FakeStore(True, "s1")
+    server.redact(ROOM, "$event1", 2000)
+    for index in range(12):
+        server.message(ROOM, DANA, f"{index:02}{body}", 3000 + index)
+    read(server, store)
+    # Two in the sync, then two pages of two before the budget is spent. The deletion behind them
+    # is still read, and the cursor moves past the gap instead of reading it for ever.
+    assert store.applied[0] == Redaction("$event1")
+    assert [item.body[:2] for item in store.applied[1:]] == [f"{n:02}" for n in range(6, 12)]
+    assert [r.getMessage() for r in caplog.records].count("bridge_history_cut_short") == 1
+    assert store.since == "s14"
 
 
 def test_history_that_never_ends_does_not_move_the_cursor(

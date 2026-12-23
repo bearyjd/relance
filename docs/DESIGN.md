@@ -120,8 +120,9 @@ of that queue.
 
 Every Compose service runs as a non-root user on a read-only root, with all capabilities dropped,
 `no-new-privileges`, memory, CPU and process limits and a digest-pinned image or base image.
-`tests/unit/test_compose_hardening.py` checks every compose file, each laid over `compose.yaml`,
-and holds the only exceptions, each with its reason. What stays writable or privileged:
+`tests/unit/test_compose_hardening.py` checks every compose file (the signal, bridge and labelling
+overlays laid over `compose.yaml`, any other file on its own) and holds the only exceptions, each
+with its exact mount source and its reason. What stays writable or privileged:
 
 | Service | Kept | Why |
 |---|---|---|
