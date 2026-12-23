@@ -11,7 +11,7 @@ from psycopg.rows import DictRow
 from relance.db.fields import FieldProtector
 
 from .matrix_events import Edit, Event, Message, Redaction
-from .store import EPOCH, IngestStore, append_event
+from .store import EPOCH, IngestStore, append_event, deleted_for_everyone
 
 # The first event written takes the lock every ingest writer needs, until commit. Signal ingest
 # gives up after 5 s and does not get its message again, so a catch-up must not hold it for long.
@@ -154,7 +154,8 @@ class MatrixStore(IngestStore):
         if linked is None or linked["message_id"] is None:
             return None
         return connection.execute(
-            "SELECT m.id, m.from_me, m.author_key, m.sent_ts_ms, m.kind, m.erased_at, i.value "
+            "SELECT m.id, m.from_me, m.author_key, m.sent_ts_ms, m.kind, m.erased_at, "
+            "m.erased_reason, i.value "
             "FROM ingest.messages m LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
             "WHERE m.id = %s",
             (linked["message_id"],),
@@ -165,7 +166,7 @@ class MatrixStore(IngestStore):
     ) -> None:
         # Redacting an edit erases the whole message: no earlier text is kept to go back to.
         message = self._message(connection, room.conversation, event.target)
-        if message is not None and message["erased_at"] is None:
+        if message is not None and not deleted_for_everyone(message):
             self._erase(
                 connection,
                 room.conversation,
@@ -232,7 +233,7 @@ class MatrixStore(IngestStore):
             if event.reply_to is None
             else self._message(connection, conversation, event.reply_to)
         )
-        if quoted is not None and quoted["erased_at"] is not None:
+        if quoted is not None and deleted_for_everyone(quoted):
             quoted = None
         message = uuid4()
         # Two events can share an author and a millisecond. The ordinal keeps both.

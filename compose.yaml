@@ -148,6 +148,7 @@ services:
       <<: *owner
       RELANCE_INGEST_ORIGIN: http://ingest:8000
       RELANCE_INGEST_READ_TOKEN_FILE: /run/relance/ingest-read/value
+      RELANCE_RETENTION_DAYS: ${RELANCE_RETENTION_DAYS:-90}
       RELANCE_CRM_ENABLED: ${RELANCE_CRM_ENABLED:-true}
       RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
     volumes:

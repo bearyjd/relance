@@ -42,7 +42,8 @@ CANDIDATES = """
              LEFT JOIN ingest.messages source ON source.id = history.message_id
               AND source.conversation_id = candidate.conversation_id
             WHERE history.candidate_id = candidate.id
-              AND (source.id IS NULL OR source.body_enc IS NULL)
+              AND (source.id IS NULL OR (source.body_enc IS NULL
+                   AND source.erased_reason IS DISTINCT FROM 'retention'))
        )
      ORDER BY candidate.created_at, candidate.ref
      LIMIT %(limit)s
@@ -66,7 +67,8 @@ NOTES = """
                   LEFT JOIN ingest.messages source ON source.id = history.message_id
                    AND source.conversation_id = note.conversation_id
                  WHERE history.candidate_id = note.candidate_id
-                   AND (source.id IS NULL OR source.body_enc IS NULL)
+                   AND (source.id IS NULL OR (source.body_enc IS NULL
+                   AND source.erased_reason IS DISTINCT FROM 'retention'))
             )))
      ORDER BY note.created_at DESC, note.id DESC
      LIMIT %(limit)s
