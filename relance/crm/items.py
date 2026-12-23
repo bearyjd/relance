@@ -72,7 +72,7 @@ RULES = {
     Action.DONE: Rule(ACTIVE, "done", "user", resolution="user"),
     Action.AUTO_DONE: Rule(ACTIVE, "done", "pipeline", resolution="auto"),
     Action.WITHDRAWN: Rule(ACTIVE, "done", "pipeline", resolution="withdrawn"),
-    Action.AGED_OUT: Rule(ACTIVE, "done", "system", resolution="aged_out"),
+    Action.AGED_OUT: Rule(OPEN, "done", "system", resolution="aged_out"),
     Action.NOT_A_TASK: Rule(ACTIVE, "dismissed", "user", dismiss_reason="not_a_task"),
     Action.WRONG: Rule(ACTIVE, "dismissed", "user", dismiss_reason="wrong"),
     Action.REOPEN: Rule(frozenset({"done"}), "open", "user"),
