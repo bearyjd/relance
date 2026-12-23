@@ -15,6 +15,7 @@ from argon2 import PasswordHasher, Type, extract_parameters
 from argon2.exceptions import InvalidHashError, VerificationError
 from psycopg.rows import DictRow, dict_row
 
+from relance.db import audit
 from relance.db.limits import LIMITS
 from relance.db.rate import admit, utc_now
 
@@ -99,7 +100,12 @@ class Sessions:
     def csrf(self, token: str) -> str:
         return self._digest(b"csrf", token)
 
-    def create(self) -> str:
+    def record_failure(self, *, known_device: bool) -> None:
+        with psycopg.connect(self._database_url, **LIMITS) as connection:
+            audit.append(connection, "login.failed", known_browser=known_device)
+
+    def create(self, *, known_device: bool = False) -> str:
+        """Start a session for a checked password. It never exists without its audit entry."""
         token = secrets.token_urlsafe(32)
         with psycopg.connect(self._database_url, connect_timeout=3) as connection:
             connection.execute(
@@ -107,6 +113,7 @@ class Sessions:
                 "VALUES (%s, now() + %s * interval '1 second')",
                 (self._digest(b"session", token), LIFETIME),
             )
+            audit.append(connection, "login.succeeded", known_browser=known_device)
         return token
 
     def active(self, token: str) -> bool:

@@ -10,7 +10,7 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 |---|---|
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction stays off until you decide. No setting turns it on |
 | [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
-| [PR #74](https://github.com/bearyjd/relance/pull/74), purge: two high findings after three review rounds | Retention, backups and the audit log wait for it |
+| [PR #74](https://github.com/bearyjd/relance/pull/74), purge: two high findings after three review rounds | Retention and backups wait for it |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
 
 **Before you enable real conversations,** know that this version cannot purge a contact or

@@ -109,6 +109,9 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE ON core.web_sessions TO relance_web",
     # The rate limit rows come from the migration, so neither role can add or remove one.
     "GRANT SELECT, UPDATE (attempts) ON core.login_attempts TO relance_web",
+    # Entries are added only by functions that check them, and no service can change or remove one.
+    "GRANT SELECT ON core.audit_log TO relance_web",
+    "GRANT EXECUTE ON FUNCTION core.append_audit(text, uuid, jsonb) TO relance_web",
     "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
     "GRANT SELECT ON ingest.messages TO relance_web",
     "GRANT USAGE ON SCHEMA crm TO relance_web",
@@ -199,6 +202,7 @@ GRANTS = (
     "crm.relay_toggle_ignored(uuid), knowledge.relay_add_note(text, text), "
     "knowledge.relay_count_notes(text), knowledge.relay_candidate_channel(bigint), "
     "knowledge.relay_decide_candidate(bigint, text, timestamptz, text) TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION core.relay_audit_command(text) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",

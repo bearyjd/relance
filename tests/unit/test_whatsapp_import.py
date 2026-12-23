@@ -216,6 +216,7 @@ def test_import_sends_only_ciphertext_and_ids() -> None:
             }
         ],
         None,
+        None,
     )
     import_export(
         fake,
@@ -231,7 +232,7 @@ def test_import_sends_only_ciphertext_and_ids() -> None:
         digest="0" * 64,
         owner="Robin",
     )
-    sent = fake.execute.call_args.args[1]
+    sent = fake.execute.call_args_list[-2].args[1]
     assert sent[:5] == (scope, "0" * 64, "Robin", "dmy", 3)
     ids, authors, stamps, ordinals, kinds, bodies, version, erase = sent[5:]
     assert authors == [dana, None] and stamps == [stamp, stamp + 60_000]
@@ -241,13 +242,16 @@ def test_import_sends_only_ciphertext_and_ids() -> None:
         for key, body in zip(ids, bodies, strict=True)
     ] == ["fresh", "mine"]
     assert "fresh" not in repr(fake.execute.call_args_list)
+    action, subject, detail = fake.execute.call_args.args[1]
+    assert (action, subject) == ("conversation.imported", scope)
+    assert detail.obj == {"added": 2, "skipped": 3, "erased": 0}
 
 
 PLAIN = "20/12/2025, 09:14 - Dana: hello\n20/12/2025, 09:15 - Robin: hi\n"
 
 
 def test_the_same_file_is_not_read_again() -> None:
-    fake = connection({"?": 1}, [], {"owner_name": None, "date_order": "dmy"}, None)
+    fake = connection({"?": 1}, [], {"owner_name": None, "date_order": "dmy"}, None, None)
     import_export(
         fake,
         FieldProtector(secrets.token_bytes(32)),
@@ -256,7 +260,7 @@ def test_the_same_file_is_not_read_again() -> None:
         digest="same",
         owner=None,
     )
-    assert fake.execute.call_args.args[1][4:6] == (2, [])
+    assert fake.execute.call_args_list[-2].args[1][4:6] == (2, [])
 
 
 def refused(fake: MagicMock, owner: str | None, data: str = PLAIN) -> str:

@@ -7,6 +7,8 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow
 
+from relance.db import audit
+
 Connection = psycopg.Connection[DictRow]
 
 
@@ -163,6 +165,7 @@ class Contacts:
         ).fetchone()
         if updated is None or not updated["updated"]:
             raise ContactUnavailable
+        audit.append(connection, "contact.vip_set", contact, vip=vip)
 
     def note(
         self, connection: Connection, contact: UUID, scope: UUID, subject: str, body: str

@@ -1,0 +1,493 @@
+"""The audit log under the deployed grants of every service. All data is fictional."""
+
+import os
+import re
+import secrets
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from argon2 import PasswordHasher
+from fastapi.testclient import TestClient
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import DictRow, dict_row
+
+from relance.db import audit
+from relance.db.fields import FieldProtector
+from relance.db.migrate import migrate
+from relance.deploy import GRANTS
+from relance.ingest.identity import ContactBook
+from relance.ingest.store import IngestStore
+from relance.ingest.whatsapp_export import Export, parse_export
+from relance.ingest.whatsapp_import import import_export
+from relance.relay.actions import CommandRunner
+from relance.relay.commands import Command, Verb
+from relance.web.auth import Sessions
+from relance.web.browser import create_app
+from relance.web.contacts import Contacts
+from relance.web.merges import Merges
+
+OWNER = UUID("00000000-0000-4000-8000-000000000001")
+HOST = "relance.example.test"
+PASSWORD = "example fixture"  # noqa: S105
+VERIFIER = PasswordHasher().hash(PASSWORD)
+SERVICES = ("web", "ingest", "worker", "relay", "vault")
+ROOM = "!canaryroom:matrix.example"
+NAME, TITLE, BODY = "Canaryname", "Canarytitle", "Canarybody"
+EXPORT = f"20/12/2025, 09:15 - {NAME}: {BODY}\n20/12/2025, 09:16 - Robin: {BODY} two\n"
+Entry = tuple[str, str, str | None, UUID | None, dict[str, Any]]
+
+
+@dataclass
+class World:
+    admin: str
+    urls: dict[str, str]
+    signal: str = field(default_factory=lambda: str(uuid4()))
+
+    def __post_init__(self) -> None:
+        self.protector = protector = FieldProtector(secrets.token_bytes(32))
+        web = self.urls["web"]
+        self.ingest = IngestStore(self.admin, protector, OWNER)
+        self.store = IngestStore(web, protector, OWNER)
+        self.sessions = Sessions(web, VERIFIER)
+        discovery = AsyncMock()
+        discovery.list_conversations.return_value = [
+            {"id": self.signal, "type": "direct", "name": TITLE}
+        ]
+        self.client = TestClient(
+            create_app(
+                self.store,
+                self.sessions,
+                discovery,
+                [HOST],
+                protector=protector,
+                contacts=Contacts(),
+                merges=Merges(ContactBook(web)),
+                bridge=True,
+            ),
+            base_url=f"https://{HOST}",
+            follow_redirects=False,
+        )
+
+    def db(self, query: str, *values: object) -> list[tuple[Any, ...]]:
+        with psycopg.connect(self.admin) as connection:
+            cursor = connection.execute(query.encode(), values)
+            return cursor.fetchall() if cursor.description else []
+
+    def log(self) -> list[Entry]:
+        return self.db(
+            "SELECT actor, action, object_type, object_id, detail FROM core.audit_log ORDER BY id"
+        )
+
+    def new(self, act: Callable[[], object]) -> list[Entry]:
+        before = len(self.log())
+        act()
+        return self.log()[before:]
+
+    def sign_in(self, password: str = PASSWORD) -> int:
+        self.client.cookies.delete("__Host-relance-session")
+        page = self.client.get("/login").text
+        form = {"csrf": value(page, "csrf"), "password": password}
+        return self.client.post("/login", data=form).status_code
+
+    def post(self, path: str, **values: str) -> str:
+        csrf = value(self.client.get("/settings").text, "csrf")
+        response = self.client.post(path, data={"csrf": csrf, **values})
+        assert response.status_code == 303, response.text
+        return response.headers["location"]
+
+    def load(self, scope: UUID, text: str) -> None:
+        csrf = value(self.client.get("/settings").text, "csrf")
+        path = f"/conversations/{scope}/import"
+        page = self.client.post(path, data={"csrf": csrf}, files={"file": ("x.txt", text)}).text
+        action = re.search(rf'action="({path}/[^"/]+)"', page)
+        me = re.search(r'value="(\d+)" required(?: checked)?> Robin<', page)
+        assert action is not None and me is not None
+        self.post(action[1], order=value(page, "order"), owner=me[1])
+
+    def receive(self, name: str = NAME) -> UUID:
+        stamp = int(datetime.now(UTC).timestamp() * 1000)
+        data = {"timestamp": stamp, "message": BODY}
+        found = self.ingest.ingest(
+            {"sourceUuid": self.signal, "sourceName": name, "dataMessage": data}
+        )
+        assert found is not None
+        [(contact,)] = self.db(
+            "SELECT contact_id FROM ingest.identities WHERE value = %s", self.signal
+        )
+        return UUID(str(contact))
+
+
+def value(page: str, name: str) -> str:
+    found = re.search(rf'name="{name}" value="([^"]+)"', page)
+    assert found is not None
+    return found[1]
+
+
+@pytest.fixture
+def world() -> Iterator[World]:
+    """A database of its own, with one login role per service holding exactly its grants."""
+    url, suffix, password = os.environ["DATABASE_URL"], uuid4().hex, secrets.token_hex(16)
+    name = f"relance_audit_{suffix}"
+    roles = {service: f"audit_{service}_{suffix}" for service in SERVICES}
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        for role in roles.values():
+            admin.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(role), sql.Literal(password)
+                )
+            )
+    database = make_conninfo(url, dbname=name)
+    try:
+        migrate_url = re.sub(r"/[^/?]*(\?|$)", rf"/{name}\1", url)
+        migrate(migrate_url)
+        with psycopg.connect(database) as connection:
+            connection.execute("CREATE VIEW core.compose_deployment AS SELECT '{}'::jsonb AS value")
+            for grant in GRANTS:
+                changed = re.sub(
+                    r"\brelance_(web|ingest|worker|relay|vault)\b",
+                    lambda found: roles[found[1]],
+                    grant,
+                )
+                connection.execute(changed.encode())
+        yield World(
+            database,
+            {
+                service: make_conninfo(database, user=role, password=password)
+                for service, role in roles.items()
+            },
+        )
+    finally:
+        with psycopg.connect(url, autocommit=True) as admin:
+            admin.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
+            )
+            for role in roles.values():
+                admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def test_every_web_action_leaves_one_entry_without_content(world: World) -> None:
+    assert world.new(lambda: world.sign_in("wrong")) == [
+        ("unknown", "login.failed", None, None, {"known_browser": False})
+    ]
+    assert world.new(world.sign_in) == [
+        ("owner", "login.succeeded", None, None, {"known_browser": False})
+    ]
+    assert world.new(world.sign_in)[0][4] == {"known_browser": True}
+
+    enabled = world.new(
+        lambda: world.post("/settings/enable", id=world.signal, kind="direct", knowledge="yes")
+    )
+    [(signal,)] = world.db("SELECT id FROM ingest.conversations")
+
+    def conversation(action: str, scope: UUID, **detail: int) -> list[Entry]:
+        return [("owner", f"conversation.{action}", "conversation", scope, detail)]
+
+    assert enabled == conversation("enabled", signal, knowledge=True)
+    assert world.new(
+        lambda: world.post(f"/settings/{signal}/knowledge", knowledge="no")
+    ) == conversation("knowledge_set", signal, knowledge=False)
+
+    bridged = world.new(
+        lambda: world.post("/settings/bridge", room=ROOM, title=TITLE, kind="group", knowledge="no")
+    )
+    [(room,)] = world.db("SELECT id FROM ingest.conversations WHERE external_id = %s", ROOM)
+    assert bridged == conversation("enabled", room, knowledge=False)
+
+    created = world.new(
+        lambda: world.post("/settings/whatsapp", title=TITLE, kind="direct", knowledge="no")
+    )
+    scope = created[0][3]
+    assert scope is not None and created == conversation("enabled", scope, knowledge=False)
+    assert world.new(lambda: world.load(scope, EXPORT)) == conversation(
+        "imported", scope, added=2, skipped=0, erased=0
+    )
+    assert world.new(lambda: world.post(f"/settings/{scope}/disable")) == conversation(
+        "disabled", scope
+    )
+    assert world.new(
+        lambda: world.post(f"/settings/{scope}/enable", knowledge="yes")
+    ) == conversation("enabled", scope, knowledge=True)
+
+    contact = world.receive()
+    [(other,)] = world.db("SELECT contact_id FROM ingest.identities WHERE channel = 'whatsapp'")
+    assert world.new(lambda: world.post(f"/contacts/{contact}/vip", vip="on")) == [
+        ("owner", "contact.vip_set", "contact", contact, {"vip": True})
+    ]
+    merged = world.new(
+        lambda: world.post(
+            "/contacts/suggestions/confirm", whatsapp=str(other), signal=str(contact)
+        )
+    )
+    [(merge,)] = world.db("SELECT id FROM ingest.merge_log")
+    assert merged == [("owner", "contact.merged", "contact", contact, {"merge": merge})]
+    assert world.new(lambda: world.post(f"/contacts/merges/{merge}/undo")) == [
+        ("owner", "contact.merge_undone", "contact", contact, {"merge": merge})
+    ]
+
+    page = world.client.get("/audit").text
+    stored = "\n".join(row[0] for row in world.db("SELECT t::text FROM core.audit_log t"))
+    assert page.count("<li>") == len(world.log()) and str(contact) in page
+    for text in (NAME, TITLE, BODY, "canary", "Robin", world.signal):
+        assert text.lower() not in stored.lower() and text.lower() not in page.lower()
+
+
+def test_an_action_that_rolls_back_leaves_no_entry(world: World) -> None:
+    world.sign_in()
+    token = world.client.cookies["__Host-relance-session"]
+    scope = world.ingest.enable(world.signal, "direct", TITLE)
+    contact = world.receive()
+    book = ContactBook(world.urls["web"])
+    world.db("INSERT INTO ingest.contacts (id, display_name) VALUES (%s, %s)", OWNER, NAME)
+    world.db(
+        "INSERT INTO ingest.identities (contact_id, channel, kind, value) "
+        "VALUES (%s, 'signal', 'aci', %s)",
+        OWNER,
+        str(uuid4()),
+    )
+    merge = book.merge(OWNER, contact)
+    off = world.store
+    before = world.log()
+
+    def whatsapp(connection: psycopg.Connection[DictRow]) -> None:
+        created = off.create_whatsapp("direct", TITLE, knowledge=False, transaction=connection)
+        assert off.disable(created, transaction=connection)
+        assert off.enable_whatsapp(created, knowledge=False, transaction=connection)
+        export = parse_export(EXPORT.encode(), date_order="dmy")
+        assert isinstance(export, Export)
+        import_export(connection, world.protector, created, export, digest="0" * 64, owner=None)
+
+    actions: list[tuple[int, Callable[[psycopg.Connection[DictRow]], object]]] = [
+        (1, lambda tx: off.enable(world.signal, "direct", TITLE, transaction=tx)),
+        (1, lambda tx: off.set_knowledge(scope, True, transaction=tx)),
+        (1, lambda tx: off.disable(scope, transaction=tx)),
+        (4, whatsapp),
+        (1, lambda tx: off.enable_bridged(ROOM, "group", TITLE, knowledge=True, transaction=tx)),
+        (1, lambda tx: Contacts().set_vip(tx, contact, True)),
+        (1, lambda tx: book.merge(contact, OWNER, transaction=tx)),
+        (1, lambda tx: book.undo(merge, transaction=tx)),
+    ]
+    for written, action in actions:
+
+        def fail(
+            tx: psycopg.Connection[DictRow],
+            action: Callable[[psycopg.Connection[DictRow]], object] = action,
+            written: int = written,
+        ) -> None:
+            action(tx)
+            row = tx.execute("SELECT count(*) AS n FROM core.audit_log").fetchone()
+            assert row == {"n": len(before) + written}
+            raise RuntimeError("Synthetic failure after the action")
+
+        with pytest.raises(RuntimeError, match="Synthetic failure"):
+            world.sessions.authorized_write(token, fail)
+        assert world.log() == before
+
+
+def test_an_action_whose_entry_fails_does_not_happen(world: World) -> None:
+    world.db("ALTER TABLE core.audit_log ADD CONSTRAINT broken CHECK (false) NOT VALID")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        world.sessions.create()
+    with pytest.raises(psycopg.errors.CheckViolation):
+        world.store.enable(world.signal, "direct", TITLE)
+    runner = CommandRunner(world.urls["relay"], "https://relance.example")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        runner.run(Command(Verb.NOTE, text=BODY), ())
+    for table in ("core.web_sessions", "ingest.conversations", "knowledge.notes"):
+        assert world.db(f"SELECT count(*) FROM {table}") == [(0,)]  # noqa: S608
+
+
+def seed(world: World) -> tuple[int, int, int, int]:
+    scope = world.ingest.enable(world.signal, "direct", TITLE, knowledge=True)
+    world.receive()
+    [(message, identity)] = world.db("SELECT id, author_identity_id FROM ingest.messages")
+    items = [
+        world.db(
+            "INSERT INTO crm.items (kind, channel, conversation_id, identity_id, summary, "
+            "confidence) VALUES ('ask', 'signal', %s, %s, %s, 0.9) RETURNING ref",
+            scope,
+            identity,
+            BODY,
+        )[0][0]
+        for _ in range(2)
+    ]
+    candidates = []
+    for number in range(2):
+        [(ref, key)] = world.db(
+            "INSERT INTO knowledge.candidates (kind, conversation_id, subject, body, confidence) "
+            "VALUES ('decision', %s, %s, %s, 0.9) RETURNING ref, id",
+            scope,
+            f"{TITLE} {number}",
+            f"{BODY} {number}",
+        )
+        for table in ("candidate_sources", "candidate_dependencies"):
+            world.db(
+                f"INSERT INTO knowledge.{table} "  # noqa: S608
+                "(candidate_id, message_id, source_version_set) VALUES (%s, %s, true)",
+                key,
+                message,
+            )
+        candidates.append(ref)
+    return items[0], items[1], candidates[0], candidates[1]
+
+
+def test_each_command_that_runs_is_recorded_by_verb_alone(world: World) -> None:
+    done, snoozed, approved, rejected = seed(world)
+    runner = CommandRunner(world.urls["relay"], "https://relance.example")
+    now = datetime.now(UTC) + timedelta(seconds=1)
+    commands = {
+        Verb.WHY: Command(Verb.WHY, ref=done),
+        Verb.WHO: Command(Verb.WHO, text=NAME),
+        Verb.OPEN: Command(Verb.OPEN),
+        Verb.DIGEST: Command(Verb.DIGEST),
+        Verb.FIND: Command(Verb.FIND, text=BODY),
+        Verb.NOTE: Command(Verb.NOTE, text=BODY),
+        Verb.IGNORE: Command(Verb.IGNORE, text=NAME),
+        Verb.SNOOZE: Command(Verb.SNOOZE, ref=snoozed, until=now + timedelta(days=1), written=now),
+        Verb.DONE: Command(Verb.DONE, ref=done, written=now),
+        Verb.APPROVE: Command(Verb.APPROVE, ref=approved, written=now),
+        Verb.REJECT: Command(Verb.REJECT, ref=rejected, written=now),
+    }
+    assert set(Verb) - set(commands) == {Verb.DRAFT}  # It does nothing yet.
+    for verb, command in commands.items():
+        replies: list[str] = []
+
+        def run(command: Command = command, replies: list[str] = replies) -> None:
+            replies.append(runner.run(command, ()).text)
+
+        assert world.new(run) == [("owner", f"command.{verb}", None, None, {})], replies
+    # Refused: the item is done, the number is unknown, nobody has the name.
+    for refused in (
+        commands[Verb.DONE],
+        Command(Verb.APPROVE, ref=999999, written=now),
+        Command(Verb.IGNORE, text="Nobody"),
+        Command(Verb.DRAFT, ref=snoozed),
+    ):
+        before = world.log()
+        runner.run(refused, ())
+        assert world.log() == before
+
+
+def test_no_service_can_write_or_change_the_log_directly(world: World) -> None:
+    world.sessions.create()
+    before = world.log()
+    entry = "INSERT INTO core.audit_log (actor, action) VALUES ('owner', 'login.succeeded')"
+    refused = [
+        (service, statement)
+        for service in SERVICES
+        for statement in (
+            entry,
+            "UPDATE core.audit_log SET at = now()",
+            "UPDATE core.audit_log SET actor = 'unknown'",
+            "DELETE FROM core.audit_log",
+            "TRUNCATE core.audit_log",
+        )
+    ]
+    for service in ("ingest", "worker", "relay", "vault"):
+        refused.append((service, "SELECT * FROM core.audit_log"))
+        refused.append((service, "SELECT core.append_audit('login.succeeded', NULL, '{}')"))
+        if service != "relay":
+            refused.append((service, "SELECT core.relay_audit_command('done')"))
+    refused.append(("web", "SELECT core.relay_audit_command('done')"))
+    for service, statement in refused:
+        with (
+            psycopg.connect(world.urls[service]) as connection,
+            pytest.raises(psycopg.errors.InsufficientPrivilege),
+        ):
+            connection.execute(statement.encode())
+    assert world.log() == before
+
+
+def test_an_entry_cannot_hold_content(world: World) -> None:
+    for action, object_id, detail in (
+        ("contact.dana", OWNER, "{}"),
+        ("command.dana fictive", None, "{}"),
+        ("contact.merged", None, "{}"),
+        ("login.succeeded", OWNER, "{}"),
+        ("conversation.disabled", OWNER, '{"title": "Example"}'),
+        ("conversation.disabled", OWNER, '{"added": 12025550101}'),
+        ("conversation.disabled", OWNER, '{"added": -1}'),
+        ("conversation.disabled", OWNER, '{"added": 1.5}'),
+        ("conversation.disabled", OWNER, '{"added": null}'),
+        ("conversation.disabled", OWNER, '{"added": [1]}'),
+        ("conversation.disabled", OWNER, '{"added": {"Dana": 1}}'),
+        ("conversation.disabled", OWNER, '{"Dana Fictive": 1}'),
+        ("conversation.disabled", OWNER, "[1]"),
+    ):
+        with (
+            psycopg.connect(world.urls["web"]) as connection,
+            pytest.raises(psycopg.errors.CheckViolation),
+        ):
+            connection.execute(
+                "SELECT core.append_audit(%s, %s, %s::jsonb)", (action, object_id, detail)
+            )
+    assert world.log() == []
+
+
+def failures(world: World) -> int:
+    [(count,)] = world.db("SELECT count(*) FROM core.audit_log WHERE action = 'login.failed'")
+    return int(count)
+
+
+def test_login_failures_cannot_grow_the_table_without_bound(world: World) -> None:
+    world.sessions.create()
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: world.sessions.record_failure(known_device=False), range(40)))
+    assert failures(world) == 20
+    # Strangers cannot hide a failure in the owner's own browser.
+    world.sessions.record_failure(known_device=True)
+    assert failures(world) == 21
+    # Months of daily failures, and some dated by a clock that ran ahead.
+    world.db(
+        "INSERT INTO core.audit_log (at, actor, action, detail) "
+        "SELECT now() - interval '2 days', 'unknown', 'login.failed', '{\"known_browser\": false}' "
+        "FROM generate_series(1, 1500)"
+    )
+    world.db("UPDATE core.audit_log SET at = now() + interval '9 days' WHERE id <= 21")
+    for _ in range(30):
+        world.sessions.record_failure(known_device=False)
+    assert failures(world) == 1000
+    [(recent,)] = world.db(
+        "SELECT count(*) FROM core.audit_log "
+        "WHERE action = 'login.failed' AND at BETWEEN now() - interval '1 day' AND now()"
+    )
+    assert recent == 20
+    # Only failures are ever trimmed.
+    assert [entry[1] for entry in world.log()].count("login.succeeded") == 1
+
+
+def test_the_page_lists_every_entry_once(world: World) -> None:
+    world.sign_in()
+    world.db(
+        "INSERT INTO core.audit_log (actor, action) "
+        "SELECT 'owner', 'command.open' FROM generate_series(1, %s)",
+        2 * audit.SHOWN,
+    )
+    sizes, path = [], "/audit"
+    while path:
+        page = world.client.get(path).text
+        sizes.append(page.count("<li>"))
+        link = re.search(r'href="(/audit\?before=\d+)"', page)
+        path = link[1] if link else ""
+    assert sizes == [audit.SHOWN, audit.SHOWN, 1]
+    with psycopg.connect(world.admin, row_factory=dict_row) as connection:
+        first, more = audit.page(connection, None)
+        second, _ = audit.page(connection, first[-1]["id"])
+    assert more and first[-1]["id"] - 1 == second[0]["id"]
+
+
+def test_every_action_the_database_accepts_has_a_label(world: World) -> None:
+    [(rule,)] = world.db(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'audit_log_action'"
+    )
+    actions = set(re.findall(r"'([a-z_.]+)'", rule))
+    verbs = {f"command.{verb}" for verb in Verb if verb != Verb.DRAFT}
+    assert actions == set(audit.LABELS) | verbs

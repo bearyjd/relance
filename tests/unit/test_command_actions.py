@@ -66,8 +66,12 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Run:
 
     def work(command: Command, answers: Answers, *refs: Ref) -> Any:
         calls: list[tuple[str, tuple[Any, ...]]] = []
+        audited: list[tuple[int, tuple[Any, ...]]] = []
 
         def execute(query: str, params: tuple[Any, ...] = ()) -> MagicMock:
+            if "core.relay_audit_command" in query:
+                audited.append((len(calls), params))
+                return MagicMock()
             found = re.search(r"(?:crm|ingest|knowledge)\.(\w+)", query)
             assert found is not None
             calls.append((found[1], params))
@@ -83,6 +87,10 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Run:
         reply = CommandRunner("unused", ORIGIN, clock=lambda: NOW).run(command, refs)
         assert reply.type == "ack" and "\n" not in reply.text
         assert len(TAG + reply.text) <= MAX_MESSAGE
+        # A command that ran is audited by verb alone, once, after everything it did.
+        rolled_back = connect.return_value.__exit__.call_args
+        ran = rolled_back is not None and rolled_back.args[0] is None
+        assert audited == ([(len(calls), (command.verb.value,))] if ran else [])
         return reply.text, reply.refs, calls
 
     return work

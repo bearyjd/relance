@@ -116,6 +116,23 @@ conversation with queued messages for which a provider attempt has failed. Setti
 failed segments of enabled conversations; the web role reads only the conversation and attempt count
 of that queue.
 
+### Audit log
+
+`core.audit_log` records sign-ins and failed ones, enabling and disabling a conversation, its
+knowledge setting, export imports, contact merges and their undo, the VIP setting, and each relay
+command that ran, by verb. Settings links to it. An entry is written in the transaction of its
+action, so neither exists without the other. A refused or failed command leaves none;
+`relay.commands` still records that it arrived.
+
+An entry holds an action from a fixed list, a conversation or contact ID, and counts or flags below
+ten million. Table constraints refuse anything else. Entries outlive a purge. No service role can
+write, change or remove a row directly: the web role adds one through `core.append_audit`, which
+purge can call too, and the relay only through `core.relay_audit_command`, which takes a verb.
+
+Anyone who reaches the login page can cause a failed sign-in. So at most 20 a day are recorded for
+browsers that signed in before and 20 for all others, and `core.append_audit` keeps only the newest
+1,000. It removes nothing else. An attempt refused by the login limit is not checked, and not recorded.
+
 ## Q1. Signal access
 
 **Recommendation:** signal-cli linked device, JSON-RPC over a unix socket, pinned version, run with `--ignore-attachments --ignore-stories --ignore-avatars --ignore-stickers --receive-mode=manual`.
