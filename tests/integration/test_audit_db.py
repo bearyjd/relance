@@ -464,6 +464,64 @@ def test_login_failures_cannot_grow_the_table_without_bound(world: World) -> Non
     assert [entry[1] for entry in world.log()].count("login.succeeded") == 1
 
 
+FAIL = "SELECT core.append_audit('login.failed', NULL, %s::jsonb)"
+
+
+def test_the_web_role_cannot_push_out_genuine_failures(world: World) -> None:
+    for known in (True, False, False):
+        world.sessions.record_failure(known_device=known)
+    genuine = world.log()
+    for detail in (
+        "{}",
+        '{"x": 1}',
+        '{"known_browser": 1}',
+        '{"known_browser": null}',
+        '{"known_browser": true, "x": 1}',
+        "[]",
+        "null",
+        None,
+    ):
+        with (
+            psycopg.connect(world.urls["web"]) as connection,
+            pytest.raises(psycopg.IntegrityError),
+        ):
+            connection.execute(FAIL, (detail,))
+    with (
+        psycopg.connect(world.urls["web"]) as connection,
+        pytest.raises(psycopg.errors.CheckViolation),
+    ):
+        connection.execute(
+            "SELECT core.append_audit('login.failed', NULL, jsonb_build_object('x', n)) "
+            "FROM generate_series(1, 1000) n"
+        )
+    assert world.log() == genuine
+    # The two real details stay capped however often they are sent.
+    with psycopg.connect(world.urls["web"]) as connection:
+        connection.execute(
+            "SELECT core.append_audit('login.failed', NULL, "
+            "jsonb_build_object('known_browser', n % 2 = 0)) FROM generate_series(1, 1000) n"
+        )
+    assert failures(world) == 40
+    assert world.log()[:3] == genuine
+
+
+def test_an_old_transaction_cannot_escape_the_failure_cap(world: World) -> None:
+    detail = '{"known_browser": false}'
+    # A snapshot from before the other failures would not count them.
+    for level in (psycopg.IsolationLevel.REPEATABLE_READ, psycopg.IsolationLevel.SERIALIZABLE):
+        with psycopg.connect(world.urls["web"]) as connection:
+            connection.isolation_level = level
+            with pytest.raises(psycopg.errors.RaiseException, match="read committed"):
+                connection.execute(FAIL, (detail,))
+    assert world.log() == []
+    # Dated by its start, an entry from a transaction held open for a day would not count.
+    with psycopg.connect(world.urls["web"]) as connection:
+        connection.execute("SELECT now(), pg_sleep(0.05)")
+        connection.execute(FAIL, (detail,))
+        row = connection.execute("SELECT at > now() FROM core.audit_log").fetchone()
+    assert row == (True,)
+
+
 def test_the_page_lists_every_entry_once(world: World) -> None:
     world.sign_in()
     world.db(

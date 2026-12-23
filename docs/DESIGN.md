@@ -131,7 +131,9 @@ purge can call too, and the relay only through `core.relay_audit_command`, which
 
 Anyone who reaches the login page can cause a failed sign-in. So at most 20 a day are recorded for
 browsers that signed in before and 20 for all others, and `core.append_audit` keeps only the newest
-1,000. It removes nothing else. An attempt refused by the login limit is not checked, and not recorded.
+1,000. It removes nothing else. The database allows a failure no other detail than that flag, so a
+compromised web process can push out at most 40 old failures a day. An attempt refused by the login
+limit is not checked, and not recorded.
 
 ## Q1. Signal access
 

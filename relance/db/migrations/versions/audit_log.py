@@ -38,19 +38,28 @@ def upgrade() -> None:
                         !(@.value.type() == "boolean" || (
                             @.value.type() == "number" && @.value >= 0 &&
                             @.value < 10000000 && @.value.floor() == @.value))
-                    )'))
+                    )')),
+            -- Failures are capped for each detail, so only these two may exist.
+            ADD CONSTRAINT audit_log_login_failure CHECK (action <> 'login.failed' OR detail IN (
+                '{"known_browser": true}', '{"known_browser": false}'))
     """)
     op.execute(
         "CREATE INDEX audit_log_login_failures ON core.audit_log (id) WHERE action = 'login.failed'"
     )
     # Runs in the caller's transaction, so an action that rolls back takes its entry with it.
     # Anyone who reaches the login page can cause a failure, so those alone are bounded: 20 a day
-    # for each kind of browser, and the newest 1000 in all.
+    # for each kind of browser, and the newest 1000 in all. The web role must not escape the cap, or
+    # it could push out genuine failures: hence the isolation check, and the time of the call
+    # instead of the time its transaction began.
     op.execute("""
         CREATE FUNCTION core.append_audit(event text, object_key uuid, counts jsonb) RETURNS void
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
         BEGIN
             IF event = 'login.failed' THEN
+                -- An older snapshot would not count the failures recorded since.
+                IF current_setting('transaction_isolation') <> 'read committed' THEN
+                    RAISE EXCEPTION 'Recording a failed sign-in requires read committed isolation';
+                END IF;
                 PERFORM pg_advisory_xact_lock(72, 4);
                 -- A time ahead of now is left out: a corrected clock must not silence failures.
                 IF (SELECT count(*) FROM core.audit_log entry
@@ -65,8 +74,9 @@ def upgrade() -> None:
                      WHERE older.action = 'login.failed'
                      ORDER BY older.id DESC OFFSET 999 LIMIT 1);
             END IF;
-            INSERT INTO core.audit_log (actor, action, object_type, object_id, detail)
-            VALUES (CASE WHEN event = 'login.failed' THEN 'unknown' ELSE 'owner' END, event,
+            INSERT INTO core.audit_log (at, actor, action, object_type, object_id, detail)
+            VALUES (clock_timestamp(),
+                    CASE WHEN event = 'login.failed' THEN 'unknown' ELSE 'owner' END, event,
                     CASE WHEN object_key IS NOT NULL THEN split_part(event, '.', 1) END,
                     object_key, counts);
         END;
