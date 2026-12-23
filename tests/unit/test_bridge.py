@@ -429,9 +429,12 @@ def test_writes_follow_consent_and_authorship(monkeypatch: pytest.MonkeyPatch) -
     assert database.wrote("UPDATE ingest.messages SET body_enc = %s") == 1
     store.apply(ROOM, [Redaction("$one")], {})
     assert database.wrote("UPDATE ingest.messages SET body_enc = NULL") == 1
-    database.answers["message"] = [stored | {"erased_at": datetime.now(UTC)}]
-    store.apply(ROOM, [Redaction("$one")], {})
-    assert database.wrote("UPDATE ingest.messages SET body_enc = NULL") == 1
+    # A second redaction changes nothing, but one after the body expired still counts.
+    for reason, writes in (("remote", 1), ("retention", 2)):
+        gone = {"erased_at": datetime.now(UTC), "erased_reason": reason}
+        database.answers["message"] = [stored | gone]
+        store.apply(ROOM, [Redaction("$one")], {})
+        assert database.wrote("UPDATE ingest.messages SET body_enc = NULL") == writes
 
 
 def test_a_long_catch_up_is_written_in_batches(monkeypatch: pytest.MonkeyPatch) -> None:
