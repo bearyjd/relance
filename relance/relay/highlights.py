@@ -19,6 +19,7 @@ from .store import Draft, Highlight, Item, Ref, Snapshot
 MAX_NAME = 40
 MAX_SUMMARY = 160
 LINK = "[link]"
+MAX_SOURCE = 4000  # Characters of other people's text that are looked at.
 # A token holding any of these is replaced whole. Phones also link bare domains, so anything
 # shaped like one goes too, except a name ending in a common file type that is no domain.
 URL = re.compile(
@@ -26,6 +27,14 @@ URL = re.compile(
     r"|[\w\u0080-\U0010ffff][.\u3002](?!(?:csv|docx?|gif|jpe?g|pdf|png|pptx?|txt|xlsx?)(?!\w))[^\W\d_]{2,}"
     r"|[.\u3002]xn--"
     r"|\b\d{1,3}(?:\.\d{1,3}){3}\b",
+    re.IGNORECASE,
+)
+# Chinese and Japanese end a sentence with U+3002 and put no space after it, and a phone may read
+# that stop as a dot. A space is added after it, so no domain can form across it and the next
+# sentence is not taken for a top-level domain. Two places keep it as it is: between ASCII, as in
+# a typed host name, which URL then judges, and before a closing quote or bracket.
+STOP = re.compile(
+    r"\u3002(?![)\]\u2019\u201d\u3009\u300b\u300d\u300f\u3011])(?!(?<=[a-z0-9-].)[a-z]{2})",
     re.IGNORECASE,
 )
 # Characters Unicode draws as nothing (Default_Ignorable_Code_Point) that are not format
@@ -126,13 +135,13 @@ def _linked(word: str) -> bool:
 
 def plain(text: str, limit: int) -> str:
     """Put other people's text on one line without links or invisible characters."""
-    text = INVISIBLE.sub("", unicodedata.normalize("NFKC", text))
+    text = INVISIBLE.sub("", unicodedata.normalize("NFKC", text[:MAX_SOURCE]))
     text = "".join(
         " " if unicodedata.category(char) == "Cc" else char
         for char in text
-        if unicodedata.category(char) != "Cf"
+        if unicodedata.category(char) not in {"Cf", "Cs"}
     )
-    words = [LINK if _linked(word) else word for word in text.split()]
+    words = [LINK if _linked(word) else word for word in STOP.sub("\u3002 ", text).split()]
     joined = " ".join(words)
     return joined if len(joined) <= limit else joined[: limit - 1].rstrip() + "…"
 

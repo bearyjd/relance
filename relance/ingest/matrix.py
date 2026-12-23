@@ -8,7 +8,8 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Set
+import sys
+from collections.abc import Iterable, Set
 from urllib.parse import quote, urlsplit
 
 import httpx2
@@ -17,7 +18,7 @@ import psycopg
 from relance.json_wire import decode_wire
 from relance.logs import log_event
 
-from .matrix_events import USER_ID, Event, identifier, mapping, parse
+from .matrix_events import USER_ID, Event, Redaction, identifier, mapping, parse
 from .matrix_store import MatrixStore, Room
 
 LOGGER = logging.getLogger(__name__)
@@ -47,6 +48,9 @@ REDACTION_FILTER = json.dumps({"types": ["m.room.redaction"]})
 WAIT_MS = 10_000
 MAX_PAGES = 100  # pages of messages kept from one gap
 MAX_REDACTION_PAGES = 10_000  # only a homeserver that never ends its history reaches this
+# Text held from one gap. Senders choose the size of a message, so pages alone do not bound
+# the memory, and a process killed at its limit would read the same gap again.
+MAX_GAP_BYTES = 64 * 1024 * 1024
 MAX_RESPONSE = 32 * 1024 * 1024
 RETRY_SECONDS = 5.0
 PAUSE_SECONDS = 1.0
@@ -154,32 +158,48 @@ class MatrixReader:
         return name if isinstance(name, str) else ""
 
 
+def _reduced(values: Iterable[object], store: MatrixStore) -> list[Event]:
+    """Keep only what would be stored, so that the homeserver's own objects can be freed."""
+    return [event for value in values if (event := parse(value, store.own, store.bots)) is not None]
+
+
+def _size(events: list[Event]) -> int:
+    return sum(sys.getsizeof(event.body) for event in events if not isinstance(event, Redaction))
+
+
 async def _timeline(
-    reader: MatrixReader, room_id: str, room: Room, joined: object, since: str | None
-) -> list[object]:
+    reader: MatrixReader,
+    store: MatrixStore,
+    room_id: str,
+    room: Room,
+    joined: object,
+    since: str | None,
+) -> list[Event]:
     """The room's new events in order, fetching the ones a busy room left out of the sync."""
     timeline = mapping(mapping(joined).get("timeline"))
     listed = timeline.get("events")
-    events = list(listed) if isinstance(listed, list) else []
+    events = _reduced(listed if isinstance(listed, list) else [], store)
     start = timeline.get("prev_batch")
     # With no earlier position there is nothing stored to delete, so a disabled room has no gap.
     if timeline.get("limited") is not True or (since is None and not room.enabled):
         return events
-    older: list[object] = []
-    pages = 0
+    older: list[Event] = []
+    pages = held = 0
+    deletions_only = False
     while isinstance(start, str) and start:
-        if pages == MAX_PAGES:
+        if pages == MAX_PAGES + MAX_REDACTION_PAGES:
+            raise BridgeUnavailable("A room's history did not end")
+        if not deletions_only and (pages >= MAX_PAGES or held >= MAX_GAP_BYTES):
             # Too far behind to keep every message. Deletions are still read to the end, because
             # the cursor moves past this gap.
+            deletions_only = True
             log_event(LOGGER, logging.WARNING, "bridge_history_cut_short")
-        elif pages == MAX_PAGES + MAX_REDACTION_PAGES:
-            raise BridgeUnavailable("A room's history did not end")
         previous = start
-        chunk, start = await reader.history(
-            room_id, previous, since, deletions_only=pages >= MAX_PAGES
-        )
+        chunk, start = await reader.history(room_id, previous, since, deletions_only=deletions_only)
         pages += 1
-        older += chunk
+        reduced = _reduced(chunk, store)
+        held += _size(reduced)
+        older += reduced
         # A page can be empty and still lead further back. Only a repeated token cannot.
         if start == previous:
             break
@@ -194,15 +214,13 @@ async def sync_once(reader: MatrixReader, store: MatrixStore) -> None:
     joined, next_batch = await reader.sync(since)
     # Read after the response, so a room enabled during the wait is not skipped.
     rooms = await asyncio.to_thread(store.rooms)
-    for room_id, content in joined.items():
+    for room_id in list(joined):
+        # Taken out of the response, so that a room's raw events are freed once it is stored.
+        content = joined.pop(room_id)
         room = rooms.get(room_id)
         if room is None:
             continue
-        parsed: list[Event] = [
-            event
-            for value in await _timeline(reader, room_id, room, content, since)
-            if (event := parse(value, store.own, store.bots)) is not None
-        ]
+        parsed = await _timeline(reader, store, room_id, room, content, since)
         if not parsed:
             continue
         names = {
