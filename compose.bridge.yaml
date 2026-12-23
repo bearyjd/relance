@@ -2,6 +2,8 @@
 # service. Linking a bridge can get a WhatsApp account banned: see docs/HUMAN_STEPS.md first.
 services:
   ingest:
+    # Catching up on a gap of very large messages was measured at over 450 MiB.
+    mem_limit: 1g
     environment:
       RELANCE_MATRIX_BRIDGE: "true"
       RELANCE_MATRIX_ORIGIN: ${RELANCE_MATRIX_ORIGIN:?set the homeserver origin}

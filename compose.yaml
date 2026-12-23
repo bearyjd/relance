@@ -1,12 +1,19 @@
+# Every service runs as a non-root user on a read-only root, with no capabilities, no new
+# privileges, and memory, CPU and process limits. tests/unit/test_compose_hardening.py checks it
+# and lists each exception with its reason.
 x-app: &app
   image: localhost/relance:dev
   build:
     context: .
     dockerfile: Containerfile
+  user: "10001:10001"
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  mem_limit: 256m
+  cpus: 1.0
+  pids_limit: 128
 
 x-owner: &owner
   RELANCE_DEPLOY_MODE: simulator
@@ -34,7 +41,16 @@ services:
       - log_min_error_statement=panic
       - -c
       - log_error_verbosity=terse
+    # The image's postgres user, so the entrypoint needs neither root nor a capability to
+    # switch to it. Writable: the data volume, the socket directory and /tmp.
+    user: "70:70"
+    read_only: true
+    tmpfs: [/tmp, /run/postgresql]
+    cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "relance"]
       interval: 2s
@@ -42,6 +58,8 @@ services:
 
   initialize:
     <<: *app
+    # Root: new volumes belong to root. It hands each secret, the socket directory and the
+    # vault to the application user, and reads those files again on a later start.
     user: "0:0"
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     network_mode: none
@@ -67,6 +85,9 @@ services:
   migrate:
     <<: *app
     command: ["python", "-m", "relance.deploy", "migrate"]
+    mem_limit: 512m
+    # Root: it creates the field key in a root-owned volume, gives it to the application user,
+    # and reads the database passwords that only that user may read.
     user: "0:0"
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     environment:
@@ -90,9 +111,13 @@ services:
     command: ["--socket", "/run/fake-signal/signal.sock", "--mode", "${RELANCE_FAKE_SIGNAL_MODE:-replay}",
               "--phone", "/run/fake-signal"]
     network_mode: none
+    user: "10001:10001"
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    cpus: 1.0
+    pids_limit: 64
     volumes: [signal-socket:/run/fake-signal]
     depends_on:
       initialize: {condition: service_completed_successfully}
@@ -124,6 +149,7 @@ services:
   ingest:
     <<: *app
     command: ["python", "-m", "relance.deploy", "ingest"]
+    mem_limit: 512m
     environment:
       <<: *owner
       RELANCE_FIELD_KEY_FILE: /run/relance/field/value
@@ -200,6 +226,9 @@ services:
   web:
     <<: *app
     command: ["python", "-m", "relance.deploy", "web"]
+    # A largest-size export takes over 400 MiB to parse, beside two password checks.
+    mem_limit: 1g
+    pids_limit: 256
     environment:
       <<: *owner
       RELANCE_FIELD_KEY_FILE: /run/relance/field/value
