@@ -16,7 +16,7 @@ from typing import Any
 from fixtures import CONTACT, GROUP, SELF, START, Json, data, replay, sent
 
 VERSION = "0.14.11"
-# Requests that cannot deliver anything to anyone. Every other one is recorded for the demo.
+# Requests that cannot deliver anything to anyone. Whatever else arrives is recorded for the demo.
 DELIVERS_NOTHING = {
     "version",
     "listAccounts",
@@ -50,6 +50,23 @@ class Connection:
         self.peers = peers
         self.timestamps = timestamps
         self.outbox = outbox
+
+    def record(self, request: Any) -> None:
+        """Note what might deliver something, whether or not this double would run it.
+
+        signal-cli runs a request that has no id, and every member of a batch, so both count.
+        What cannot be read as a request counts too: nobody can say that it delivers nothing.
+        """
+        if self.outbox is None:
+            return
+        for entry in request if isinstance(request, list) else [request]:
+            method, params = None, entry
+            if isinstance(entry, dict):
+                method, params = entry.get("method"), entry.get("params", {})
+            if isinstance(method, str) and method in DELIVERS_NOTHING:
+                continue
+            with self.outbox.open("a", encoding="utf-8") as outbox:
+                outbox.write(json.dumps({"method": method, "params": params}) + "\n")
 
     async def write(self, **fields: Any) -> None:
         self.writer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
@@ -99,10 +116,6 @@ class Connection:
             "unsubscribeReceive": {"subscription"},
             "send": {"noteToSelf", "notifySelf", "message", "account"},
         }
-        if self.outbox is not None and method not in DELIVERS_NOTHING:
-            # Before any check, so that a refused attempt is on record too.
-            with self.outbox.open("a", encoding="utf-8") as record:
-                record.write(json.dumps({"method": method, "params": params}) + "\n")
         if method not in parameter_names:
             raise RpcError(-32601, "Method not found")
         if params.keys() - parameter_names[method] or params.get("account", SELF) != SELF:
@@ -186,9 +199,12 @@ class Connection:
         request_id = None
         try:
             request = json.loads(line)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):
+            self.record(line.decode(errors="replace"))
             await self.write(id=None, error={"code": -32700, "message": "Parse error"})
             return
+        # Before any check, so that a refused or ignored attempt is on record too.
+        self.record(request)
         try:
             if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
                 raise RpcError(-32600, "Expected JSON-RPC request")
@@ -247,9 +263,16 @@ async def serve(socket_path: Path, mode: str, phone: Path | None = None) -> None
         connection = Connection(writer, mode, peers, timestamps, outbox)
         peers.add(connection)
         try:
-            while line := await reader.readline():
+            while True:
+                try:
+                    line = await reader.readline()
+                except ValueError:
+                    connection.record("a line over the length limit")
+                    return
+                if not line:
+                    return
                 await connection.handle(line)
-        except (ConnectionError, ValueError):
+        except ConnectionError:
             return
         finally:
             peers.discard(connection)

@@ -102,6 +102,7 @@ def to_self(request: Json) -> bool:
     params = request["params"]
     return (
         request["method"] == "send"
+        and isinstance(params, dict)
         and params.keys() <= {"noteToSelf", "notifySelf", "message", "account"}
         and params.get("noteToSelf") is True
         and params.get("account", SELF) == SELF
@@ -115,8 +116,11 @@ def ask(folder: Path, text: str, answer: str) -> str:
     deadline = time.monotonic() + WAIT
     while time.monotonic() < deadline:
         for request in requests(folder)[before:]:
-            if to_self(request) and request["params"]["message"].startswith(TAG + answer):
-                return str(request["params"]["message"])
+            if not to_self(request):
+                continue
+            message = str(request["params"].get("message", ""))
+            if message.startswith(TAG + answer):
+                return message
         time.sleep(0.2)
     raise SystemExit(f"No answer to '{text}'")
 

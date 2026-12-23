@@ -59,7 +59,8 @@ With `--phone DIR`, as Compose runs it, the simulator also stands in for the own
 people writing to it. Each envelope appended to `DIR/inbox.jsonl` while it runs is delivered once as
 a receive notification to whoever is subscribed, and waits for a subscriber if there is none. Every
 call that could deliver something is appended to `DIR/outbox.jsonl` before it is checked, so
-refused attempts are on record too. `phone.py` reads and writes these files for
+refused attempts are on record too. signal-cli also runs a request without an `id` and each member
+of a batch. The simulator runs neither, and records both, as it does a line it cannot read. `phone.py` reads and writes these files for
 [the demo](../demo.sh). None of this adds to the RPC surface.
 
 ## Contract checks

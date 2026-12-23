@@ -103,3 +103,57 @@ def test_every_attempt_to_deliver_is_recorded_and_audited(server: Path, phone_mo
         text=True,
     )
     assert audit.returncode != 0 and "2 of 3 requests were not to self" in audit.stderr
+
+
+SEND = {"jsonrpc": "2.0", "method": "send", "params": {"recipient": ["other"], "message": "x"}}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        json.dumps(SEND).encode(),  # signal-cli runs it and only drops the answer
+        json.dumps([SEND]).encode(),
+        json.dumps([{**SEND, "id": 2}]).encode(),
+        json.dumps({**SEND, "id": 2, "params": ["other"]}).encode(),
+        json.dumps({**SEND, "id": 2, "jsonrpc": "1.0"}).encode(),
+        json.dumps({**SEND, "id": [2]}).encode(),
+        json.dumps(SEND).encode() + b" {}",  # signal-cli reads the first value
+        b'{"id": ' + b"1" * 5000 + b"}",
+        b"[" * 20_000 + b"]" * 20_000,
+        b"\xff",
+        json.dumps({**SEND, "params": {"message": "x" * 70_000}}).encode(),
+    ],
+    ids=[
+        "no-id",
+        "batch",
+        "batch-with-id",
+        "list-params",
+        "old-protocol",
+        "bad-id",
+        "trailing-value",
+        "huge-number",
+        "deep-nesting",
+        "not-utf8",
+        "over-long",
+    ],
+)
+def test_a_request_the_double_does_not_run_fails_the_audit(
+    server: Path, phone_module: Any, line: bytes
+) -> None:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(str(server / "signal.sock"))
+        stream = client.makefile("rwb")
+        call(stream, "send", noteToSelf=True, message="Relance: Example")
+        stream.write(line + b"\n")
+        stream.flush()
+    deadline = time.monotonic() + 5
+    while len(phone_module.requests(server)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert [phone_module.to_self(entry) for entry in phone_module.requests(server)] == [True, False]
+    audit = subprocess.run(
+        [sys.executable, str(FAKE / "phone.py"), "--folder", str(server), "audit"],
+        capture_output=True,
+        text=True,
+    )
+    assert audit.returncode != 0 and "1 of 2 requests were not to self" in audit.stderr
