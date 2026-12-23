@@ -313,7 +313,7 @@ def test_a_corpus_run_with_failures_logs_no_body_name_or_number(
             raise ValueError(CANARY)
 
         try:
-            jobs = build_jobs(stack.urls["worker"], reader, crm=True, knowledge=True)
+            jobs = build_jobs(stack.urls["worker"], reader, crm=True, knowledge=True, keep_days=90)
             worker = Worker(jobs)
             for job in jobs:
                 while await worker.step(job) == 0:

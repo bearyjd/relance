@@ -92,6 +92,7 @@ def plan(lines: list[Line], stored: dict[tuple[str, int], list[Stored]]) -> Plan
             if row.body is not None:
                 live[row.kind, row.body].append(row.id)
         erased = sum(row.body is None for row in rows)
+        expired = [row.id for row in rows if row.expired]
         deleted = [index for index in indexes if lines[index].body is None]
         unmatched = []
         for index in indexes:
@@ -102,9 +103,13 @@ def plan(lines: list[Line], stored: dict[tuple[str, int], list[Stored]]) -> Plan
                 matches.pop()
             else:
                 unmatched.append(index)
+        # An expired message the export no longer shows was deleted. Its text is gone, so when there
+        # are fewer unknown lines than expired rows, any of those rows can be the deleted one.
+        if deleted and len(unmatched) < len(expired):
+            erase += expired
         # An export can still hold a message erased here. Its text is gone, so it cannot be told
         # apart from the other unknown lines: none of them is stored.
-        if erased > len(deleted) or any(row.expired for row in rows):
+        if erased > len(deleted) or expired:
             unmatched = []
         if deleted:
             # The export does not say which messages went. Erase all it no longer shows here.

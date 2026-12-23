@@ -57,14 +57,16 @@ stateDiagram-v2
   was erased no longer blocks approval of matching text. Approval checks the candidate
   revision the owner saw and the exact revisions of its linked messages. The transaction holds
   the conversation row through this check and the write. Ingest mutations take the same row
-  exclusively, including remote erasures and edits. Future retention and purge writers must use
+  exclusively, including remote erasures, edits and retention. A future purge writer must use
   the same ordering before changing the source rows.
 - A pending candidate older than 30 days cannot be approved or edited. Candidates created before
   source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
 - The vault service rechecks consent and sources before each `upsert` and holds it as pending while
   either check fails. A `retract` always runs and wins over an `upsert` of the same note.
-- Retention ageing out a body does **not** retract: the sender did not ask for that.
+- Retention ageing out a body does **not** retract: the sender did not ask for that. The candidate can
+  still be decided, a rejection still blocks matching text, and the note stays. If the sender deletes
+  the message later, the candidate and note are retracted as usual.
 - `rejected` text is kept 30 days so it is not proposed again. The writer that commits leased
   extraction work also refuses other wording of the same kind from the same unchanged messages, with
   no time limit, because that check needs only message revisions.
