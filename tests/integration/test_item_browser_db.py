@@ -6,7 +6,7 @@ import psycopg
 import pytest
 from psycopg.rows import dict_row
 
-from relance.crm.items import Action, InvalidTransition, ItemStore
+from relance.crm.items import Action, InvalidTransition, ItemStore, source_revisions
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
@@ -177,6 +177,24 @@ def test_browser_role_can_close_items_without_mutating_ingest_sources() -> None:
                     transaction=connection,
                     expected_updated_at=row["updated_at"],
                 )
+            # The role may clear "maybe done".
+            connection.execute("RESET ROLE")
+            flagged = connection.execute(
+                "UPDATE crm.items SET maybe_done = true WHERE ref = %s RETURNING id", (row["ref"],)
+            ).fetchone()
+            assert flagged is not None
+            connection.execute("SET LOCAL ROLE relance_crm_fixture")
+            ItemStore(url).keep_open(
+                scope,
+                row["ref"],
+                transaction=connection,
+                expected_updated_at=new["updated_at"],
+                expected_sources=source_revisions(connection, [flagged["id"]])[flagged["id"]],
+            )
+            new = connection.execute(
+                "SELECT maybe_done, updated_at FROM crm.items WHERE ref = %s", (row["ref"],)
+            ).fetchone()
+            assert new is not None and not new["maybe_done"]
             state = ItemStore(url).apply_owner_action(
                 scope,
                 row["ref"],
