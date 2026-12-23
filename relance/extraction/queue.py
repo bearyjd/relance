@@ -122,7 +122,7 @@ class ExtractionQueue:
                     (conversation, current[1]),
                 )
         if expired:
-            # An example quotes its source, so it goes with the text. Items and notes stay.
+            # An example goes with the text it quotes. Items and notes stay.
             erase_corrections(connection, conversation, message)
         if event.type == "message.edited":
             prune_stale_corrections(connection, conversation, message)

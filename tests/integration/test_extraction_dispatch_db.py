@@ -24,6 +24,7 @@ from relance.crm.items import Action
 from relance.db.limits import LIMITS
 from relance.deploy import worker_grants
 from relance.extraction.dispatch import Extractor
+from relance.extraction.examples import Feedback
 from relance.extraction.fake import FakeLLM
 from relance.extraction.provider import ExtractionInput
 from relance.extraction.queue import collect_events
@@ -103,14 +104,32 @@ def idle(chat: Chat) -> None:
     chat.run("UPDATE core.extraction_pending SET last_activity_at = now() - interval '1 hour'")
 
 
-def correct(chat: Chat, summary: str) -> None:
-    """Press Wrong on an item, as the web page does."""
+def capture(chat: Chat, summary: str, feedback: Feedback = "wrong") -> bool:
     [ref] = [row["ref"] for row in chat.items() if row["summary"] == summary]
     with psycopg.connect(chat.url, row_factory=dict_row) as connection:
-        assert CorrectionStore(chat.url, chat.protector).record(
-            connection, chat.scope, ref, "wrong", "not a task"
+        return CorrectionStore(chat.url, chat.protector).record(
+            connection, chat.scope, ref, feedback, "not a task"
         )
-    chat.close(summary, Action.WRONG)
+
+
+def correct(chat: Chat, summary: str, action: Action = Action.WRONG) -> None:
+    """Press a button on an item, as the web page does."""
+    feedback: dict[Action, Feedback] = {
+        Action.WRONG: "wrong",
+        Action.NOT_A_TASK: "not_a_task",
+        Action.DONE: "done",
+    }
+    assert capture(chat, summary, feedback[action])
+    chat.close(summary, action)
+
+
+def expire(chat: Chat, role: str, sent: int) -> None:
+    """Let one message pass its retention time."""
+    chat.run(
+        "UPDATE ingest.messages SET stored_at = now() - interval '91 days' WHERE sent_ts_ms = %s",
+        sent,
+    )
+    assert expire_bodies(role, days=90, now=datetime.now(UTC)) == 1
 
 
 def second(chat: Chat, *, group: bool = False, contact: str | None = None) -> Chat:
@@ -227,6 +246,97 @@ def test_a_correction_reaches_only_the_next_prompt_of_its_conversation(
     texts = {row["summary"] for row in chat.items() if row["conversation_id"] == chat.scope}
     assert texts == {"Source deleted"}
     assert chat.candidates() == [("", "retracted")]
+
+
+def test_a_prompt_shows_only_the_decision_the_owner_has_now(database_url: str, role: str) -> None:
+    chat, model = Chat(database_url), Model()
+    survey = "Could you send the pretend survey"
+    chat.them(survey)
+    assert step(chat, role, model) == 1
+
+    def shown() -> list[object]:
+        model.prompts.clear()
+        chat.them("Good morning")
+        assert step(chat, role, model) == 1
+        return [example["action"] for example in model.prompts[0]["examples"]]
+
+    for action in (Action.WRONG, Action.NOT_A_TASK, Action.DONE, Action.WRONG, Action.DONE):
+        correct(chat, survey, action)
+        assert shown() == [action.value]
+        chat.close(survey, Action.UNDO)
+        assert shown() == []
+        assert [item["summary"] for item in model.prompts[0]["open_items"]] == [survey]
+    # The pipeline closing the item later does not restore what the owner took back.
+    chat.run("UPDATE crm.items SET status = 'done', resolution = 'auto', closed_at = now()")
+    assert shown() == []
+    assert len(chat.rows("SELECT 1 FROM crm.corrections")) == 5
+
+
+def test_an_expired_open_item_does_not_stop_later_corrections(database_url: str, role: str) -> None:
+    chat, model = Chat(database_url), Model()
+    survey, plant = "Could you send the pretend survey", "Can you water the plastic plant"
+    old = chat.them(survey)
+    assert step(chat, role, model) == 1
+    expire(chat, role, old)
+    recent = chat.them(plant)
+    assert step(chat, role, model) == 1
+    # The new item rests on the expired message, because the prompt showed the older item.
+    assert chat.message(old) in {
+        row["message_id"]
+        for row in chat.rows(
+            "SELECT link.message_id FROM crm.item_dependencies link "
+            "JOIN crm.items item ON item.id = link.item_id WHERE item.summary = %s",
+            plant,
+        )
+    }
+    # An item that cites the expired message has no text left to learn from.
+    assert not capture(chat, survey)
+    correct(chat, plant)
+    [stored] = chat.rows("SELECT source_message_ids FROM crm.corrections")
+    assert set(stored["source_message_ids"]) == {chat.message(old), chat.message(recent)}
+
+    # Only the example ties the next item to the corrected message.
+    chat.run("UPDATE ingest.messages SET sent_at = sent_at - interval '5 days'")
+    fence = "Can you paint the cardboard fence"
+    chat.them(fence)
+    chat.them("We decided to use the synthetic fixture")
+    model.prompts.clear()
+    assert step(chat, role, model) == 1
+    [prompt] = model.prompts
+    assert [example["excerpt"] for example in prompt["examples"]] == [plant]
+    assert prompt["context"] == []
+    correct(chat, fence)
+
+    # The sender deletes the expired message while the model runs. Nothing may use it any more.
+    corrections = CorrectionStore(chat.url, chat.protector)
+    assert len(corrections.load(chat.scope)) == 2
+    chat.them("Could you book the pretend room")
+    model.before = lambda: chat.erase(old)
+    items = len(chat.items())
+    assert step(chat, role, model) == 0 and len(chat.items()) == items
+    assert corrections.load(chat.scope) == [] and not capture(chat, fence)
+    chat.collect()
+    assert chat.rows("SELECT 1 FROM crm.corrections") == []
+    assert {row["summary"] for row in chat.items()} == {"Source deleted"}
+    assert chat.candidates() == [("", "retracted")]
+
+
+def test_an_example_expires_with_the_message_it_quotes(database_url: str, role: str) -> None:
+    chat, model = Chat(database_url), Model()
+    old = chat.them("Could you send the pretend survey")
+    assert step(chat, role, model) == 1
+    recent = chat.them("Can you water the plastic plant")
+    assert step(chat, role, model) == 1
+    # The older message expires, and the owner decides before the worker has heard of it.
+    expire(chat, role, old)
+    correct(chat, "Can you water the plastic plant")
+    chat.collect()
+    corrections = CorrectionStore(chat.url, chat.protector)
+    assert len(corrections.load(chat.scope)) == 1
+    expire(chat, role, recent)
+    assert corrections.load(chat.scope) == []
+    chat.collect()
+    assert chat.rows("SELECT 1 FROM crm.corrections") == []
 
 
 def test_expired_text_leaves_its_items_open_to_a_later_reply(database_url: str, role: str) -> None:
@@ -474,6 +584,7 @@ def test_the_extraction_grants_are_narrow_and_removable(database_url: str, role:
     # The scheduled jobs keep the rights they had before.
     assert not denied("SELECT id, status FROM crm.items FOR UPDATE")
     assert not denied("SELECT id, body_enc FROM ingest.messages")
+    assert not denied("SELECT item_id, message_id FROM crm.item_sources")
 
 
 def test_a_live_worker_leaves_ready_work_alone(
