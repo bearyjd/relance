@@ -112,6 +112,9 @@ class IngestStore:
                         "AND attname = 'writer_revision' AND attnotnull "
                         "AND NOT atthasdef AND NOT attisdropped) AND "
                         "EXISTS (SELECT 1 FROM pg_attribute "
+                        "WHERE attrelid = to_regclass('ingest.messages') "
+                        "AND attname = 'quote_lost' AND NOT attisdropped) AND "
+                        "EXISTS (SELECT 1 FROM pg_attribute "
                         "WHERE attrelid = to_regclass('ingest.tombstones') "
                         "AND attname = 'author_aci' AND NOT attisdropped) AND "
                         "EXISTS (SELECT 1 FROM pg_attribute "
@@ -364,8 +367,8 @@ class IngestStore:
             "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, "
             "author_identity_id, "
             "author_key, sent_ts_ms, sent_at, kind, body_enc, key_version, quote_author_key, "
-            "quote_ts_ms, mentions_me, expires_in_seconds, writer_revision) "
-            "VALUES (%s, %s, 'signal', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 4) "
+            "quote_ts_ms, quote_lost, mentions_me, expires_in_seconds, writer_revision) "
+            "VALUES (%s, %s, 'signal', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 4) "
             "ON CONFLICT (conversation_id, author_key, sent_ts_ms, dedupe_ordinal) "
             "DO NOTHING RETURNING id",
             (
@@ -381,6 +384,7 @@ class IngestStore:
                 self._protector.key_version,
                 quote_author,
                 quote_time,
+                quote_author is None and payload.get("quote") is not None,
                 mentions_me,
                 expires,
             ),
@@ -477,9 +481,9 @@ class IngestStore:
         connection.execute("DELETE FROM ingest.attachments WHERE message_id = %s", (message,))
         connection.execute("DELETE FROM ingest.reactions WHERE message_id = %s", (message,))
         dependents = connection.execute(
-            "UPDATE ingest.messages SET quote_author_key = NULL, quote_ts_ms = NULL "
-            "WHERE conversation_id = %s AND quote_author_key = %s AND quote_ts_ms = %s "
-            "RETURNING id",
+            "UPDATE ingest.messages SET quote_author_key = NULL, quote_ts_ms = NULL, "
+            "quote_lost = true WHERE conversation_id = %s AND quote_author_key = %s "
+            "AND quote_ts_ms = %s RETURNING id",
             (conversation, author_key, sent),
         ).fetchall()
         append_event(connection, "message.erased", conversation, message)

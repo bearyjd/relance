@@ -191,7 +191,15 @@ class Chat:
         }
         assert self.ingest.ingest(self._envelope(author or self.contact, change)) is not None
 
-    def erase(self, target: int) -> None:
+    def catch_up(self) -> None:
+        """Date the next message after everything the owner has done so far."""
+        self.clock = max(self.clock, int(datetime.now(UTC).timestamp() * 1000))
+
+    def close(self, summary: str, action: Action) -> None:
+        [ref] = [row["ref"] for row in self.items() if row["summary"] == summary]
+        ItemStore(self.url).apply_owner_action(self.scope, ref, action)
+
+    def erase(self, target: int, *, author: str | None = None) -> None:
         self.clock += 1000
         body = self._payload(
             {
@@ -199,7 +207,7 @@ class Chat:
                 "remoteDelete": {"targetTimestamp": target, "timestamp": self.clock},
             }
         )
-        envelope = {"sourceUuid": self.contact, "dataMessage": body}
+        envelope = {"sourceUuid": author or self.contact, "dataMessage": body}
         assert self.ingest.ingest(envelope) is not None
 
     def message(self, sent: int) -> UUID:
@@ -845,6 +853,7 @@ def test_resolution_needs_a_clear_link_and_respects_an_owner_reopening(
     ItemStore(database_url).apply_owner_action(chat.scope, first, Action.DONE)
 
     # The requester can withdraw what they asked for, but not on a weak signal.
+    chat.catch_up()
     chat.them("Perhaps skip the room")
     weak = settled(1, "m5", outcome="withdrawn", confidence=0.6)
     assert chat.write(answer((), [weak])) == Written(0, 1, 0)
@@ -1169,6 +1178,116 @@ def test_closing_one_item_does_not_clear_the_doubt_about_another(database_url: s
         ("done", False),
         ("open", True),
     ]
+
+
+@pytest.mark.parametrize("extracted", [False, True])
+def test_deleting_a_quoted_message_does_not_let_the_reply_close_your_item(
+    database_url: str, extracted: bool
+) -> None:
+    chat = Chat(database_url, group=True)
+    chat.them("Could you book the room")
+    assert chat.write(answer([ROOM])) == Written(1, 0, 0)
+    cake = chat.say(chat.stranger, "Did you eat the plastic cake")
+    chat.me("Done", quote=(chat.stranger, cake))
+    if extracted:
+        assert chat.write(answer((), [settled(1, "m3")])) == Written(0, 1, 0)
+    chat.erase(cake, author=chat.stranger)
+    chat.write(answer((), [settled(1, "m2")]))
+    [item] = chat.items()
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+
+
+def test_a_reply_that_settled_an_erased_request_does_not_settle_another(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you book the room")
+    assert chat.write(answer([ROOM])) == Written(1, 0, 0)
+    survey = chat.them("Could you send the survey")
+    assert chat.write(answer([{**SURVEY, "sources": ["m2"]}])) == Written(1, 0, 0)
+    chat.me("Done", quote=(chat.contact, survey))
+    assert chat.write(answer((), [settled(2, "m3")])) == Written(0, 1, 0)
+    chat.erase(survey)
+    chat.write(answer((), [settled(1, "m2")]))
+    assert chat.summaries() == [("Book the room", "open"), ("Source deleted", "done")]
+
+
+def test_a_reply_to_a_message_that_was_never_stored_does_not_close_the_item(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done", quote=(chat.contact, 12345))
+    assert chat.write(answer((), [settled(1, "m2")])) == Written(0, 1, 0)
+    [item] = chat.items()
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+    # Only the fact that something was quoted is kept.
+    assert chat.rows(
+        "SELECT quote_author_key, quote_ts_ms, quote_lost FROM ingest.messages ORDER BY sent_ts_ms"
+    ) == [
+        {"quote_author_key": None, "quote_ts_ms": None, "quote_lost": lost}
+        for lost in (False, True)
+    ]
+
+
+@pytest.mark.parametrize("action", [Action.DONE, Action.NOT_A_TASK])
+@pytest.mark.parametrize("before", [False, True])
+def test_closing_an_item_after_a_reply_does_not_show_what_the_reply_meant(
+    database_url: str, action: Action, before: bool
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    chat.them("Could you book the room")
+    assert chat.write(answer([SURVEY, {**ROOM, "sources": ["m2"]}])) == Written(2, 0, 0)
+    # The closed item counts even when its messages have left the window.
+    chat.run("UPDATE ingest.messages SET sent_at = sent_at - interval '5 days'")
+    if before:
+        chat.close("Send the survey", action)
+        chat.catch_up()
+    chat.me("Done")
+    if not before:
+        chat.close("Send the survey", action)
+    prepared = chat.prepare()
+    [alias] = prepared.window.new_sources
+    assert chat.commit(prepared, answer((), [settled(1, alias)])) == Written(0, 1, 0)
+    room = chat.items()[1]
+    assert (room["status"], room["maybe_done"]) == (("done", False) if before else ("open", True))
+
+
+def test_a_request_the_owner_finished_does_not_return_with_one_more_citation(
+    database_url: str,
+) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.close("Send the survey", Action.DONE)
+    chat.them("Thanks")
+    assert chat.write(answer([{**SURVEY, "sources": ["m1", "m2"]}])) == Written(0, 0, 0)
+    assert chat.summaries() == [("Send the survey", "done")]
+
+
+def test_a_request_the_pipeline_closed_can_be_repeated(database_url: str) -> None:
+    chat = Chat(database_url)
+    chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done")
+    assert chat.write(answer((), [settled(1, "m2")])) == Written(0, 1, 0)
+    chat.them("It has not arrived")
+    assert chat.write(answer([{**SURVEY, "sources": ["m1", "m3"]}])) == Written(1, 0, 0)
+    assert chat.summaries() == [("Send the survey", "done"), ("Send the survey", "open")]
+
+
+def test_other_words_from_an_uncited_message_are_shown(database_url: str) -> None:
+    """An accepted duplicate: that message may hold a request the first pass missed."""
+    chat = Chat(database_url)
+    sent = [chat.them("Could you send the survey"), chat.them("The blue one, by Friday")]
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.close("Send the survey", Action.NOT_A_TASK)
+    chat.requeue(*sent)
+    blue = entry("ask", "p1", "Send the blue survey", "m2")
+    assert chat.write(answer([blue])) == Written(1, 0, 0)
+    assert chat.summaries() == [("Send the survey", "dismissed"), ("Send the blue survey", "open")]
 
 
 @pytest.mark.parametrize("edited", [False, True])

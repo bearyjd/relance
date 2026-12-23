@@ -135,7 +135,10 @@ class ProposalWriter:
 
 
 def _load(connection: Connection, window: Window) -> list[Known]:
-    """Lock the active and prompted items and any item built from a window message."""
+    """Lock the active and prompted items and any item built from a window message.
+
+    Items closed since the oldest visible message are included: a reply may have meant one.
+    """
     visible = [source.message_id for source in window.sources.values()]
     rows = connection.execute(
         """
@@ -182,7 +185,9 @@ def _load(connection: Connection, window: Window) -> list[Known]:
                       WHERE cited.item_id = item.id AND cited.origin AND source.from_me) AS owned
           FROM crm.items item
          WHERE item.conversation_id = %s
-           AND (item.status IN ('open', 'snoozed') OR item.ref = ANY(%s) OR EXISTS (
+           AND (item.status IN ('open', 'snoozed') OR item.ref = ANY(%s) OR item.closed_at > (
+               SELECT min(sent_at) FROM ingest.messages WHERE id = ANY(%s)
+           ) OR EXISTS (
                SELECT 1 FROM crm.item_sources
                 WHERE item_id = item.id AND message_id = ANY(%s)
            ) OR EXISTS (
@@ -191,7 +196,7 @@ def _load(connection: Connection, window: Window) -> list[Known]:
            ))
          ORDER BY item.ref FOR UPDATE OF item
         """,
-        (window.conversation_id, list(window.references.values()), visible, visible),
+        (window.conversation_id, list(window.references.values()), visible, visible, visible),
     ).fetchall()
     return [
         Known(
@@ -363,13 +368,14 @@ class _Batch:
             return self._merge(next(row for row in self._known if row.ref == choice.ref), item)
         for prior in self._known:
             if (
-                prior.state.status == "dismissed"
+                (prior.state.status == "dismissed" or prior.state.resolution == "user")
                 and not prior.redacted
                 and (prior.kind, prior.identity) == (item.kind, identity)
                 and prior.sources & cited
                 and _same_text(prior.summary, item.summary)
             ):
-                # Citing one more message does not make a dismissed request a new one.
+                # Citing one more message does not make a request the owner closed a new one. An
+                # item the pipeline closed may be asked for again because that was wrong.
                 self._cover(prior.id)
                 return False
         self._insert(item, identity, cited)
@@ -640,7 +646,8 @@ class _Batch:
             return False
         # Authorship shows who may settle an item, not which one they meant. Closing needs a
         # reply that identifies this item, or no other item the same evidence could settle.
-        # Rivals keep the status they had before this output, or closing one would clear another.
+        # Closing a rival after the reply was sent, here or by the owner, does not say which item
+        # the reply meant.
         rivals = {
             other.id
             for other in self._known
@@ -648,7 +655,7 @@ class _Batch:
             and recommend(
                 replace(evidence, references={entry.ref: other.ref}),
                 entry,
-                self._obligation(other, self._opening.get(other.id, other.state.status)),
+                self._obligation(other, self._status_at(other, order["sent"])),
             )
         }
         quoted = set(order["quoted"])
@@ -666,6 +673,12 @@ class _Batch:
         self._event(item.id, advice, item.state.status, item.state.status)
         item.maybe_done = True
         return True
+
+    def _status_at(self, item: Known, sent: datetime) -> Status:
+        closed = item.state.closed_at
+        if closed is not None and closed > sent:
+            return "open"
+        return self._opening.get(item.id, item.state.status)
 
     def _authorized(self, item: Known, entry: Resolution) -> bool:
         """Check the counterparty against stored authorship. The model alone chose that person."""
@@ -687,7 +700,8 @@ class _Batch:
         row = self._connection.execute(
             """
             WITH evidence AS (
-                SELECT sent_at, quote_author_key, quote_ts_ms FROM ingest.messages
+                SELECT sent_at, quote_author_key, quote_ts_ms, quote_lost
+                  FROM ingest.messages
                  WHERE conversation_id = %(conversation)s AND id = ANY(%(evidence)s)
             ), request AS (
                 SELECT GREATEST(source.sent_at, source.edited_at) AS stated_at
@@ -701,16 +715,18 @@ class _Batch:
                            (SELECT max(at) FROM crm.item_events
                              WHERE item_id = %(item)s AND actor = 'user'
                                AND event IN ('reopen', 'undo')), '-infinity'), false) AS later,
-                   -- A quote of anything but this item's own messages points elsewhere.
-                   EXISTS (SELECT 1 FROM evidence
-                            WHERE evidence.quote_author_key IS NOT NULL AND NOT EXISTS (
+                   (SELECT min(sent_at) FROM evidence) AS sent,
+                   -- A quote of anything but this item's own messages points elsewhere. So does
+                   -- one whose target was erased or never stored.
+                   EXISTS (SELECT 1 FROM evidence WHERE evidence.quote_lost OR (
+                            evidence.quote_author_key IS NOT NULL AND NOT EXISTS (
                                 SELECT 1 FROM ingest.messages source
                                   JOIN crm.item_sources link ON link.message_id = source.id
                                  WHERE source.conversation_id = %(conversation)s
                                    AND source.author_key = evidence.quote_author_key
                                    AND source.sent_ts_ms = evidence.quote_ts_ms
                                    AND link.item_id = %(item)s
-                            )) AS astray,
+                            ))) AS astray,
                    ARRAY(SELECT DISTINCT link.item_id FROM evidence
                            JOIN ingest.messages source
                              ON source.conversation_id = %(conversation)s

@@ -89,7 +89,12 @@ class Database:
 
     def __init__(self, items: list[dict[str, object]], *, later: bool = True) -> None:
         self.items = items
-        self.order: dict[str, object] = {"later": later, "quoted": [], "astray": False}
+        self.order: dict[str, object] = {
+            "later": later,
+            "quoted": [],
+            "astray": False,
+            "sent": NOW,
+        }
         self.scope: dict[str, object] = {
             "channel": "signal",
             "knowledge_enabled": True,
@@ -335,6 +340,10 @@ def test_resolution_needs_the_right_author_order_and_an_unambiguous_item(settle:
     assert run(Database([stored(maybe_done=True)]), resolution(confidence=0.7)) == (0, [])
     rival = stored(id=uuid4(), ref=41, summary="Book the room")
     assert run(Database([stored(), rival]), resolution()) == (1, ["maybe_done"])
+    # A rival closed after the reply was sent still counts. One closed before does not.
+    for minutes, event in ((1, "maybe_done"), (-1, "auto_done")):
+        closed = {**rival, "status": "done", "closed_at": NOW + timedelta(minutes=minutes)}
+        assert run(Database([stored(), closed]), resolution()) == (1, [event])
     linked = Database([stored(), rival])
     linked.order["quoted"] = [ITEM]
     assert run(linked, resolution()) == (1, ["auto_done"])
@@ -468,10 +477,13 @@ def test_an_edit_replaces_only_text_its_author_wrote(
     assert database.events() == [event]
 
 
-def test_repeating_a_dismissed_request_with_more_evidence_adds_nothing(settle: Any) -> None:
+def test_repeating_a_request_the_owner_closed_with_more_evidence_adds_nothing(settle: Any) -> None:
     repeated = item(sources=["m1", "m2"])
     dismissed = Database([stored(status="dismissed")])
     assert settle(dismissed).commit(LEASE, window(), output(repeated)).items == 0
+    for resolution, added in (("user", 0), ("auto", 1), ("withdrawn", 1)):
+        done = Database([stored(status="done", resolution=resolution)])
+        assert settle(done).commit(LEASE, window(), output(repeated)).items == added
     reworded = {**repeated, "summary": "Book the room"}
     assert settle(dismissed).commit(LEASE, window(), output(reworded)).items == 1
 

@@ -1,4 +1,4 @@
-"""Record the new input behind each item and candidate, and what an item's summary came from."""
+"""Record what each item and candidate was extracted from, and which replies lost their quote."""
 
 from alembic import op
 
@@ -31,6 +31,13 @@ def upgrade() -> None:
     # Later merges add citations without changing the summary. Only an origin's author may rewrite
     # or withdraw the item, so an unmarked citation gives nobody that power.
     op.execute("ALTER TABLE crm.item_sources ADD COLUMN origin boolean NOT NULL DEFAULT false")
+    # A reply whose quoted message was erased or never stored still points at something else.
+    # Without this mark it would look like a reply that quotes nothing.
+    op.execute("ALTER TABLE ingest.messages ADD COLUMN quote_lost boolean NOT NULL DEFAULT false")
+    op.execute(
+        "UPDATE ingest.messages SET quote_lost = true WHERE id IN "
+        "(SELECT message_id FROM ingest.events WHERE type = 'message.quote_erased')"
+    )
 
 
 def downgrade() -> None:
