@@ -1,0 +1,43 @@
+# Optional: one-shot backup and recovery commands. Use it with `run`, never with `up`: see
+# docs/HUMAN_STEPS.md. Neither service starts another one, so a backup disturbs nothing.
+x-command: &command
+  image: localhost/relance:dev
+  build:
+    context: .
+    dockerfile: Containerfile
+  entrypoint: ["python", "-m", "relance.deploy"]
+  user: "10001:10001"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 512m
+  cpus: 1.0
+  pids_limit: 128
+  networks: [database]
+
+# The commands take the deployment mode from the owner, so the live stack needs no further file.
+x-owner: &owner
+  RELANCE_SIGNAL_OWNER_ACI: ${RELANCE_SIGNAL_OWNER_ACI:-00000000-0000-4000-8000-000000000001}
+
+services:
+  # Holds the public age key only: it can read neither message bodies nor an earlier backup.
+  backup:
+    <<: *command
+    command: ["backup"]
+    environment:
+      <<: *owner
+      RELANCE_BACKUP_RECIPIENT: ${RELANCE_BACKUP_RECIPIENT:-}
+    volumes:
+      - backup-db:/run/relance/backup-db:ro
+      - ${RELANCE_BACKUP_DIR:?provide the backup directory}:/run/relance/backups:z
+
+  # Restores and releases. The age identity arrives on standard input and is never stored.
+  recovery:
+    <<: *command
+    environment:
+      <<: *owner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - field:/run/relance/field:ro
+      - ${RELANCE_BACKUP_DIR:?provide the backup directory}:/run/relance/backups:ro,z

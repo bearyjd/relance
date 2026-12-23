@@ -79,6 +79,7 @@ services:
       - worker-db:/run/relance/worker-db
       - relay-db:/run/relance/relay-db
       - vault-db:/run/relance/vault-db
+      - backup-db:/run/relance/backup-db
       - vault:/run/relance/vault
       - signal-socket:/run/relance/socket
 
@@ -99,6 +100,7 @@ services:
       - worker-db:/run/relance/worker-db:ro
       - relay-db:/run/relance/relay-db:ro
       - vault-db:/run/relance/vault-db:ro
+      - backup-db:/run/relance/backup-db:ro
     networks: [database]
     depends_on:
       postgres: {condition: service_healthy}
@@ -261,6 +263,7 @@ volumes:
   worker-db: {}
   relay-db: {}
   vault-db: {}
+  backup-db: {}
   vault: {}
   field: {}
   gateway-ingest: {}

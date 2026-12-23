@@ -29,6 +29,7 @@ def test_initialize_persists_separate_secrets(
         "worker-db",
         "relay-db",
         "vault-db",
+        "backup-db",
         "gateway-ingest",
         "gateway-self",
         "gateway-send",
@@ -39,7 +40,7 @@ def test_initialize_persists_separate_secrets(
         (tmp_path / folder).mkdir()
     deploy.initialize()
     initial = {file.parent.name: file.read_bytes() for file in tmp_path.glob("*/value")}
-    assert len(initial) == len(set(initial.values())) == 11
+    assert len(initial) == len(set(initial.values())) == 12
     assert "field" not in initial
     assert all(file.stat().st_mode & 0o777 == 0o400 for file in tmp_path.glob("*/value"))
     deploy.initialize()
@@ -70,9 +71,10 @@ def test_provision_reuses_only_the_bound_key(
     monkeypatch.setattr(os, "fchown", lambda *_: None)
     monkeypatch.setenv("RELANCE_DEPLOY_MODE", "simulator")
     monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", deploy.SIMULATOR_OWNER)
-    for folder in ("field", "web-db", "ingest-db", "worker-db", "relay-db", "vault-db"):
+    passwords = ("web-db", "ingest-db", "worker-db", "relay-db", "vault-db", "backup-db")
+    for folder in ("field", *passwords):
         (tmp_path / folder).mkdir()
-    for folder in ("web-db", "ingest-db", "worker-db", "relay-db", "vault-db"):
+    for folder in passwords:
         deploy.secret(folder).write_text("synthetic credential")
 
     connection = Mock()
@@ -127,7 +129,10 @@ def test_runtime_launches_with_the_service_credential(
     else:
         assert os.environ["DATABASE_URL"].startswith(f"postgresql://relance_{service}:")
         keyed = service in {"web", "ingest"}
-        verify.assert_called_once_with(os.environ["DATABASE_URL"], keyed=keyed)
+        # A restored copy that was not released must not take in, send or write anything.
+        verify.assert_called_once_with(
+            os.environ["DATABASE_URL"], keyed=keyed, isolated=service in {"web", "worker"}
+        )
 
 
 def test_runtime_rejects_unmatched_binding(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -214,4 +219,7 @@ def test_an_extracting_worker_checks_its_field_key(
         verify = Mock()
         monkeypatch.setattr(deploy, "check_binding", verify)
         deploy.main(service)
-        assert verify.call_args.kwargs == {"keyed": service == "worker"}
+        assert verify.call_args.kwargs == {
+            "keyed": service == "worker",
+            "isolated": service == "worker",
+        }
