@@ -4,9 +4,11 @@
 GET, HEAD or OPTIONS request, or a new target for one, fails until it is added to `READS`. A request
 is recognised by `request` or `stream` naming such a method, or by a `get`, `head` or `options` on
 something that holds a client, with arguments only a request takes, or with a target holding a
-slash. A target held in a variable is listed by the variable's name, not by its value. This guards
-against a send path being added by change or by mistake. It cannot stop code written to hide from
-it.
+slash. A client is known by its name, by a library type on a parameter, field or return, or by
+being made by the library, and stays known when it is stored under another name in the same module.
+A target held in a variable is listed by the variable's name, not by its value. This guards against
+a send path being added by change or by mistake. It does not follow a client with no such type into
+another function or module, and it cannot stop code written to hide from it.
 """
 
 import ast
@@ -60,6 +62,37 @@ def root_name(node: ast.AST) -> str:
     return getattr(node, "id", "")
 
 
+def paired(target: ast.AST, value: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
+    """Each name an assignment stores into, with the expression it takes."""
+    if not isinstance(target, ast.Tuple | ast.List):
+        yield target, value
+        return
+    values = value.elts if isinstance(value, ast.Tuple | ast.List) else []
+    for position, part in enumerate(target.elts):
+        yield from paired(part, values[position] if len(values) == len(target.elts) else value)
+
+
+def stored(node: ast.AST) -> Iterator[tuple[ast.AST, ast.AST]]:
+    """What this node stores where, however it is written."""
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            yield from paired(target, node.value)
+    elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value is not None:
+        yield from paired(node.target, node.value)
+    elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+        yield from paired(node.optional_vars, node.context_expr)
+    elif isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+        yield from paired(node.target, node.iter)
+    elif isinstance(node, ast.arguments):
+        positional = [*node.posonlyargs, *node.args]
+        defaults = [None] * (len(positional) - len(node.defaults)) + node.defaults
+        for arg, default in zip(
+            positional + node.kwonlyargs, defaults + node.kw_defaults, strict=True
+        ):
+            if default is not None:
+                yield ast.Name(arg.arg), default
+
+
 def reads(source: str) -> set[str]:
     """The target of every read this module could make over HTTP."""
     tree = ast.parse(source)
@@ -87,25 +120,61 @@ def reads(source: str) -> set[str]:
     }
     calls = {id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
 
-    def from_library(value: ast.AST | None) -> bool:
-        return value is not None and any(
-            isinstance(part, ast.Name) and part.id in libraries for part in ast.walk(value)
-        )
+    def from_library(value: ast.AST) -> bool:
+        return any(isinstance(part, ast.Name) and part.id in libraries for part in ast.walk(value))
+
+    def typed(annotation: ast.AST | None) -> bool:
+        """Whether an annotation names a library type, quoted or not."""
+        if annotation is None:
+            return False
+        quoted = [
+            ast.parse(part.value, mode="eval")
+            for part in ast.walk(annotation)
+            if isinstance(part, ast.Constant)
+            and isinstance(part.value, str)
+            and part.value.partition(".")[0] in libraries
+        ]
+        return any(from_library(part) for part in [annotation, *quoted])
+
+    def holds(value: ast.AST) -> bool:
+        """Whether this expression can be a client, or make one."""
+        if isinstance(value, ast.Name | ast.Attribute):
+            return last_name(value) in bound
+        if isinstance(value, ast.Call):
+            return from_library(value) or last_name(value) in bound
+        if isinstance(value, ast.Await | ast.NamedExpr | ast.Subscript | ast.Starred):
+            return holds(value.value)
+        if isinstance(value, ast.BoolOp):
+            return any(holds(part) for part in value.values)
+        if isinstance(value, ast.IfExp):
+            return holds(value.body) or holds(value.orelse)
+        if isinstance(value, ast.Tuple | ast.List):
+            return any(holds(part) for part in value.elts)
+        return False
+
+    def named(target: ast.AST) -> str:
+        return last_name(target.value if isinstance(target, ast.Subscript) else target)
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.arg) and from_library(node.annotation):
+        if isinstance(node, ast.arg) and typed(node.annotation):
             bound.add(node.arg)
-        elif isinstance(node, ast.withitem) and from_library(node.context_expr):
-            bound.add(last_name(node.optional_vars) if node.optional_vars else "")
-        elif isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr):
-            if from_library(node.value) and isinstance(node.value, ast.Call):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                bound.update(last_name(target) for target in targets)
-    bound.discard("")
+        elif isinstance(node, ast.AnnAssign) and typed(node.annotation):
+            bound.add(named(node.target))
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and typed(node.returns):
+            bound.add(node.name)
+        elif isinstance(node, ast.ClassDef) and any(from_library(base) for base in node.bases):
+            bound.add(node.name)
+    # Stored under another name, it is still a client: follow until no new name turns up.
+    stores = [pair for node in ast.walk(tree) for pair in stored(node)]
+    while more := {named(target) for target, value in stores if holds(value)} - bound - {""}:
+        bound.update(more)
 
     def client(receiver: ast.AST) -> bool:
-        name = last_name(receiver)
-        return root_name(receiver) in libraries or name in bound or bool(CLIENT.search(name))
+        return (
+            root_name(receiver) in libraries
+            or holds(receiver)
+            or bool(CLIENT.search(named(receiver)))
+        )
 
     for node in ast.walk(tree):
         if id(node) in decorators:
@@ -184,6 +253,83 @@ def test_every_read_over_http_is_listed() -> None:
         "import httpx2\ndef f(u):\n    with httpx2.Client() as gateway:\n        gateway.get(u)",
         "import httpx2\ndef f(self, u):\n    self.peer = httpx2.Client()\n    self.peer.get(u)",
         "from httpx2 import Client as C\ndef f(u):\n    C().get(u)",
+        (
+            "import httpx2\n"
+            "class N:\n"
+            "    def __init__(self, gateway: httpx2.AsyncClient):\n"
+            "        self._gateway = gateway\n"
+            "    def f(self, url):\n"
+            "        self._gateway.get(url)"
+        ),
+        (
+            "import httpx2\n"
+            "class G:\n"
+            "    peer: httpx2.AsyncClient\n"
+            "    def f(self, url):\n"
+            "        self.peer.get(url)"
+        ),
+        (
+            "import httpx2\n"
+            "class N:\n"
+            "    def __init__(self, client: httpx2.AsyncClient):\n"
+            "        self._gateway = client\n"
+            "    def f(self, url):\n"
+            "        self._gateway.get(url)"
+        ),
+        "import httpx2\ndef f(client: httpx2.Client, url):\n    g = client\n    g.get(url)",
+        (
+            "import httpx2\n"
+            "def f(self, c, url):\n"
+            "    self.peer = c or httpx2.Client()\n"
+            "    self.peer.get(url)"
+        ),
+        (
+            "import httpx2\n"
+            "def f(client: httpx2.Client, url):\n"
+            "    a = client\n"
+            "    b = a\n"
+            "    b.get(url)"
+        ),
+        "import httpx2\ndef f(gateway: 'httpx2.Client', url):\n    gateway.get(url)",
+        (
+            "import httpx2\n"
+            "def make() -> httpx2.Client: ...\n"
+            "def f(url):\n"
+            "    g = make()\n"
+            "    g.get(url)"
+        ),
+        (
+            "import httpx2\n"
+            "def f(client: httpx2.Client, url):\n"
+            "    with client as g:\n"
+            "        g.get(url)"
+        ),
+        (
+            "import httpx2\n"
+            "def f(client: httpx2.Client, other, url):\n"
+            "    g, h = client, other\n"
+            "    g.get(url)"
+        ),
+        (
+            "import httpx2\n"
+            "def f(peers: list[httpx2.Client], url):\n"
+            "    for peer in peers:\n"
+            "        peer.get(url)"
+        ),
+        "import httpx2\ndef f(peers: dict[str, httpx2.Client], url):\n    peers['a'].get(url)",
+        (
+            "import httpx2\n"
+            "def f(client: httpx2.Client, url):\n"
+            "    def g(peer=client):\n"
+            "        peer.get(url)"
+        ),
+        (
+            "import httpx2\n"
+            "class Gateway(httpx2.Client): ...\n"
+            "def f(url):\n"
+            "    g = Gateway()\n"
+            "    g.get(url)"
+        ),
     ],
 )
 def test_a_send_on_get_is_caught(source: str) -> None:

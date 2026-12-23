@@ -257,6 +257,14 @@ def test_the_documented_steps_stop_at_a_linked_directory(
         assert (checkout / "data").stat().st_mode & 0o005 == 0o005
 
 
+def test_the_upgrade_steps_send_labelling_users_back_to_the_whole_block() -> None:
+    """The overlay mounts data, which an older setup left closed to the container user."""
+    text = (ROOT / "docs" / "HUMAN_STEPS.md").read_text()
+    upgrade = text.split("\n## Upgrade\n")[1].split("\n## ")[0]
+    assert "run the whole block in [step 7](#7-label-your-evaluation-set) again" in upgrade
+    assert "chmod o+rx data" in labelling_commands()
+
+
 def test_no_documented_command_repeats_the_base_file_after_the_live_overlay() -> None:
     """A second compose.yaml puts the services back in simulator mode."""
     text = (ROOT / "docs" / "HUMAN_STEPS.md").read_text()
