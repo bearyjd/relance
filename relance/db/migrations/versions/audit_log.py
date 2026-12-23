@@ -62,9 +62,10 @@ def upgrade() -> None:
                 END IF;
                 PERFORM pg_advisory_xact_lock(72, 4);
                 -- A time ahead of now is left out: a corrected clock must not silence failures.
+                -- Hours, because the length of '1 day' depends on the time zone the caller sets.
                 IF (SELECT count(*) FROM core.audit_log entry
                      WHERE entry.action = 'login.failed' AND entry.detail = counts
-                       AND entry.at BETWEEN clock_timestamp() - interval '1 day'
+                       AND entry.at BETWEEN clock_timestamp() - interval '24 hours'
                                         AND clock_timestamp()) >= 20 THEN
                     RETURN;
                 END IF;

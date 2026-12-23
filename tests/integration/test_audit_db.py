@@ -292,6 +292,34 @@ def test_an_action_that_rolls_back_leaves_no_entry(world: World) -> None:
         assert world.log() == before
 
 
+def test_an_action_that_fails_at_commit_leaves_no_entry(world: World) -> None:
+    """The entry is already written by then, so one on a connection of its own would stay."""
+    world.db(
+        "CREATE FUNCTION core.refuse_commit() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN RAISE EXCEPTION 'Synthetic failure at commit'; END $$"
+    )
+    world.ingest.enable(world.signal, "direct", TITLE)
+    contact = world.receive()
+    runner = CommandRunner(world.urls["relay"], "https://relance.example")
+    book = ContactBook(world.urls["web"])
+    world.db("INSERT INTO ingest.contacts (id, display_name) VALUES (%s, %s)", OWNER, NAME)
+    actions: dict[str, Callable[[], object]] = {
+        "core.web_sessions": world.sessions.create,
+        "ingest.conversations": lambda: world.store.enable(str(uuid4()), "direct", TITLE),
+        "ingest.merge_log": lambda: book.merge(contact, OWNER),
+        "knowledge.notes": lambda: runner.run(Command(Verb.NOTE, text=BODY), ()),
+    }
+    before = world.log()
+    for table, action in actions.items():
+        world.db(
+            f"CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON {table} "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION core.refuse_commit()"
+        )
+        with pytest.raises(psycopg.errors.RaiseException, match="Synthetic failure at commit"):
+            action()
+        assert world.log() == before, table
+
+
 def test_an_action_whose_entry_fails_does_not_happen(world: World) -> None:
     world.db("ALTER TABLE core.audit_log ADD CONSTRAINT broken CHECK (false) NOT VALID")
     with pytest.raises(psycopg.errors.CheckViolation):
@@ -535,6 +563,31 @@ def test_an_old_transaction_cannot_escape_the_failure_cap(world: World) -> None:
         connection.execute(FAIL, (detail,))
         row = connection.execute("SELECT at > now() FROM core.audit_log").fetchone()
     assert row == (True,)
+
+
+def test_the_callers_time_zone_cannot_escape_the_failure_cap(world: World) -> None:
+    for _ in range(5):
+        world.sessions.record_failure(known_device=False)
+    genuine = world.log()
+    with psycopg.connect(world.urls["web"]) as connection:
+        # A zone whose clock jumped 48 hours within the last day puts "a day ago" after now.
+        today = datetime.now(UTC).timetuple().tm_yday - 1
+        for start in range(today - 2, today + 2):
+            zone = f"<AAA>+12<BBB>-36,{start % 365}/0,{(start + 180) % 365}/0"
+            connection.execute("SELECT set_config('TimeZone', %s, false)", (zone,))
+            row = connection.execute(
+                "SELECT clock_timestamp() - interval '1 day' > clock_timestamp()"
+            ).fetchone()
+            if row == (True,):
+                break
+        else:
+            pytest.fail("No zone moves a day ago past now")
+        connection.execute(
+            "SELECT core.append_audit('login.failed', NULL, '{\"known_browser\": false}') "
+            "FROM generate_series(1, 1200)"
+        )
+    assert failures(world) == 20
+    assert world.log()[:5] == genuine
 
 
 def test_the_page_lists_every_entry_once(world: World) -> None:
