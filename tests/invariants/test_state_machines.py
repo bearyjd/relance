@@ -23,7 +23,6 @@ ITEM = {
     ("open", Action.WITHDRAWN): ("done", "pipeline"),
     ("snoozed", Action.WITHDRAWN): ("done", "pipeline"),
     ("open", Action.AGED_OUT): ("done", "system"),
-    ("snoozed", Action.AGED_OUT): ("done", "system"),
     ("open", Action.NOT_A_TASK): ("dismissed", "user"),
     ("snoozed", Action.NOT_A_TASK): ("dismissed", "user"),
     ("open", Action.WRONG): ("dismissed", "user"),

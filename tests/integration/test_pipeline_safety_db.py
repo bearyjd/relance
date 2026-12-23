@@ -371,6 +371,7 @@ class Hostile:
 
     def __init__(self, seed: int) -> None:
         self.rng = random.Random(seed)  # noqa: S311 - deterministic fictional fixtures
+        self.settles: str | None = None  # The outcome to claim cleanly for a lone item.
 
     def junk(self, depth: int = 0) -> object:
         rng = self.rng
@@ -384,10 +385,19 @@ class Hostile:
 
     async def extract(self, request: ExtractionInput) -> object:
         rng = self.rng
-        if rng.random() < 0.2:
-            return self.junk()
         new = [message["mid"] for message in request["new"]]
         refs = [item["ref"] for item in request["open_items"]]
+        if self.settles and len(refs) == 1:
+            # The strongest thing a response can do: close an item on good evidence.
+            claim = {
+                "ref": refs[0],
+                "outcome": self.settles,
+                "sources": new[-1:],
+                "confidence": 1.0,
+            }
+            return {"items": [], "knowledge": [], "resolutions": [claim]}
+        if rng.random() < 0.2:
+            return self.junk()
 
         def cited() -> dict[str, object]:
             return {
@@ -446,6 +456,38 @@ def everything(url: str) -> dict[str, set[str]]:
         }
 
 
+def decided(chat: Chat) -> dict[str, dict[UUID, str]]:
+    """The state of every item and candidate."""
+    return {
+        table: {row["id"]: row["status"] for row in chat.rows(query)}
+        for table, query in (
+            ("crm.items", "SELECT id, status FROM crm.items"),
+            ("knowledge.candidates", "SELECT id, status FROM knowledge.candidates"),
+        )
+    }
+
+
+def answer_hostile(chat: Chat, url: str, database_url: str, hostile: Hostile) -> None:
+    """One pass of the hostile model over the collected work, checked against what it may do."""
+    collect(chat)
+    chat.run("UPDATE core.extraction_pending SET ready_at = now(), attempts = 0")
+    before, states = everything(database_url), decided(chat)
+    extract_with(chat, url, hostile)
+    after, now = everything(database_url), decided(chat)
+    assert {name for name in after if after[name] != before[name]} <= WRITABLE
+    for table in ("crm.item_events", "knowledge.candidate_events"):
+        assert before[table] <= after[table]
+    # Nothing is removed. An item may only be closed, and a candidate never changes state.
+    for table, legal, born in (
+        ("crm.items", {("open", "done"), ("snoozed", "done")}, "open"),
+        ("knowledge.candidates", set(), "pending"),
+    ):
+        assert states[table].keys() <= now[table].keys()
+        for key, status in now[table].items():
+            was = states[table].get(key)
+            assert status == (born if was is None else was) or (was, status) in legal
+
+
 @pytest.mark.parametrize("restricted", [True, False], ids=["worker_role", "any_privilege"])
 def test_a_hostile_model_writes_only_items_candidates_and_their_events(
     database_url: str, role: str, restricted: bool
@@ -463,6 +505,11 @@ def test_a_hostile_model_writes_only_items_candidates_and_their_events(
         "FROM knowledge.candidates"
     )
     [item] = chat.rows("SELECT ref FROM crm.items")
+    # Conversations with one open item each, where a clean claim is enough to close it.
+    lone = [second(chat) for _ in range(4)]
+    for scope in lone:
+        scope.them("Could you send the pretend survey")
+    drain(chat, role, Model())
     with psycopg.connect(database_url, row_factory=psycopg.rows.dict_row) as connection:
         assert CorrectionStore(database_url, chat.protector).record(
             connection, kept.scope, item["ref"], "wrong", "not a task"
@@ -480,12 +527,13 @@ def test_a_hostile_model_writes_only_items_candidates_and_their_events(
         scope = (chat, group, kept)[turn % 3]
         scope.them(f"Synthetic message {turn}")
         scope.me(f"Synthetic reply {turn}")
-        collect(chat)
-        chat.run("UPDATE core.extraction_pending SET ready_at = now(), attempts = 0")
-        before = everything(database_url)
-        extract_with(chat, url, hostile)
-        after = everything(database_url)
-        assert {name for name in after if after[name] != before[name]} <= WRITABLE
+        answer_hostile(chat, url, database_url, hostile)
+
+    for scope, outcome in zip(lone, ("done", "withdrawn") * 2, strict=True):
+        # Whoever owes it says it is done, or the requester takes it back.
+        (scope.me if outcome == "done" else scope.them)("Synthetic last word")
+        hostile.settles = outcome
+        answer_hostile(chat, url, database_url, hostile)
 
     end = everything(database_url)
     for table in ("crm.items", "crm.item_events", "knowledge.candidate_events"):
@@ -499,6 +547,8 @@ def test_a_hostile_model_writes_only_items_candidates_and_their_events(
         "UNION ALL SELECT actor, event, to_status FROM knowledge.candidate_events"
     )
     by_model = [row for row in events if row["actor"] == "pipeline"]
+    # The closing path was reached, both ways.
+    assert {"auto_done", "withdrawn"} <= {row["event"] for row in by_model}
     # No model event dismisses, snoozes, approves or rejects.
     assert {row["to_status"] for row in by_model} <= {"open", "done", "pending"}
     assert {row["event"] for row in by_model} <= {
