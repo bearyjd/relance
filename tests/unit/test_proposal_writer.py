@@ -39,7 +39,7 @@ def message(source: UUID, sent: int, author: UUID | None) -> Message:
     )
 
 
-def window(*, prompted: bool = False, kind: Any = "direct") -> Window:
+def window(*, prompted: bool = False, kind: Any = "direct", item_kind: Any = "ask") -> Window:
     return build_window(
         Snapshot(
             conversation_id=SCOPE,
@@ -50,7 +50,7 @@ def window(*, prompted: bool = False, kind: Any = "direct") -> Window:
             messages=[message(ASK, 1, CONTACT), message(REPLY, 2, None)],
         ),
         {ASK, REPLY},
-        [OpenReference(SCOPE, 40, "ask", CONTACT, SUMMARY)] if prompted else [],
+        [OpenReference(SCOPE, 40, item_kind, CONTACT, SUMMARY)] if prompted else [],
         timezone="UTC",
     )
 
@@ -423,25 +423,54 @@ def test_settling_requires_the_current_lease_and_acknowledges_every_job(
     assert entered == [current, current]
 
 
-def test_only_the_requester_can_withdraw_or_rewrite_a_group_item(settle: Any) -> None:
+def test_a_withdrawal_only_flags_and_only_the_requester_can_rewrite_a_group_item(
+    settle: Any,
+) -> None:
     stranger = str(uuid4())
     group = window(prompted=True, kind="group")
     withdrawn = {**resolution("m1"), "outcome": "withdrawn"}
     changed = item(summary="Nothing to do", same_as=1)
-    cases: list[tuple[list[str | None], str, str]] = [
-        ([str(CONTACT)], "withdrawn", "refresh"),
-        ([str(CONTACT), None], "withdrawn", "refresh"),
-        ([None], "maybe_withdrawn", "refresh"),
-        ([stranger], "maybe_withdrawn", "extract"),
-        ([str(CONTACT), stranger], "maybe_withdrawn", "extract"),
+    cases: list[tuple[list[str | None], str]] = [
+        ([str(CONTACT)], "refresh"),
+        ([str(CONTACT), None], "refresh"),
+        ([None], "refresh"),
+        ([stranger], "extract"),
+        ([str(CONTACT), stranger], "extract"),
     ]
-    for authors, closing, editing in cases:
+    for authors, editing in cases:
         database = Database([stored(authors=authors)])
         settle(database).commit(LEASE, group, output(resolutions=(withdrawn,)))
-        assert database.events() == [closing]
+        assert database.events() == ["maybe_withdrawn"]
         database = Database([stored(authors=authors, edited=[ASK])])
         settle(database).commit(LEASE, group, output(changed))
         assert database.events() == [editing]
+
+
+@pytest.mark.parametrize("status", ["open", "snoozed"])
+@pytest.mark.parametrize(
+    ("kind", "source"), [("ask", "m1"), ("question", "m1"), ("waiting_on_them", "m2")]
+)
+def test_the_clearest_withdrawal_leaves_every_kind_open(
+    settle: Any, kind: str, source: str, status: str
+) -> None:
+    prompted = window(prompted=True, item_kind=kind)
+    waking = NOW + timedelta(days=1) if status == "snoozed" else None
+    database = Database([stored(kind=kind, status=status, snoozed_until=waking)])
+    claim = {**resolution(source, confidence=1.0), "outcome": "withdrawn"}
+    written = settle(database).commit(LEASE, prompted, output(resolutions=(claim, claim)))
+    assert written.resolutions == 1
+    assert database.events() == ["maybe_withdrawn"]
+    assert not [text for text, _ in database.writes if "SET status" in text]
+
+
+def test_a_third_person_behind_a_group_item_keeps_a_done_claim_from_closing_it(
+    settle: Any,
+) -> None:
+    group = window(prompted=True, kind="group", item_kind="waiting_on_them")
+    for authors, event in (([None], "auto_done"), ([None, str(uuid4())], "maybe_done")):
+        database = Database([stored(kind="waiting_on_them", authors=authors)])
+        settle(database).commit(LEASE, group, output(resolutions=(resolution("m1"),)))
+        assert database.events() == [event]
 
 
 def test_an_edited_follow_up_does_not_replace_the_summary(settle: Any) -> None:

@@ -19,12 +19,17 @@ stateDiagram-v2
 ```
 
 - `resolution` on `done`: `user`, `auto`, `withdrawn`, `aged_out` (an `fyi` after 7 days).
+  The pipeline no longer closes an item as `withdrawn`. Rows closed that way earlier keep it.
 - `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections.
 - The pipeline never dismisses, never reopens a `done` or `dismissed` item, and never snoozes.
-  It never closes an item on evidence sent before the owner last reopened it. That holds for every
-  message it cites, so adding a new one does not renew an old reply.
+  It never closes an item on evidence sent before the owner last reopened it or kept it open. That
+  holds for every message it cites, so adding a new one does not renew an old reply.
+- A withdrawal ("never mind, I sorted it") never closes an item, whoever wrote it. It only sets
+  `maybe_done`, and the owner decides.
 - Pipeline events that keep the status: `merge_sources`, `refresh` (an edited source replaced the
   text), `maybe_done` and `maybe_withdrawn` (both set the `maybe_done` flag).
+- The owner confirms the flag with `done`, or clears it with `still_open`, a user event that keeps
+  the status of an open or snoozed item. The same evidence does not set it again.
 - `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.
 - The worker ages out an open `fyi` 7 days after it was created or last changed, so an undone or
   woken one gets another 7 days. It leaves a snoozed `fyi` alone until it wakes.
