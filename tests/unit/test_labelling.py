@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -183,6 +184,87 @@ def test_a_symlinked_directory_is_never_followed(tmp_path: Path, linked: str) ->
         directory.write([Line.of({"id": "seg"})])
     assert str(tmp_path) not in str(refused.value)
     assert sorted(path.name for path in outside.rglob("*")) == ["eval"]
+
+
+def overlay_mount() -> tuple[str, str]:
+    """The labelling overlay's one bind mount: the host path and where the container sees it."""
+    text = (ROOT / "compose.labelling.yaml").read_text()
+    ((source, target),) = re.findall(r"^\s*- (\./[^:\s]+):([^:\s]+):Z$", text, re.MULTILINE)
+    return source, target
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_a_linked_eval_directory_is_refused_behind_the_overlay_mount(
+    tmp_path: Path, relative: bool
+) -> None:
+    checkout, outside, container = (tmp_path / name for name in ("checkout", "outside", "app"))
+    outside.mkdir()
+    (checkout / "data").mkdir(parents=True)
+    (checkout / "data" / "eval").symlink_to(
+        Path("../../outside") if relative else outside, target_is_directory=True
+    )
+    source, target = overlay_mount()
+    assert target.startswith("/app/")
+    mounted = container / target.removeprefix("/app/")
+    mounted.parent.mkdir(parents=True)
+    # Compose resolves a link in the bind source itself, and nothing inside what it mounts.
+    shutil.copytree((checkout / source).resolve(), mounted, symlinks=True)
+
+    with pytest.raises(LabelFileError), LabelFile(container).locked() as directory:
+        directory.write([Line.of({"id": "seg"})])
+    assert list(outside.iterdir()) == []
+
+
+def labelling_commands() -> str:
+    """The shell block in HUMAN_STEPS.md that turns the labelling page on."""
+    text = (ROOT / "docs" / "HUMAN_STEPS.md").read_text()
+    blocks = re.findall(r"^```sh\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+    (block,) = [block for block in blocks if "compose.labelling.yaml up" in block]
+    return str(block)
+
+
+@pytest.mark.parametrize("linked", [None, "data", "data/eval"])
+def test_the_documented_steps_stop_at_a_linked_directory(
+    tmp_path: Path, linked: str | None
+) -> None:
+    checkout, outside = tmp_path / "checkout", tmp_path / "outside"
+    outside.mkdir()
+    checkout.mkdir()
+    if linked:
+        link = checkout / linked
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(outside, target_is_directory=True)
+    # Stand-ins that only record the call: no container engine is touched.
+    stubs = 'podman() { echo "podman $*" >>calls; }\nrelance() { echo "relance $*" >>calls; }\n'
+    result = subprocess.run(
+        ["bash", "-c", stubs + labelling_commands()],
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    calls = checkout / "calls"
+    if linked:
+        assert not calls.exists() and "not links" in result.stderr
+        assert list(outside.iterdir()) == []
+    else:
+        assert calls.read_text().splitlines() == [
+            "podman unshare chown -R 10001:10001 data/eval",
+            "relance -f compose.labelling.yaml up -d",
+        ]
+        assert (checkout / "data" / "eval").is_dir()
+        assert (checkout / "data").stat().st_mode & 0o005 == 0o005
+
+
+def test_no_documented_command_repeats_the_base_file_after_the_live_overlay() -> None:
+    """A second compose.yaml puts the services back in simulator mode."""
+    text = (ROOT / "docs" / "HUMAN_STEPS.md").read_text()
+    shorthand = re.search(r"^relance\(\) \{ (.*) \}$", text, re.MULTILINE)
+    assert shorthand and "-f compose.yaml -f compose.signal.yaml" in shorthand[1]
+    # Named once, in the shorthand: any other `-f compose.yaml` would be added on top of it.
+    assert len(re.findall(r"-f\s+compose\.yaml", text)) == 1
+    assert "relance -f compose.bridge.yaml up -d" in text
 
 
 @pytest.mark.parametrize("hard", [False, True])

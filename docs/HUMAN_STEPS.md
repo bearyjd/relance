@@ -180,16 +180,25 @@ enabled conversations into the eval set described in [EVAL.md](EVAL.md). It
 writes only `data/eval/labelled.jsonl` in this checkout, which git ignores.
 
 For a host-side web process, set `RELANCE_LABELLING=true` and restart it. For
-rootless Podman, create the directory, hand it to the container user, and add the
-overlay:
+rootless Podman, run this in the checkout. It creates the directory, hands it to
+the container user and adds the overlay:
 
 ```sh
-mkdir -p data/eval && podman unshare chown -R 10001:10001 data/eval
-relance -f compose.labelling.yaml up -d
+if [ -L data ] || [ -L data/eval ]; then
+  echo "Stopped: data and data/eval must be real directories, not links" >&2
+else
+  mkdir -p data/eval && chmod o+rx data &&
+    podman unshare chown -R 10001:10001 data/eval &&
+    relance -f compose.labelling.yaml up -d
+fi
 ```
 
-`data` and `data/eval` must be real directories. If either is a link, for example into a synced
-folder, the container engine follows it and message text is written there.
+`data` and `data/eval` must be real directories, not links, for example into a synced folder. The
+page refuses a link at `data/eval`. It cannot see one at `data`: Compose follows that link before
+the container starts, and message text would be written where it points. Only the check above stops
+that, so make it again before any later `up` with this overlay. The overlay gives the web service
+all of `data`, so keep nothing else there. If either was a link before, deletions no longer reach a
+file written through it: delete `labelled.jsonl` where the link points.
 
 Open `/label`, pick a conversation, mark the first and last message of a segment,
 and fill in what extraction should produce. When you are done, restart without the
