@@ -16,6 +16,16 @@ from typing import Any
 from fixtures import CONTACT, GROUP, SELF, START, Json, data, replay, sent
 
 VERSION = "0.14.11"
+# Requests that cannot deliver anything to anyone. Whatever else arrives is recorded for the demo.
+DELIVERS_NOTHING = {
+    "version",
+    "listAccounts",
+    "listContacts",
+    "listGroups",
+    "sendSyncRequest",
+    "subscribeReceive",
+    "unsubscribeReceive",
+}
 
 
 class RpcError(Exception):
@@ -31,6 +41,7 @@ class Connection:
         mode: str,
         peers: set["Connection"],
         timestamps: Iterator[int],
+        outbox: Path | None = None,
     ) -> None:
         self.writer = writer
         self.mode = mode
@@ -38,6 +49,24 @@ class Connection:
         self.next_subscription = 0
         self.peers = peers
         self.timestamps = timestamps
+        self.outbox = outbox
+
+    def record(self, request: Any) -> None:
+        """Note what might deliver something, whether or not this double would run it.
+
+        signal-cli runs a request that has no id, and every member of a batch, so both count.
+        What cannot be read as a request counts too: nobody can say that it delivers nothing.
+        """
+        if self.outbox is None:
+            return
+        for entry in request if isinstance(request, list) else [request]:
+            method, params = None, entry
+            if isinstance(entry, dict):
+                method, params = entry.get("method"), entry.get("params", {})
+            if isinstance(method, str) and method in DELIVERS_NOTHING:
+                continue
+            with self.outbox.open("a", encoding="utf-8") as outbox:
+                outbox.write(json.dumps({"method": method, "params": params}) + "\n")
 
     async def write(self, **fields: Any) -> None:
         self.writer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
@@ -170,9 +199,12 @@ class Connection:
         request_id = None
         try:
             request = json.loads(line)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):
+            self.record(line.decode(errors="replace"))
             await self.write(id=None, error={"code": -32700, "message": "Parse error"})
             return
+        # Before any check, so that a refused or ignored attempt is on record too.
+        self.record(request)
         try:
             if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
                 raise RpcError(-32600, "Expected JSON-RPC request")
@@ -201,18 +233,46 @@ class Connection:
             await self.writer.wait_closed()
 
 
-async def serve(socket_path: Path, mode: str) -> None:
+async def deliver_inbox(inbox: Path, peers: set[Connection]) -> None:
+    """Deliver each envelope appended to the inbox from now on, once somebody is receiving."""
+    inbox.touch()
+    with inbox.open("rb") as lines:
+        lines.seek(0, os.SEEK_END)
+        while True:
+            line = lines.readline()
+            if not line.endswith(b"\n"):
+                lines.seek(-len(line), os.SEEK_CUR)
+                await asyncio.sleep(0.05)
+                continue
+            while not any(peer.subscriptions for peer in peers):
+                await asyncio.sleep(0.05)
+            event = {"account": SELF, "envelope": json.loads(line)}
+            for peer in tuple(peers):
+                for subscription in tuple(peer.subscriptions):
+                    with suppress(ConnectionError):
+                        await peer.receive(subscription, event)
+
+
+async def serve(socket_path: Path, mode: str, phone: Path | None = None) -> None:
     clients: set[asyncio.Task[None]] = set()
     peers: set[Connection] = set()
     timestamps = count(START + 1000)
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        connection = Connection(writer, mode, peers, timestamps)
+        outbox = None if phone is None else phone / "outbox.jsonl"
+        connection = Connection(writer, mode, peers, timestamps, outbox)
         peers.add(connection)
         try:
-            while line := await reader.readline():
+            while True:
+                try:
+                    line = await reader.readline()
+                except ValueError:
+                    connection.record("a line over the length limit")
+                    return
+                if not line:
+                    return
                 await connection.handle(line)
-        except (ConnectionError, ValueError):
+        except ConnectionError:
             return
         finally:
             peers.discard(connection)
@@ -237,6 +297,10 @@ async def serve(socket_path: Path, mode: str) -> None:
         bound = socket_path.lstat()
         try:
             server = await asyncio.start_unix_server(connect, sock=listener)
+            if phone is not None:
+                inbox = asyncio.create_task(deliver_inbox(phone / "inbox.jsonl", peers))
+                clients.add(inbox)
+                inbox.add_done_callback(clients.discard)
             try:
                 await shutdown.wait()
             finally:
@@ -259,6 +323,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--mode", choices=("replay", "silent", "unauthorized", "link-loss"), default="replay"
     )
+    parser.add_argument("--phone", type=Path, help="directory of the simulated phone's files")
     args = parser.parse_args()
     with suppress(KeyboardInterrupt):
-        asyncio.run(serve(args.socket, args.mode))
+        asyncio.run(serve(args.socket, args.mode, args.phone))

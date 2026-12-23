@@ -19,8 +19,13 @@ stateDiagram-v2
 ```
 
 - `resolution` on `done`: `user`, `auto`, `withdrawn`, `aged_out` (an `fyi` after 7 days).
-- `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections.
+- `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections, as does `done` by the user. A correction
+  counts only while the item shows that decision, so `undo` and `reopen` take it out of later prompts.
 - The pipeline never dismisses, never reopens a `done` or `dismissed` item, and never snoozes.
+  It never closes an item on evidence sent before the owner last reopened it. That holds for every
+  message it cites, so adding a new one does not renew an old reply.
+- Pipeline events that keep the status: `merge_sources`, `refresh` (an edited source replaced the
+  text), `maybe_done` and `maybe_withdrawn` (both set the `maybe_done` flag).
 - `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.
 - The worker ages out an open `fyi` 7 days after it was created or last changed, so an undone or
   woken one gets another 7 days. It leaves a snoozed `fyi` alone until it wakes.
@@ -54,15 +59,18 @@ stateDiagram-v2
   was erased no longer blocks approval of matching text. Approval checks the candidate
   revision the owner saw and the exact revisions of its linked messages. The transaction holds
   the conversation row through this check and the write. Ingest mutations take the same row
-  exclusively, including remote erasures and edits. Purges use the same ordering, and any future
-  retention writer must too, before changing the source rows.
+  exclusively, including remote erasures, edits, retention and purges.
 - A pending candidate older than 30 days cannot be approved or edited. Candidates created before
   source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
 - The vault service rechecks consent and sources before each `upsert` and holds it as pending while
   either check fails. A `retract` always runs and wins over an `upsert` of the same note.
-- Retention ageing out a body does **not** retract: the sender did not ask for that.
-- `rejected` text is kept 30 days so it is not proposed again.
+- Retention ageing out a body does **not** retract: the sender did not ask for that. The candidate can
+  still be decided, a rejection still blocks matching text, and the note stays. If the sender deletes
+  the message later, the candidate and note are retracted as usual.
+- `rejected` text is kept 30 days so it is not proposed again. The writer that commits leased
+  extraction work also refuses other wording of the same kind from the same unchanged messages, with
+  no time limit, because that check needs only message revisions.
 - Manual notes (`note <text>`, web) skip the candidate machine.
 
 ### Knowledge dispatch and consent

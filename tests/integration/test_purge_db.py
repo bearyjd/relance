@@ -34,11 +34,17 @@ from sqlalchemy.engine import make_url
 from relance.db.fields import Field, FieldProtector, InvalidProtectedField
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
+from relance.extraction.dispatch import simulated
+from relance.extraction.leases import Leases
+from relance.extraction.materialize import ProposalWriter, Written
 from relance.extraction.queue import ExtractionQueue, IngestEvent
 from relance.extraction.reader import IngestReader, IngestReadError
 from relance.ingest.app import create_app as ingest_app
 from relance.ingest.identity import ContactBook
+from relance.ingest.matrix_events import Edit, Message, Redaction
+from relance.ingest.matrix_store import MatrixStore, author_value
 from relance.ingest.store import IngestStore
+from relance.ingest.versions import StaleSources
 from relance.ingest.whatsapp_export import Export, parse_export
 from relance.ingest.whatsapp_import import import_export
 from relance.knowledge.vault import VaultSink
@@ -55,6 +61,8 @@ HOST = "relance.example.test"
 ROLES = ("web", "worker", "vault")
 CANARY = "zebracanary"
 START = 1_760_000_000_000
+MATRIX_OWNER, MATRIX_BOT = "@owner:example.test", "@whatsappbot:example.test"
+MATRIX_DANA = "@whatsapp_12025550101:example.test"
 TOKEN = "synthetic-purge-token"  # noqa: S105 - fixture value
 
 # Columns that cannot hold anything about a person. Everything else must be seeded.
@@ -70,6 +78,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     "relay.outbound": "message types and times",
     "public.alembic_version": "the schema version",
     "core.extraction_cursor": "counters",
+    "ingest.bridge_cursor": "a position in the homeserver's stream, for all rooms together",
     "ingest.identities": {"channel", "kind"},
     "ingest.conversations": {"channel", "type"},
     "ingest.messages": {"channel", "kind", "erased_reason"},
@@ -90,6 +99,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     # Numbers behind `done 12`. Checked by value in the tests.
     "relay.outbound_refs": {"ref_type", "version"},
     "relay.highlights": {"kind", "key"},
+    "relay.drafts": {"scope_xid", "version"},
 }
 
 
@@ -325,7 +335,33 @@ class World:
                 connection.execute(
                     "INSERT INTO crm.item_dependencies VALUES (%s, %s)", (made["item"], message)
                 )
+        self.cover(made, sources)
         return made
+
+    def cover(self, made: dict[str, Any], messages: list[UUID]) -> None:
+        """Record a pass over these messages, which may have added nothing to either."""
+        for table, owner in (
+            ("crm.item_extracted_sources", "item"),
+            ("knowledge.candidate_extracted_sources", "candidate"),
+        ):
+            for message in messages:
+                self.rows(f"INSERT INTO {table} VALUES (%s, %s)", made[owner], message)  # noqa: S608
+
+    def bridged(
+        self, room: str, kind: Any, title: str, *events: Message | Edit | Redaction, **names: str
+    ) -> UUID:
+        """Enable a bridged room if it is new, and store what the bridge reads from it."""
+        with psycopg.connect(self.admin, row_factory=dict_row) as connection:
+            scope = self.ingest.enable_bridged(
+                room, kind, title, knowledge=True, transaction=connection
+            )
+        self.follow(room, *events, **names)
+        return scope
+
+    def follow(self, room: str, *events: Message | Edit | Redaction, **names: str) -> None:
+        MatrixStore(self.admin, self.protector, OWNER, {MATRIX_OWNER}, {MATRIX_BOT}).apply(
+            room, events, {f"@whatsapp_{key}:example.test": name for key, name in names.items()}
+        )
 
     def approve(self, scope: UUID, made: dict[str, Any]) -> UUID:
         status, note, code, _ = self.rows(
@@ -432,6 +468,21 @@ class World:
                     (contact, scope, words, words),
                 ).fetchone() == (True,)
         ContactBook(self.admin).merge(self.imported_contact, self.dana_contact)
+        # A bridged room is named by an ID that says nothing about who is in it.
+        room, stamp = f"!{CANARY}:example.test", time.time_ns() // 1_000_000 + 60_000
+        self.room = self.bridged(
+            room,
+            "direct",
+            f"Bridged {CANARY}",
+            Message(f"${CANARY}1", MATRIX_DANA, stamp, "text", f"Bridged {CANARY}"),
+            Message(f"${CANARY}2", MATRIX_OWNER, stamp + 1, "text", f"Bridged answer {CANARY}"),
+            Edit(f"${CANARY}3", MATRIX_DANA, stamp + 2, f"${CANARY}1", "text", f"New {CANARY}"),
+            Redaction(f"${CANARY}4"),
+            **{"12025550101": f"Dana {CANARY}"},
+        )
+        digest = author_value(self.protector, MATRIX_DANA)
+        self.bridge_identity, bridge_contact = self.identity(digest)
+        ContactBook(self.admin).merge(bridge_contact, self.dana_contact)
 
         self.gone = [
             self.derive(self.direct, [first, mine], CANARY, identity=self.dana_identity),
@@ -445,6 +496,8 @@ class World:
             self.derive(self.team, [plain], "Robin asked something", identity=self.robin_identity),
             self.derive(self.team, [reply], "Robin replied", identity=self.robin_identity),
         ]
+        # A later pass over her message added nothing to what Robin asked.
+        self.cover(self.kept[0], [shared])
         # Feedback from before sources were recorded names its messages only in a list.
         self.rows(
             "DELETE FROM crm.correction_sources WHERE correction_id = %s",
@@ -454,6 +507,19 @@ class World:
             "UPDATE crm.corrections SET identity_id = NULL, item_id = NULL WHERE id = %s",
             self.gone[1]["correction"],
         )
+        for made, scope, reply_text in (
+            (self.gone[0], self.direct, f"Draft {CANARY}"),
+            (self.gone[1], self.team, f"Group draft {CANARY}"),
+            (self.kept[0], self.team, "A draft for Robin"),
+        ):
+            self.rows(
+                "INSERT INTO relay.drafts (item_id, item_ref, conversation_id, scope_xid, "
+                "version, expires_at, done, body) VALUES (%s, %s, %s, '1', 'v', now(), true, %s)",
+                made["item"],
+                made["item_ref"],
+                scope,
+                reply_text,
+            )
         for made in (*self.gone, *self.kept):
             self.announce(made)
         self.rows("INSERT INTO relay.highlights VALUES ('digest', '2026-02-03', NULL, now())")
@@ -468,11 +534,15 @@ class World:
         self.traces |= {
             self.dana,
             "+12025550101",
+            digest,
             *map(
                 str,
                 (
                     self.direct,
                     self.whatsapp,
+                    self.room,
+                    self.bridge_identity,
+                    bridge_contact,
                     self.dana_identity,
                     self.imported,
                     self.dana_contact,
@@ -491,7 +561,11 @@ class World:
         self.traces |= {
             str(row)
             for (row,) in self.rows(
-                "SELECT id FROM ingest.attachments UNION SELECT id FROM ingest.import_runs"
+                "SELECT id FROM ingest.attachments UNION SELECT id FROM ingest.import_runs "
+                "UNION SELECT id FROM ingest.messages WHERE conversation_id = %s "
+                "UNION SELECT id FROM relay.drafts WHERE body LIKE %s",
+                self.room,
+                f"%{CANARY}%",
             )
         }
         self.traces |= {
@@ -516,7 +590,9 @@ class World:
             reader = IngestReader(
                 "http://ingest", "wrong" if broken else TOKEN, transport=transport
             )
-            job = build_jobs(self.urls["worker"], reader, crm=False, knowledge=False)[0]
+            job = build_jobs(self.urls["worker"], reader, crm=False, knowledge=False, keep_days=90)[
+                0
+            ]
             try:
                 while await job.run(datetime.now(UTC)) >= job.batch:
                     pass
@@ -685,10 +761,16 @@ def test_purging_a_contact_leaves_no_trace_and_spares_everyone_else(world: World
     )
     # Robin's reply stays without its quote, and what came from it can still be approved.
     assert world.rows(
-        "SELECT quote_author_key, quote_ts_ms, body_enc IS NOT NULL FROM ingest.messages "
-        "WHERE id = %s",
+        "SELECT quote_author_key, quote_ts_ms, quote_lost, body_enc IS NOT NULL "
+        "FROM ingest.messages WHERE id = %s",
         world.reply,
-    ) == [(None, None, True)]
+    ) == [(None, None, True, True)]
+    # Her message left the records of Robin's item and candidate, and only hers did.
+    for table in ("crm.item_extracted_sources", "knowledge.candidate_extracted_sources"):
+        assert sorted(world.rows(f"SELECT message_id FROM {table}")) == sorted(  # noqa: S608
+            [(world.plain,), (world.reply,)]
+        )
+    assert world.rows("SELECT body FROM relay.drafts") == [("A draft for Robin",)]
     world.approve(world.team, world.kept[1])
     assert sorted(path.name.rsplit("-", 5)[0] for path in world.root.rglob("*.md")) == [
         "robin-asked-something",
@@ -741,7 +823,7 @@ def test_purging_a_conversation_leaves_no_trace_of_it(world: World) -> None:
     assert world.identity(world.dana) == (world.dana_identity, world.dana_contact)
 
     # With the group and WhatsApp gone as well, nothing of her is left, and Robin still is.
-    for scope in (world.team, world.whatsapp):
+    for scope in (world.team, world.whatsapp, world.room):
         assert world.purge("conversation", scope) == 303
     world.finish()
     world.traces = {
@@ -751,7 +833,9 @@ def test_purging_a_conversation_leaves_no_trace_of_it(world: World) -> None:
         str(world.dana_contact),
         str(world.imported),
         str(world.imported_contact),
+        str(world.bridge_identity),
         str(world.team),
+        str(world.room),
     }
     world.traces |= {str(world.whatsapp), "+12025550101", lee, "Lee Reactor"}
     # The message in Robin's own chat only mentions a name, which reading R4 allows.
@@ -780,7 +864,7 @@ def test_an_interrupted_purge_completes_after_a_restart(world: World) -> None:
         "SELECT count(*) FROM ingest.messages WHERE author_identity_id = %s", world.dana_identity
     ) + world.value(
         "SELECT count(*) FROM ingest.messages WHERE conversation_id = ANY(%s)",
-        [world.direct, world.whatsapp],
+        [world.direct, world.whatsapp, world.room],
     )
     assert remaining > 0
     before = {name: text(rows) for name, rows in world.tables().items()}
@@ -961,9 +1045,9 @@ def test_a_busy_database_refuses_the_request_and_records_nothing(world: World) -
 
 def test_the_owner_sees_the_scope_and_must_confirm_exactly_that(world: World) -> None:
     page = world.page("contact", world.dana_contact)
-    for shown in (f"Dana {CANARY}", f"WhatsApp {CANARY}", "Example team"):
+    for shown in (f"Dana {CANARY}", f"WhatsApp {CANARY}", f"Bridged {CANARY}", "Example team"):
         assert shown in page
-    assert "4 messages" in page and "4 items" in page
+    assert "6 messages" in page and "4 items" in page
     assert f'[WA] <bdi class="name">WhatsApp {CANARY}</bdi>' in page
     assert '[WA] <bdi class="name">Example team' not in page
     # Robin wrote her name in his own chat. It has no link to her, so the page lists it (R4).
@@ -1175,7 +1259,7 @@ def test_everyone_can_be_purged_from_the_web_pages(
     noted = world.value(
         "INSERT INTO ingest.contacts (display_name) VALUES ('Noted Example') RETURNING id"
     )
-    for scope in (world.direct, world.team, world.whatsapp):
+    for scope in (world.direct, world.team, world.whatsapp, world.room):
         assert world.ingest.disable(scope)
     assert world.client.get(f"/contacts/{world.dana_contact}").status_code == 404
     for start in ("/settings", "/contacts"):
@@ -1262,6 +1346,155 @@ def test_a_direct_whatsapp_chat_with_other_people_keeps_their_messages(world: Wo
         )
         == 1
     )
+
+
+QUINN = "@whatsapp_quinn:example.test"
+ROOM, GROUP = "!direct:example.test", "!group:example.test"
+
+
+@pytest.mark.parametrize("traces", ["message", "reaction"])
+def test_a_bridged_one_to_one_room_goes_whole_with_its_contact(world: World, traces: str) -> None:
+    """The room's ID does not name her, and the owner wrote there too."""
+    stamp = time.time_ns() // 1_000_000 + 60_000
+    everyone = {"quinn": "Quinn Secretname", "robin": "Robin Bridged"}
+    hers = Message("$q1", QUINN, stamp, "text", "Hello from Quinn")
+    mine = Message("$q2", MATRIX_OWNER, stamp + 1, "text", "My words to Quinn", reply_to="$q1")
+    group = world.bridged(
+        GROUP,
+        "group",
+        "Bridged group",
+        Message("$g1", QUINN, stamp, "text", "Quinn in the group"),
+        Message("$g2", "@whatsapp_robin:example.test", stamp + 1, "text", "R", reply_to="$g1"),
+        Message("$g3", MATRIX_OWNER, stamp + 2, "text", "Mine stays here"),
+        Redaction("$unknown"),
+        **everyone,
+    )
+    room = world.bridged(
+        ROOM,
+        "direct",
+        "Quinn Secretname",
+        *([hers, mine] if traces == "message" else [mine]),
+        **everyone,
+    )
+    identity, contact = world.identity(author_value(world.protector, QUINN))
+    answer = world.value(
+        "SELECT id FROM ingest.messages WHERE conversation_id = %s AND from_me", room
+    )
+    if traces == "reaction":
+        world.rows(
+            "INSERT INTO ingest.reactions (message_id, author_key, emoji, reacted_at) "
+            "VALUES (%s, %s, 'x', now())",
+            answer,
+            str(identity),
+        )
+    # Made from the owner's words alone, so only the conversation ties it to her.
+    made = world.derive(room, [answer], "Told Quinn")
+    world.approve(room, made)
+    world.deliver()
+
+    page = world.page("contact", contact)
+    whole = page.split("Whole conversations")[1].split("</ul>")[0]
+    assert "Quinn Secretname" in whole and "Bridged group" not in whole
+    assert world.purge("contact", contact) == 303
+    # The room is closed at once. Its bridge can still deliver, and nothing of that is kept.
+    world.follow(ROOM, Message("$q3", QUINN, stamp + 5, "text", "Later"), Redaction("$q1"))
+    world.finish()
+    world.traces = {
+        "Secretname",
+        "Told Quinn",
+        "told-quinn",
+        author_value(world.protector, QUINN),
+        ROOM,
+        *map(str, (room, identity, contact, answer, made["item"], made["candidate"])),
+        *(f"$q{number}" for number in (1, 2, 3)),
+        "$g1",
+    }
+    assert world.left() == []
+    assert world.rows(
+        "SELECT entry.event_id, message.quote_lost FROM ingest.bridge_events entry "
+        "LEFT JOIN ingest.messages message ON message.id = entry.message_id "
+        "WHERE entry.conversation_id = %s ORDER BY entry.event_id",
+        group,
+    ) == [("$g2", True), ("$g3", False), ("$unknown", None)]
+    # The group goes on. She is someone new there, and an edit of a purged message is ignored.
+    world.follow(
+        GROUP,
+        Edit("$g4", QUINN, stamp + 6, "$g1", "text", "Edited"),
+        Message("$g5", QUINN, stamp + 7, "text", "Again"),
+        quinn="Quinn Again",
+    )
+    assert (
+        world.value("SELECT count(*) FROM ingest.messages WHERE conversation_id = %s", group) == 3
+    )
+    assert world.identity(author_value(world.protector, QUINN))[0] != identity
+
+
+def test_a_bridged_direct_room_with_other_people_keeps_their_messages(world: World) -> None:
+    stamp = time.time_ns() // 1_000_000 + 60_000
+    room = world.bridged(
+        ROOM,
+        "direct",
+        "Shared room",
+        Message("$q1", QUINN, stamp, "text", "From Quinn"),
+        Message("$q2", "@whatsapp_robin:example.test", stamp + 1, "text", "From Robin"),
+        quinn="Quinn Example",
+        robin="Robin Bridged",
+    )
+    contact = world.identity(author_value(world.protector, QUINN))[1]
+    assert re.search(r"Shared room</bdi>: 1 message", world.page("contact", contact))
+    assert world.purge("contact", contact) == 303
+    world.finish()
+    assert world.rows(
+        "SELECT chat.enabled, contact.display_name FROM ingest.messages message "
+        "JOIN ingest.conversations chat ON chat.id = message.conversation_id "
+        "JOIN ingest.identities identity ON identity.id = message.author_identity_id "
+        "JOIN ingest.contacts contact ON contact.id = identity.contact_id "
+        "WHERE chat.id = %s",
+        room,
+    ) == [(True, "Robin Bridged")]
+
+
+@pytest.mark.parametrize("stepped", [False, True])
+def test_a_running_extraction_leaves_nothing_of_a_purged_contact(
+    world: World, stepped: bool
+) -> None:
+    """The model saw her message as context for Robin's. Its answer comes after the request."""
+    world.rows("DELETE FROM core.extraction_pending")
+    world.sent = time.time_ns() // 1_000_000
+    world.say(world.dana, f"Could you send the {CANARY} survey?")
+    world.collect()
+    world.rows("DELETE FROM core.extraction_pending")
+    world.say(world.robin, "Could you send the cardboard survey?", mentions=[{"uuid": str(OWNER)}])
+    world.collect()
+    world.rows("UPDATE core.extraction_pending SET last_activity_at = now() - interval '1 hour'")
+    made: list[Written] = []
+
+    async def run() -> None:
+        transport = httpx2.ASGITransport(app=ingest_app(world.ingest, TOKEN))
+        reader = IngestReader("http://ingest", TOKEN, transport=transport)
+        extractor = simulated(world.admin, reader, world.protector, crm=True, knowledge=True)
+        leases, writer = Leases(world.admin), ProposalWriter(world.admin)
+        lease = leases.claim(world.team)
+        assert lease is not None and len(lease.jobs) == 1
+        read = await extractor._read(lease)
+        await reader.aclose()
+        assert read is not None
+        window, output = read
+        assert CANARY in json.dumps(window.prompt)
+        assert output.items
+        assert world.purge("contact", world.dana_contact) == 303
+        if stepped:
+            while world.step(100):
+                pass
+            with pytest.raises(StaleSources):
+                writer.commit(lease, window, output.model_dump())
+        else:
+            made.append(writer.commit(lease, window, output.model_dump()))
+
+    asyncio.run(run())
+    assert stepped or made[0].items == 1
+    world.finish()
+    assert world.left() == []
 
 
 def test_the_labelled_set_loses_its_copies(world: World, tmp_path: Path) -> None:

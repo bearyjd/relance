@@ -1,5 +1,6 @@
 """Application-layer protection for message bodies, filenames and corrections."""
 
+import hmac
 import os
 import stat
 from pathlib import Path
@@ -34,6 +35,8 @@ class FieldProtector:
         if len(key) != 32:
             raise ValueError("The field key must be exactly 32 bytes")
         self._aead = AESGCM(key)
+        # A separate key, so a digest says nothing about the encryption key.
+        self._digest_key = hmac.digest(key, b"relance:digest-key:v1", "sha256")
 
     @classmethod
     def from_file(cls, path: Path) -> "FieldProtector":
@@ -54,6 +57,11 @@ class FieldProtector:
     @staticmethod
     def _context(field: Field, row_id: UUID) -> bytes:
         return b"relance:field:v1:" + field.encode("ascii") + b":" + row_id.bytes
+
+    def digest(self, context: Literal["bridge_user"], value: str) -> str:
+        """A keyed digest, for a value that is looked up but must not be guessable from a dump."""
+        message = b"relance:digest:v1:" + context.encode("ascii") + b":" + value.encode("utf-8")
+        return hmac.digest(self._digest_key, message, "sha256").hex()
 
     def protect(self, field: Field, row_id: UUID, value: str) -> bytes:
         try:

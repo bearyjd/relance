@@ -129,6 +129,25 @@ def test_the_cap_counts_a_local_day_of_the_right_length() -> None:
         "evil\u3002com",
         "\U0001f600.com",
         "evil.xn--p1ai",
+        # Top-level domains written with combining marks.
+        "evil.\u092d\u093e\u0930\u0924",
+        "evil.\u0915\u0949\u092e",
+        "evil.\u09ad\u09be\u09b0\u09a4",
+        "evil.\u0b87\u0ba8\u0bcd\u0ba4\u0bbf\u0baf\u0bbe",
+        "evil.\u0c2d\u0c3e\u0c30\u0c24\u0c4d",
+        "evil.\u0dbd\u0d82\u0d9a\u0dcf",
+        "\u0909\u0926\u093e\u0939\u0930\u0923.\u092d\u093e\u0930\u0924/a",
+        "evil.txt\u093ecom",
+        # Characters that are drawn as nothing but are not format characters.
+        "evil.c\u034fom",
+        "evil.c\ufe0fom",
+        "evil.\ufe0fcom",
+        "evil.c\u180bom",
+        "evil.c\u2065om",
+        "evil.c\U000e0100om",
+        "https:\ufe0f//evil",
+        "ww\u3164w.evil",
+        "192.0.\u034f2.1",
     ],
 )
 def test_links_from_messages_are_removed(text: str) -> None:
@@ -141,6 +160,10 @@ def test_ordinary_text_survives_on_one_line() -> None:
     )
     assert plain(" one\r\n2. two\u2028\u202ethree\x00four ", 160) == "one 2. two three four"
     assert plain("a" * 20, 10) == "a" * 9 + "…"
+    assert (
+        plain("\u0915\u0940 5.30 \u092c\u091c\u0947", 160) == "\u0915\u0940 5.30 \u092c\u091c\u0947"
+    )
+    assert plain("a\u034fb\u3164c\ufe0fd\U000e0100e", 160) == "abcde"
 
 
 def test_the_digest_lists_what_is_due_today_then_the_oldest() -> None:

@@ -1,11 +1,15 @@
-"""Claim body-free extraction jobs and persist retries or releases."""
+"""Claim body-free extraction jobs and persist retries, releases or acknowledgements."""
 
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
+
+from relance.db.limits import LIMITS
 
 from .schedule import MAX_BATCH, eligible_at, retry_at
 
@@ -27,14 +31,16 @@ class Lease:
     expires_at: datetime
 
 
+class LostLease(RuntimeError):
+    """The leased work was changed, reclaimed, expired or lost its conversation consent."""
+
+
 class Leases:
     def __init__(self, url: str) -> None:
         self._url = url
 
     def _connect(self) -> Connection:
-        connection = psycopg.connect(
-            self._url, row_factory=dict_row, connect_timeout=3, options="-c statement_timeout=5000"
-        )
+        connection = psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
         return connection
 
@@ -59,11 +65,39 @@ class Leases:
         ).fetchone()
         return str(row["version"]) if row is not None else None
 
-    def claim(self, conversation: UUID, *, priority: bool = False) -> Lease | None:
+    @staticmethod
+    def _takes_notes(connection: Connection, conversation: UUID) -> bool:
+        row = connection.execute(
+            "SELECT 1 FROM ingest.conversations WHERE id = %s AND knowledge_enabled",
+            (conversation,),
+        ).fetchone()
+        return row is not None
+
+    def ready(self) -> list[UUID]:
+        """List conversations with work past its retry delay, the longest waiting first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT conversation_id FROM core.extraction_pending "
+                "WHERE ready_at <= clock_timestamp() "
+                "GROUP BY conversation_id ORDER BY min(event_seq)"
+            ).fetchall()
+        return [row["conversation_id"] for row in rows]
+
+    def claim(
+        self,
+        conversation: UUID,
+        *,
+        priority: bool = False,
+        crm: bool = True,
+        knowledge: bool = True,
+    ) -> Lease | None:
+        """Lease ready work, unless no active consumer would use what this conversation holds."""
         with self._connect() as connection:
             now = self._locked_time(connection)
             permission = self._permission(connection, conversation)
-            if permission is None:
+            if permission is None or not (
+                crm or (knowledge and self._takes_notes(connection, conversation))
+            ):
                 return None
             active = connection.execute(
                 "SELECT 1 FROM core.extraction_pending WHERE conversation_id = %s "
@@ -104,6 +138,21 @@ class Leases:
             )
             return Lease(lease_id, conversation, jobs, deadline)
 
+    def narrow(self, lease: Lease, count: int) -> Lease:
+        """Keep the first jobs of a lease and return the others, which stay ready to claim."""
+        if not 0 < count < len(lease.jobs):
+            raise ValueError("A narrowed lease keeps some of its jobs and returns the others")
+        kept = replace(lease, jobs=lease.jobs[:count])
+        with self._connect() as connection:
+            self._locked_time(connection)
+            connection.execute(
+                "UPDATE core.extraction_pending SET lease_id = NULL, lease_until = NULL, "
+                "lease_scope_xid = NULL "
+                "WHERE lease_id = %s AND conversation_id = %s AND NOT message_id = ANY(%s)",
+                (lease.id, lease.conversation, [job.message_id for job in kept.jobs]),
+            )
+        return kept
+
     def release(self, lease: Lease) -> bool:
         """Release a lease without acknowledging or removing any extraction work."""
         with self._connect() as connection:
@@ -140,6 +189,31 @@ class Leases:
                 ),
             )
             return True
+
+    @contextmanager
+    def settle(self, lease: Lease) -> Iterator[tuple[Connection, DictRow]]:
+        """Write derivatives and acknowledge their leased work in one transaction.
+
+        The cursor lock orders this against the redaction consumer and other writers. The
+        conversation lock orders it against ingest mutations and consent changes. Leaving the
+        block removes the leased jobs. An exception rolls back everything and keeps them.
+        """
+        with self._connect() as connection:
+            self._locked_time(connection)
+            scope = connection.execute(
+                "SELECT xmin::text AS version, channel, knowledge_enabled, knowledge_generation "
+                "FROM ingest.conversations WHERE id = %s AND enabled FOR UPDATE",
+                (lease.conversation,),
+            ).fetchone()
+            if scope is None or not self._current_rows(connection, lease, str(scope["version"])):
+                raise LostLease("The extraction lease is no longer current")
+            yield connection, scope
+            finished = connection.execute(
+                "DELETE FROM core.extraction_pending WHERE lease_id = %s AND conversation_id = %s",
+                (lease.id, lease.conversation),
+            )
+            if finished.rowcount != len(lease.jobs):
+                raise LostLease("The leased work changed before its acknowledgement")
 
     @staticmethod
     def _current_rows(connection: Connection, lease: Lease, permission: str) -> list[DictRow]:

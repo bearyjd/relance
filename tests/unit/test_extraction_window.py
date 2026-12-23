@@ -1,9 +1,11 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 
+from relance.extraction.examples import CorrectionExample, ScopedExample
 from relance.extraction.reader import ConversationPolicy, Message, Snapshot
 from relance.extraction.window import (
     OpenReference,
@@ -11,6 +13,7 @@ from relance.extraction.window import (
     UnavailableWindow,
     build_window,
 )
+from relance.ingest.versions import SourceRevision
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 CONVERSATION = uuid4()
@@ -58,7 +61,7 @@ def test_window_bounds_and_uses_only_request_local_aliases() -> None:
         [OpenReference(CONVERSATION, 200_010, "waiting_on_them", contact, "Synthetic item")],
         timezone="UTC",
     )
-    request = window.request
+    request = window.prompt
     assert len(request["context"]) == 20
     assert [row["mid"] for row in request["new"]] == ["m21", "m22"]
     assert request["new"][0]["quote"] == "m20"
@@ -79,7 +82,7 @@ def test_ambiguous_quotes_never_choose_a_source() -> None:
     other = message(2)
     fresh = message(3, uuid4(), quote_author_key="me", quote_ts_ms=2)
     window = build_window(snapshot([first, other, fresh]), {fresh.id}, [], timezone="UTC")
-    assert "quote" not in window.request["new"][0]
+    assert "quote" not in window.prompt["new"][0]
 
 
 def test_revoked_missing_and_duplicate_windows_fail_closed() -> None:
@@ -110,9 +113,9 @@ def test_window_removes_the_oldest_optional_context_to_fit() -> None:
     window = build_window(
         snapshot(rows, {rows[-1].id: rows[0].id}), {rows[-1].id}, [], timezone="UTC"
     )
-    assert len(window.request["context"]) < len(rows) - 1
-    assert window.request["new"][0]["text"] == rows[-1].text
-    assert "quote" not in window.request["new"][0]
+    assert len(window.prompt["context"]) < len(rows) - 1
+    assert window.prompt["new"][0]["text"] == rows[-1].text
+    assert "quote" not in window.prompt["new"][0]
     assert "m1" not in window.sources
 
 
@@ -130,8 +133,8 @@ def test_window_bounds_open_items_and_preserves_unknown_assignee() -> None:
     oversized = OpenReference(CONVERSATION, 2, "ask", None, "☀" * 30_000)
     result = build_window(snapshot([fresh]), {fresh.id}, [unknown, oversized], timezone="UTC")
     assert result.references == {1: 1}
-    assert result.request["open_items"][0]["who"] != "me"
-    assert result.request["open_items"][0]["who"] in result.request["participants"]
+    assert result.prompt["open_items"][0]["who"] != "me"
+    assert result.prompt["open_items"][0]["who"] in result.prompt["participants"]
 
 
 def test_window_rechecks_a_snapshot_quote_against_its_target() -> None:
@@ -140,4 +143,45 @@ def test_window_rechecks_a_snapshot_quote_against_its_target() -> None:
     result = build_window(
         snapshot([fresh, later], {fresh.id: later.id}), {fresh.id, later.id}, [], timezone="UTC"
     )
-    assert "quote" not in result.request["new"][0]
+    assert "quote" not in result.prompt["new"][0]
+
+
+def example(text: str, scope: UUID = CONVERSATION) -> ScopedExample:
+    return ScopedExample(
+        scope,
+        CorrectionExample(action="wrong", excerpt=text, previous="ask", corrected="not a task"),
+        (SourceRevision(uuid4(), None, None, None),),
+    )
+
+
+def test_examples_come_from_this_conversation_and_carry_their_sources() -> None:
+    fresh = message(1)
+    newest, oldest = example("Synthetic newest"), example("Synthetic oldest")
+    window = build_window(
+        snapshot([fresh]), {fresh.id}, [], timezone="UTC", examples=[newest, oldest]
+    )
+    assert window.prompt["examples"] == [
+        newest.example.model_dump(),
+        oldest.example.model_dump(),
+    ]
+    assert window.example_sources == {*newest.sources, *oldest.sources}
+    for unusable in ([example("Synthetic", uuid4())], [newest] * 7):
+        with pytest.raises(UnavailableWindow, match="Examples must belong"):
+            build_window(snapshot([fresh]), {fresh.id}, [], timezone="UTC", examples=unusable)
+
+
+def test_a_full_request_drops_the_oldest_examples_before_its_context() -> None:
+    context, fresh = message(1), message(2, text="x" * (127 * 1024))
+    newest, oldest = example("n" * 100), example("o" * 600)
+    newest, oldest = (
+        replace(row, expired=frozenset(source.id for source in row.sources))
+        for row in (newest, oldest)
+    )
+    window = build_window(
+        snapshot([context, fresh]), {fresh.id}, [], timezone="UTC", examples=[newest, oldest]
+    )
+    assert window.prompt["examples"] == [newest.example.model_dump()]
+    # Only the examples the model sees tie its output to their sources.
+    assert window.example_sources == set(newest.sources)
+    assert window.expired_sources == newest.expired
+    assert len(window.prompt["context"]) == 1

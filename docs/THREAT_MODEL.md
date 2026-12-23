@@ -12,9 +12,10 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Committed notes | vault directory | disk encryption | whatever syncs or opens the vault |
 | Claude token, Codex `auth.json` | `llm` container secret and volume | file permissions | host root, `llm` container. **Each can spend your subscription; treat as a password.** |
 | Body key, internal tokens | podman secrets | file permissions | host root |
-| Backups | backup directory | `age` encryption, 14 days | holder of the private key |
+| Backups (planned) | backup directory | `age` encryption, 14 days | holder of the private key |
 | Highlights | your phone's Signal | Signal | anyone who sees your lock screen |
 | Logs | journal | no bodies, names or numbers | host users with journal access |
+| Labelled message text, only if you use the labelling page | `data/eval/labelled.jsonl` in the checkout | **none from Relance: plain text**; file mode 0600, disk encryption, gitignored | the file's owner and host root; the web service while the page is on; whatever syncs or backs up the checkout |
 
 ## What leaves the box
 
@@ -37,23 +38,25 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T6 | Non-enabled conversation persisted | Filter before any write or log; no raw-envelope logging; signal-cli verbosity pinned off; request-body logging off | Ciphertext cache (DESIGN R2) |
 | T7 | Work content enters | Default-deny; enabling is explicit per conversation | A colleague writing in an enabled personal chat |
 | T8 | Wrong identity merge leaks notes | No automatic merges across ACI or channel; undoable | Your own mistake, until undone |
-| T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights already sent; vault copies stripped of their ID or synced elsewhere; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
+| T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights and drafts already sent; vault copies stripped of their ID or synced elsewhere; labelled segments while the labelling page is off; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
 | T10 | Web: stolen session, CSRF, XSS, DNS rebinding, IDOR | Single user, Argon2, CSRF tokens, autoescape, CSP, Host allowlist, loopback bind | Anyone on your tailnet can reach the login page |
 | T11 | Markdown or HTML injection into the vault (Obsidian plugins can execute code) | Active characters become numeric entities, blockquoting, no code fences or embeds from source text | A plugin that evaluates plain text |
-| T12 | SSRF through webhook or LLM base URL | Env-only, not editable in UI | Whoever edits `.env` |
+| T12 | SSRF through the LLM, Matrix or ntfy address | Env-only, not editable in UI | Whoever edits `.env` |
 | T13 | Real data committed to a public repo | gitleaks, no-real-data check, fixtures use reserved fictional ranges only (`+1 555-01xx`) | Free-text names; review |
 | T14 | Container escape or lateral movement | Rootless, non-root, read-only root, `cap_drop: all`, no published ports but the UI, split networks | Compose cannot pin egress to one host; use a host firewall |
 | T15 | Supply chain | Pinned image digests and lockfile, Dependabot, pip-audit, trivy | A malicious signal-cli release has your account |
 | T16 | Account restricted by Signal for unofficial client | Low volume, self-only sends | Unknown; no data found |
 | T18 | Injected text drives the vendor CLI to use a tool and read its own credential | Tools disabled, runtime check, isolated `llm` container, output schema | A CLI update that adds a tool we have not disabled, until the check catches it |
-| T19 | A workflows-only PR weakens CI | `guard.yml` runs from `main`; branch protection names the required checks | Workflow changes still need a human read |
-| T17 | The autonomous build agent weakens its own gates | `guard.yml` runs from the base branch and never executes PR code; CI must be green | On a private free repo nothing server-side stops a direct merge. An admin token can also remove protection. |
+| T19 | A workflows-only PR weakens CI | `ci/guard.py`, read from the base commit, reports every change to a workflow other than a moved pin; branch protection names the required checks | `guard.yml` itself is the pull request's copy, so a change to it can make `guard` pass. Workflow changes need a human read |
+| T17 | The autonomous build agent weakens its own gates | `guard` judges with `ci/guard.py` and `ci/no_real_data.py` from the base commit and never executes PR code (`guard.yml` itself runs as the pull request has it, see T19); CI must be green | Two high-severity gaps are open until #13 merges: a pull request can choose the environment its invariant tests run in, or have the smoke test check a stand-in service. On a private free repo nothing server-side stops a direct merge. An admin token can also remove protection. |
 
 ## Purge
 
+**Encrypted backups and the audit log are not built yet.** Until they are, a copy you make yourself is not encrypted, and deleting it is up to you.
+
 The web role records a purge and the worker removes the rows in committed steps, both through database functions ([design](DESIGN.md#purge)). The purge is complete only when the vault has removed its files. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. A new table fails the test until it is seeded or excused.
 
-Out of reach: Signal on your phone, signal-cli's own contact store, highlights already sent, and copies you made. Backups expire within 14 days. Deleted rows stay in PostgreSQL's files until vacuum and log recycling, protected by disk encryption alone. Notes sent with the `note` command name nobody by ID, so they stay.
+Out of reach: Signal on your phone, signal-cli's own contact store, highlights already sent, and copies you made. Backups, once they exist, expire within 14 days. Deleted rows stay in PostgreSQL's files until vacuum and log recycling, protected by disk encryption alone. Notes sent with the `note` command name nobody by ID, so they stay.
 
 ## Not defended
 

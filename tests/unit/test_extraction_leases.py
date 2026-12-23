@@ -4,7 +4,8 @@ from uuid import uuid4
 
 import pytest
 
-from relance.extraction.leases import Leases, Work
+from relance.db.limits import LIMITS
+from relance.extraction.leases import Lease, Leases, Work
 
 NOW = datetime(2026, 2, 3, tzinfo=UTC)
 
@@ -33,6 +34,25 @@ def test_claim_does_not_load_jobs_for_disabled_or_currently_leased_conversations
     connection.execute.side_effect = [*clock, response(row={"version": "41"}), response(row=(1,))]
     assert leases.claim(scope) is None
     assert connection.execute.call_count == 4
+
+
+@pytest.mark.parametrize("knowledge", [True, False])
+def test_work_that_no_active_consumer_would_use_is_not_leased(
+    monkeypatch: pytest.MonkeyPatch, knowledge: bool
+) -> None:
+    manager = MagicMock()
+    connection = manager.__enter__.return_value
+    monkeypatch.setattr(Leases, "_connect", lambda _: manager)
+    connection.execute.side_effect = [
+        response(row={"seq": 0}),
+        response(row={"stamp": NOW}),
+        response(row={"version": "41"}),
+        response(),
+    ]
+    assert Leases("unused").claim(uuid4(), crm=False, knowledge=knowledge) is None
+    statements = [call.args[0] for call in connection.execute.call_args_list]
+    assert len(statements) == (4 if knowledge else 3)
+    assert not any("extraction_pending" in statement for statement in statements)
 
 
 def test_lease_retries_only_current_generation_and_release_preserves_work(
@@ -77,3 +97,40 @@ def test_lease_retries_only_current_generation_and_release_preserves_work(
     connection.execute.side_effect = [*clock, released]
     assert leases.release(claimed)
     assert "DELETE" not in connection.execute.call_args.args[0]
+
+
+def test_narrowing_returns_the_later_jobs_and_keeps_the_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = MagicMock()
+    connection = manager.__enter__.return_value
+    monkeypatch.setattr(Leases, "_connect", lambda _: manager)
+    first, second = Work(uuid4(), 1), Work(uuid4(), 2)
+    lease = Lease(uuid4(), uuid4(), (first, second), NOW)
+    connection.execute.side_effect = [
+        response(row={"seq": 1}),
+        response(row={"stamp": NOW}),
+        response(),
+    ]
+    kept = Leases("unused").narrow(lease, 1)
+    assert (kept.id, kept.jobs, kept.expires_at) == (lease.id, (first,), NOW)
+    statement, values = connection.execute.call_args.args
+    assert values == (lease.id, lease.conversation, [first.message_id])
+    assert "DELETE" not in statement and "attempts" not in statement
+    for count in (0, 2):
+        with pytest.raises(ValueError, match="narrowed lease"):
+            Leases("unused").narrow(lease, count)
+
+
+def test_ready_conversations_are_listed_through_a_bounded_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = MagicMock()
+    scope = uuid4()
+    manager.__enter__.return_value.execute.return_value = response(
+        rows=[{"conversation_id": scope}]
+    )
+    connect = MagicMock(return_value=manager)
+    monkeypatch.setattr("relance.extraction.leases.psycopg.connect", connect)
+    assert Leases("unused").ready() == [scope]
+    assert LIMITS.items() <= connect.call_args.kwargs.items()

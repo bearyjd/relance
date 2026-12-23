@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **Phase 0, readings accepted; autonomous build not yet started.** Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model and backups. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
 
 ## Accepted readings of the brief
 
@@ -20,7 +20,7 @@ Taken literally, four statements in the brief cannot be met. The owner accepted 
 | Latest signal-cli is v0.14.11 (2026-12-07), roughly monthly | Pin it. | [releases](https://github.com/AsamK/signal-cli/releases) |
 | Releases older than 3 months may stop working; JVM builds need Java 25 | Dependabot updates the image pin; health check alerts on silence. | [README](https://github.com/AsamK/signal-cli#readme) |
 | Up to 5 linked devices per primary | Relance takes one slot. | [wiki](https://github.com/AsamK/signal-cli/wiki/Linking-other-devices-(Provisioning)) |
-| Linking: `startLink` returns a short-lived `sgnl://linkdevice` URI, `finishLink` waits for the phone | Runbook renders it as a QR code. | [JSON-RPC man page](https://github.com/AsamK/signal-cli/blob/master/man/signal-cli-jsonrpc.5.adoc) |
+| Linking: `startLink` returns a short-lived `sgnl://linkdevice` URI, `finishLink` waits for the phone | The runbook uses `signal-cli link` and a QR code made locally. | [JSON-RPC man page](https://github.com/AsamK/signal-cli/blob/master/man/signal-cli-jsonrpc.5.adoc) |
 | No pre-link history transfer documented in signal-cli | Assume Relance starts empty. | not found in signal-cli docs |
 | Linked device dropped after ~45 idle days; primary must connect every ~30 days | Keep the daemon running; alert on silence. | **Unverified**: secondary sources only, Signal's support page refused the fetch |
 | Signal's stance on unofficial clients; ban reports | No statement or reports found. Risk is **unknown, not zero**. | not found |
@@ -54,7 +54,7 @@ flowchart LR
 | `signal-cli` | account keys | be reached over TCP |
 | `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
 | `ingest` | allowlist, messages, identity | send |
-| `worker` | event collection, source redactions, scheduled transitions; later extraction and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
+| `worker` | event collection, source redactions, scheduled transitions, retention; extraction in the simulator only | reach signal-cli, the gateway or a provider; hold the field key, except in the simulator with extraction on |
 | `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
 | `vault` | the Markdown vault volume | reach the network beyond Postgres; read a note except to deliver it |
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
@@ -65,14 +65,14 @@ Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{f
 ### Gateway (invariant 1, enforced by shape)
 
 - It exposes `POST /self-message {text}`. There is **no recipient parameter anywhere**. It builds `send` with `noteToSelf: true` and nothing else addressable.
-- JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and `startLink`/`finishLink` from the runbook command only. Everything else raises.
+- JSON-RPC method allowlist: `subscribeReceive`, `unsubscribeReceive`, `send` (built internally), `listContacts`, `listGroups`, `listAccounts`, `version`, `sendSyncRequest` (your own devices), and nothing else. Everything else raises, `startLink` and `finishLink` included: you link with signal-cli itself.
 - Separate bearer tokens for the ingest stream, the self stream and `/self-message`.
 - `POST /ping` takes no input and uses the `/self-message` token. When the ping is enabled it publishes one fixed text to the owner's HTTPS ntfy topic, whose URL only the gateway holds.
 - A second guard rejects any outbound params carrying `recipient`, `groupId` or `username`.
 
 ### Delivery guarantee
 
-signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight. Restarts raise an ntfy alert so you know to glance at Signal.
+signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight. An ntfy alert on restart, so you know to glance at Signal, is planned and not built.
 
 ### Splitting consumers
 
@@ -90,16 +90,39 @@ rolls back as a whole, so a restart resumes from the database.
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
 | `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
+| `expire_bodies`: retention, below | 10 min | always |
+| `prune_drafts`: text of drafts that were not sent and no longer may be | 30 s | always |
+| `write_drafts`: the replies `draft N` asked for | 5 s | simulator with `compose.extraction.yaml` and `RELANCE_CRM_ENABLED` |
+| `extract`: one segment of each conversation with waiting work | 10 s, at once while there is work | simulator with `compose.extraction.yaml`, and at least one consumer on |
 
 Both settings accept `true` (the default) or `false`. Erasures reach items and knowledge even when
 their consumer is off.
 
-Extraction dispatch is disabled in every deployment mode, with no setting to enable it. Collected
-work stays in `core.extraction_pending`. The worker's `/healthz`, reachable only on the internal
-database network, reports the disabled dispatch, the pending count and each job's failures and last
+Extraction is off by default, and collected work then stays in `core.extraction_pending`. The overlay
+`compose.extraction.yaml` sets `RELANCE_EXTRACTION=simulator`, which runs the rule-based `FakeLLM`
+inside the worker. A live deployment with that setting refuses to start, and a worker without it
+never loads the code that runs a model. No setting reaches an outside provider. The `extract` job
+holds no lock while the model runs, so a provider that sends text elsewhere cannot be put behind it.
+
+- **Failures.** Any failure puts the segment back with a delay of 1 minute, doubling to 30, and the
+  other conversations carry on. If the window cannot be built, because a message is too long or the
+  batch is too large, the lease is halved until it can. The message at fault is then deferred alone.
+- **Full output.** One pass returns at most 10 items, 10 notes and 20 resolutions. If a list is full,
+  something may be missing, so nothing is stored and the lease is halved. A single message that
+  still fills a list is stored as it is, and the worker logs `extraction_output_at_limit`.
+- **Consumers.** One pass serves both. A consumer that is off does not see that pass's messages
+  again when it is turned back on. With both off, nothing is extracted and the work is kept. The
+  same holds for a conversation without knowledge while the CRM is off.
+- **Rights.** Only with the overlay does the worker's database role get the rights in
+  `EXTRACTION_GRANTS`, and migrating without it revokes them. Only then does the worker mount the
+  field key, which it needs to open the owner's corrections. Message text comes decrypted from ingest.
+
+The worker's `/healthz`, reachable only on the internal
+database network, reports whether dispatch is `disabled` or `simulated`, the pending count and each job's failures and last
 success. Its status is `degraded` while a job is failing, or when a job has had no success for its
-interval plus 5 minutes, which also covers one that hangs. The worker's database role cannot insert
-items, candidates or notes, and the process holds only its database password and the ingest read token.
+interval plus 5 minutes, which also covers one that hangs. Without the overlay the worker's database role cannot insert
+items or candidates, and the process holds only its database password and the ingest read token. It can
+never insert notes.
 
 ### Observability
 
@@ -144,12 +167,12 @@ A message is identified by (conversation, author, sent timestamp).
 | Text | Stored encrypted. |
 | Sent by you from phone or desktop | Arrives as `syncMessage.sentMessage`; stored `from_me` if the conversation is enabled. Drives resolution. |
 | Note to Self | Control channel only. Never stored as a message, never extracted. `note <text>` is the one way content enters. |
-| Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. |
+| Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. If the target was erased or never stored, only `messages.quote_lost` records that the reply quoted something. |
 | Link previews, contact cards | Discarded. A contact card is stored as `[contact card]`. |
 | Attachments | Never downloaded. Type, size and encrypted filename kept; the caption is the body. |
 | Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats. Transcription is out of scope, so asks inside voice notes are missed. |
 | Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. |
-| Edits | Body replaced, no history kept, segment re-extracted, derived items updated. |
+| Edits | Body replaced, no history kept, segment re-extracted, derived items updated when the new proposal names them. |
 | Remote and admin deletes | Body erased, derived summaries and knowledge text redacted, sinks retracted. A tombstone handles a delete arriving first. |
 | Disappearing | **Kept after the timer** (owner's choice) and treated like any other message: normal retention, extraction and knowledge. The timer length is recorded and shown as a badge. |
 | View-once | Dropped. |
@@ -167,7 +190,7 @@ A message is identified by (conversation, author, sent timestamp).
 
 Details, prompt, schema and metrics are in `EVAL.md`.
 
-- **When:** a conversation idle for 10 minutes, or 30 new messages. VIP or deadline-like text shortens the wait to 2 minutes.
+- **When:** a conversation idle for 10 minutes, or 30 new messages. VIP or deadline-like text is to shorten the wait to 2 minutes; the worker does not do that yet.
   The durable cursor advances only with its pending-work and redaction transaction. Its input is the
   ingest feed, where a transaction lock serializes sequence assignment through commit. The initial
   cursor replays all visible events since zero. A restored deployment must preserve the matching
@@ -187,15 +210,16 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   lease. Claimed source sequences describe the consumed feed. Any future dispatch decision must
   verify current ingest authorization and revisions independently of that watermark. A source change invalidates the
   entire batch lease. Releases and transient-failure retries leave the pending work intact.
-  A writer can acknowledge work only once it verifies the full input provenance and can commit
-  its derivatives and acknowledgement together. This deployment has no acknowledgement path yet.
+  `ProposalWriter` is the only acknowledgement path. One transaction locks the cursor and then the
+  conversation, checks the lease, the consent generation, every source revision and that prompted items are still open, writes the
+  derivatives and removes the leased work. Any failure keeps the work and writes nothing.
 - **Window:** the new messages, up to 20 earlier ones from the last 72 h, and that conversation's open items.
   Ingest reads the enabled policy and bounded records in one PostgreSQL snapshot. Quotes use unique
   earlier targets present in the same window. Local aliases and raw evidence versions stay scoped to that window.
   Deploy the ingest window route before consumers. An older server's route-level 404 is a read failure.
-- **Persistence boundary:** the window only prepares a request. Before enabling any result writer, bind
-  results to the source versions and enabled policy inside the commit boundary with ingest mutation and
-  erasure processing. A second HTTP read followed by an independent write can still race a source change.
+- **Persistence boundary:** the window only prepares a request. The writer binds results to the
+  source versions and enabled policy while it holds the conversation row that ingest mutations and
+  erasures lock. A second HTTP read followed by an independent write could still race a source change.
   Model dispatch needs the same explicit ordering against allowlist changes and source deletion. A prepared
   snapshot is never an authorization to dispatch.
 - **Size limits:** serialized requests drop optional context before failing oversized new batches.
@@ -206,10 +230,14 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   use every trusted message shown in a request, even when the model omits it from the citations.
   Add those dependencies in the same transaction as the derivative. Preserve them when adding
   evidence to a derivative. The redaction consumer checks both relations and clears the scoped
-  derivative when any linked source is erased.
-- **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per segment.
-- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done.
-- **Dedupe:** merge into an open item of the same kind with overlapping sources or a model-proposed `same_as`. Dismissed items are not recreated from the same sources.
+  derivative when any linked source is erased. An open item's summary in the prompt brings that
+  item's own sources and dependencies with it.
+- **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per pass.
+- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done. Every cited message must also be no older than the latest send or edit of the item's sources and newer than your last reopening. If only some are, it sets "maybe done". If it quotes a message, that must be a source of this item and of no other open item the evidence could settle; a quote of anything else points elsewhere, including one whose target was erased or never stored. If any cited message has no quote, no other item that was open when the evidence was sent may fit, even if you closed it since, and no message sent before that one may still be waiting for its own extraction. The model only suggests who the counterparty is, so stored authorship must back it: a withdrawal needs the counterparty to have written a message the summary came from (`crm.item_sources.origin`), and in a group none of those messages may come from a third person. Weaker evidence from the right party only sets "maybe done".
+- **Dedupe:** merge into an open item of the same kind and person when the model proposes `same_as`, or when sources overlap and the text matches. Overlap with different text is kept as a separate item, because one message can hold several requests. The exception is a dismissed item: it blocks any proposal of its kind and person that cites only its messages, whatever the wording and even after an edit. It also blocks one that repeats its text and cites any of its messages, and so does an item you marked done. An item the pipeline closed does not, because the repeat may mean that closing it was wrong. A request added by editing a dismissed message is therefore not shown. Evidence an earlier pass already covered, with its text unchanged, adds nothing, so closed and dismissed items are not recreated from the same sources. `crm.item_extracted_sources` records which messages were new input to the passes behind an item, including the pass that settled it. A message that was only context there still gets its own pass. Citing a different covered message with the same text is also a re-run.
+- **Edits:** a proposal replaces an item's text only when it cites an edited message the text came from and names the item with `same_as` or repeats its text. An edit changes only its author's words: if the other side wrote an unchanged message behind the text, the proposal must cite it too, and the owner's unchanged words always keep a commitment's text. In a group, neither the old nor the new text may rest on a third person's message. A message that was only merged into the item later cannot replace its text. Any other proposal becomes a separate item and the old one stays open, because an edit can add a request.
+- **Rebuilding after an erased quote:** erasure removes the item's text, so a new proposal is matched by kind and person among the redacted items from that evidence, or against all of them if none fits. If all those were closed, it adds nothing. If one was still open, it is stored again, which can also bring back a closed sibling of the same kind and person.
+- **Knowledge re-runs:** `knowledge.candidate_extracted_sources` is the counterpart for candidates. Evidence an earlier pass took as new input, with its text unchanged, adds no candidate, whatever its wording or kind and whatever the owner decided. A rejection also covers any later proposal of its kind that cites only the same unchanged messages. An edited message is new evidence. After an erased quote, a candidate returns unless the matching ones were rejected or expired.
 - **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. The digest follows the brief: oldest first, plus everything due today.
 
 **Trade-off:** CI uses `FakeLLM`, so CI numbers prove the pipeline, not the model. Model quality is only known once you label real segments and run the eval locally.
@@ -220,7 +248,10 @@ Done, Not-a-task and Wrong record encrypted feedback when reviewable sources are
 Each example keeps a bounded input excerpt, the model's item classification, and the owner's decision.
 A source longer than the excerpt budget is omitted, so clipping never exposes part of an identifier.
 The feedback captures the full set of privacy dependencies and their source revisions. An edit or
-erasure invalidates the saved example, even when it affected an uncited input. Extraction adds up to 6 examples from the **same conversation, then same contact**, plus fixed synthetic ones. Real text never crosses into another conversation's prompt. Examples die with their source messages.
+erasure invalidates the saved example, even when it affected an uncited input. Retention is narrower: an
+example goes when a message its item cites expires, but not when one that was only behind the prompt does.
+That one stays recorded, so a later delete-for-everyone still removes the example. An example is used only
+while its item shows the same owner decision, so undoing it takes the example out of later prompts. Extraction adds up to 6 examples, all from the **same conversation**. They do not follow a contact into another chat: real text never crosses into another conversation's prompt. Everything extracted with an example in the prompt depends on that example's sources, so erasing one redacts it, and a changed one makes the pass start again. Examples die with their source messages.
 **Trade-off:** slower learning than a global pool, in exchange for no cross-conversation leakage.
 
 ## Q5. Identity
@@ -249,6 +280,33 @@ WhatsApp says an account [may be temporarily or permanently banned](https://faq.
 
 **Recommendation:** (a) first; (b) behind a flag, off; not (c). Our adapter only reads Matrix events, as a user whose room power level cannot send. The bridge itself can still send if another Matrix client posts in the room, and it emits receipts, so the homeserver must be private and yours.
 
+**Bridge adapter (untested against the live service).** Off by default: `compose.bridge.yaml` turns
+it on inside `ingest`, which then gets a network out to your homeserver. It is tested only against an
+in-process simulator.
+
+- **Reads only.** `GET` on `/sync`, on a room's `/messages` and on a member's state, and nothing else.
+  A request hook refuses any other method or path before it leaves. No join, read receipt or typing
+  notice is sent, and `/sync` asks to stay offline.
+- **Allowlist.** You enable a room by its room ID in Settings. `/sync` returns every room the account
+  has joined; content of rooms you did not configure is dropped in memory, never stored or logged.
+  Only messages dated after the room was enabled are stored. A disabled room still takes deletions.
+- **Edits and redactions.** `ingest.bridge_events` maps event IDs to messages. An edit replaces the
+  body if its sender wrote the original. A redaction erases the message like a Signal remote delete;
+  redacting an edit erases the whole message. Quoted text in replies is dropped.
+- **Disappearing timers.** The bridge enforces a timer by having its bot redact the event with the
+  reason "Message disappeared". That redaction is ignored, so the message is kept; the same reason
+  from any other sender erases. This relies on mautrix source, not on a live bridge. "Delete for me"
+  reaches Matrix as an ordinary redaction, so for bridged rooms it may erase too.
+- **Gaps.** A room that was too busy for one `/sync` is paged back to the last position. Messages
+  are kept from the newest 10,000 events; beyond that they are lost and a warning is logged, but
+  redactions are still read back to the last position.
+- **Short transactions.** Events are written 50 to a transaction, so a long catch-up does not hold up
+  Signal ingest, and disabling the room stops it between two batches.
+- **Not read:** encrypted rooms, reactions, polls, membership changes. A bridge user is one identity
+  across rooms. Its ID holds a phone number, so only an HMAC of it under a key derived from the field
+  key is stored. The name the bridge gives it is stored as the contact name, and may be a number.
+- **A bridged room takes no export import,** which would store everything twice.
+
 **Import.** You create a WhatsApp conversation in Settings, which enables it, and upload an export
 into it. The upload stays in the web process's memory, for at most 10 minutes, while you confirm the
 date order and say which participant is you. The import holds the conversation row, checks that it is
@@ -263,7 +321,9 @@ disabled ones refuse. The web role has no write access to messages: two database
   row stays. Where there are more erased rows than such lines, no unknown line from that participant
   and time is stored, so an older export cannot bring the text back. An export does not say which
   message was deleted, so an edited message, or one missing from an older export, can be lost too if
-  it shares its written time with a deleted one.
+  it shares its written time with a deleted one. Expired messages have no text to compare: they count as
+  deleted when the export has such a line and fewer unknown lines than there are expired messages.
+  An edited or new line of the same time can hide such a deletion.
 - **Answers:** the same file with a different date order or participant is refused. It would add
   nothing, but the new answers would mislead later imports.
 - **Media** is stored as `[attachment]` or its caption. File names are dropped.
@@ -282,7 +342,13 @@ disabled ones refuse. The web role has no write access to messages: two database
   The browser admits two simultaneous searches per worker. A scan skips encrypted bodies over 256
   KiB and indicates the limit in the results. Candidate-origin notes require recorded source links.
   No embeddings in v1.
-- **Retention:** bodies 90 days; items and notes until purged.
+- **Retention:** bodies 90 days (`RELANCE_RETENTION_DAYS`), or `retention_days` of the conversation where
+  that is set; items and notes until purged. The age counts from when Relance stored the message, not from
+  the sent time, which the sender chooses: imported history is kept for the whole period after the import.
+  The worker erases bodies in batches, in disabled conversations too, along with attachment names, reactions,
+  queued extraction work and the correction examples that quote them. The row stays, so a second delivery, a
+  late edit or a new import cannot bring the text back. It publishes `message.expired`, which redacts nothing.
+  A delete-for-everyone that arrives after a body expired is still applied to the items and notes.
 
 ### Purge
 
@@ -296,11 +362,14 @@ conversations, and the page lists the parts it searched for and those it skipped
 take too long are replaced by a note, so a large history never blocks the purge.
 
 - **A contact** includes the contacts merged into it. Its one-to-one conversations go whole, with your
-  own messages, unless someone else wrote there too. In groups only its messages and reactions go.
+  own messages, unless someone else wrote there too. In groups only its messages and reactions go. A
+  WhatsApp chat is its one-to-one conversation if it wrote or reacted there: a bridged room's ID names
+  nobody, so one in which only you wrote is not linked to anyone, and the page says so.
 - **A conversation** goes whole, with the people who appear nowhere else.
 - **Derived rows** go with any message that was used to make them, even as context: items, candidates,
   their notes, events and corrections. This is the rule remote erasure follows. Other people's replies
-  stay and lose the reference to the message they quoted.
+  stay and lose the reference to the message they quoted; `quote_lost` still says that they quoted one.
+  A suggested reply that waits to be sent goes with its item.
 
 `core.web_request_purge` records the purge and detaches its target in one commit, after waiting for
 writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
@@ -370,8 +439,8 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
 - The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
-- `why N` returns who, when, confidence and a link, not message text. `draft N` is to be written by the worker at the relay's request, so the relay never holds the body key. Until extraction is dispatched it answers that drafts are unavailable.
-- Highlights carry names and summaries only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source.
+- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key; see [Drafts](#drafts). Unless the simulator extracts, it answers that drafts are unavailable.
+- Highlights carry names and summaries only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source, and no candidate whose source was edited after it was proposed.
 
 | Highlight | When (owner's time zone) | Content |
 |---|---|---|
@@ -385,6 +454,34 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - `relay.highlights` holds one row per scheduled occurrence, named by its local date, and one per announced item or candidate. The row is committed with the outbound row before sending, so neither a restart nor a clock change repeats or skips an occurrence. A daily highlight missed while the relay was down goes out late the same day, and a weekly review until the next one. An occurrence with nothing to say is settled silently.
 - The cap counts highlights, not command acknowledgements, per local day. A highlight that certainly never reached Signal (the gateway was unreachable, or it answered that it had not asked Signal to send) is released and tried again; any other failure may have been a delivery, so it is not repeated. A crash between the commit and the send can therefore lose one highlight.
 - **Residual:** text you forward to Note to Self that is exactly a command will run.
+
+### Drafts
+
+Drafts exist only in the simulator with `compose.extraction.yaml`. A live relay or worker refuses that
+setting, and without it the worker has no right to store a draft.
+
+1. **Request.** The relay checks the command like `done N`, so a stale one is refused, then records the
+   item, its version and the version of the conversation row in `relay.drafts`, under a random key that is
+   never used again. It answers with one line.
+   A closed item, or one whose cited messages have no text left, is refused.
+2. **Writing.** The worker reads the messages the item cites through `IngestReader` and gives only those
+   to `FakeLLM`. The database stores the reply, once, if the request still stands.
+3. **Sending.** The relay deletes the row, takes its text and records the outbound message in one
+   transaction, then posts to Note to Self. Links become `[link]`. If there is no draft it says so.
+
+- **A request stands** for 5 minutes, while consent, the item and every message behind it are unchanged.
+  An edit, an erasure, retention, `done`, or turning the conversation off and on again ends it. Both the
+  write and the send check this under the conversation lock that ingest takes for its changes.
+- **Restarts.** Like every relay message a draft is sent at most once. A crash after the row is deleted, or
+  a gateway that cannot be reached, loses it; ask again.
+- **Stored text** is not encrypted, because the relay has no key. It normally lasts a few seconds. The table is
+  unlogged, so the text stays out of the write-ahead log. `prune_drafts` runs every 30 seconds, even when the
+  relay is down. It clears text whose request no longer stands, then writes the table to a new file with only
+  the rows that are left, because PostgreSQL keeps deleted text in the old one. While something else is using
+  the table, such as a backup, the new file waits for a later run. The disk may keep the blocks of the old file
+  until they are reused.
+- **Residual:** a change in the moment between that transaction and the send cannot recall the message, and
+  a draft already in Note to Self stays there.
 
 ## Knowledge sinks
 

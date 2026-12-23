@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
+from relance.extraction.mode import simulated_extraction
 from relance.logs import configure
 
 ROOT = Path("/run/relance")
@@ -68,6 +69,7 @@ def deployment() -> tuple[str, str]:
     owner = str(UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]))
     if (mode, owner == SIMULATOR_OWNER) not in {("simulator", True), ("live", False)}:
         raise ValueError("Signal owner does not match the deployment mode")
+    simulated_extraction()  # Refuses to start anything if a live deployment asks for it.
     return mode, owner
 
 
@@ -163,11 +165,21 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
     "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
     "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
-    # The worker writes queue state, system transitions and redactions, and cannot create items,
-    # candidates or notes. It reads message revisions to drop stale corrections. A body counts
-    # only as present or erased there: the worker holds no key to decrypt it. Candidate text is
-    # readable because expiry looks for text left to trim.
-    "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge TO relance_worker",
+    # Read and written only while the Matrix bridge adapter is on. The cursor row comes from the
+    # migration.
+    "GRANT SELECT, INSERT ON ingest.bridge_events TO relance_ingest",
+    "GRANT SELECT, UPDATE (since) ON ingest.bridge_cursor TO relance_ingest",
+    # The worker writes queue state, system transitions and redactions. Without EXTRACTION_GRANTS
+    # it cannot create items or candidates, and it can never create notes. It reads message
+    # revisions to drop stale corrections. A body counts only as present or erased there: this
+    # role never needs to decrypt one. Candidate text is readable because expiry looks for text
+    # left to trim.
+    "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge, relay TO relance_worker",
+    # Its only write to messages: erase bodies that are old enough.
+    "GRANT EXECUTE ON FUNCTION ingest.expire_bodies(timestamptz, integer, integer) "
+    "TO relance_worker",
+    # Its only reach into the relay: erase drafts that may no longer be sent.
+    "GRANT EXECUTE ON FUNCTION relay.prune_drafts() TO relance_worker",
     "GRANT SELECT ON core.compose_deployment TO relance_worker",
     "GRANT SELECT, UPDATE (seq) ON core.extraction_cursor TO relance_worker",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON core.extraction_pending TO relance_worker",
@@ -177,7 +189,8 @@ GRANTS = (
     "source_redacted, created_at, updated_at, closed_at), "
     "UPDATE (summary, due_at, due_hint, source_redacted, status, snoozed_until, resolution, "
     "dismiss_reason, closed_at, updated_at) ON crm.items TO relance_worker",
-    "GRANT SELECT ON crm.item_source_privacy, crm.correction_sources TO relance_worker",
+    "GRANT SELECT ON crm.item_source_privacy, crm.item_sources, crm.correction_sources "
+    "TO relance_worker",
     "GRANT INSERT ON crm.item_events TO relance_worker",
     "GRANT SELECT (id, conversation_id, item_id, source_message_ids), DELETE "
     "ON crm.corrections TO relance_worker",
@@ -212,6 +225,8 @@ GRANTS = (
     "GRANT SELECT, INSERT, DELETE ON relay.highlights TO relance_relay",
     "GRANT EXECUTE ON FUNCTION relay.open_items(timestamptz, timestamptz), "
     "relay.pending_candidates(timestamptz) TO relance_relay",
+    # It asks for a draft and takes the answer, once. It never reads what the draft came from.
+    "GRANT EXECUTE ON FUNCTION relay.request_draft(bigint), relay.take_draft() TO relance_relay",
     # The vault reads a note only through a claim that rechecks consent and erasure.
     "GRANT USAGE ON SCHEMA core, knowledge TO relance_vault",
     "GRANT SELECT ON core.compose_deployment TO relance_vault",
@@ -219,6 +234,58 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION knowledge.claim_vault_delivery(timestamptz, boolean), "
     "knowledge.finish_vault_delivery(bigint, timestamptz, text) TO relance_vault",
 )
+
+# What the worker also needs to extract, as (privileges, object). Granted only while the simulator
+# extracts, and otherwise revoked again.
+EXTRACTION_GRANTS = (
+    # Settling locks the conversation, and PostgreSQL asks for update rights on one column to
+    # lock a row: disabled_at is read by nothing. The row version ties a lease to its consent.
+    (
+        "SELECT (id, xmin, channel, enabled, knowledge_enabled, knowledge_generation), "
+        "UPDATE (disabled_at)",
+        "ingest.conversations",
+    ),
+    (
+        "SELECT (from_me, author_key, sent_at, sent_ts_ms, quote_lost, erased_reason)",
+        "ingest.messages",
+    ),
+    # Which messages the queue has not collected yet. Events hold no text.
+    ("SELECT (seq, message_id)", "ingest.events"),
+    (
+        "SELECT (ref, identity_id, summary, maybe_done), INSERT (kind, channel, conversation_id, "
+        "identity_id, summary, due_at, due_hint, confidence), UPDATE (confidence, maybe_done)",
+        "crm.items",
+    ),
+    ("SELECT, INSERT, UPDATE (origin)", "crm.item_sources"),
+    ("INSERT", "crm.item_dependencies"),
+    ("SELECT, INSERT, UPDATE", "crm.item_classification_sources, crm.item_extracted_sources"),
+    ("SELECT (item_id, actor, event, at)", "crm.item_events"),
+    # The owner's corrections are encrypted. Only this reads them back.
+    (
+        "SELECT (action, input_enc, wrong_enc, right_enc, key_version, created_at)",
+        "crm.corrections",
+    ),
+    (
+        "SELECT (kind, created_at), INSERT (kind, conversation_id, subject, body, confidence, "
+        "original_subject, original_body)",
+        "knowledge.candidates",
+    ),
+    ("SELECT, INSERT, DELETE", "knowledge.candidate_sources"),
+    ("SELECT, INSERT, UPDATE", "knowledge.candidate_dependencies"),
+    ("SELECT, INSERT, UPDATE", "knowledge.candidate_extracted_sources"),
+    ("SELECT, INSERT", "knowledge.candidate_offers"),
+    # Without this no draft can be stored, whatever the relay asks for.
+    ("EXECUTE", "FUNCTION relay.waiting_drafts(), relay.finish_draft(uuid, text)"),
+)
+
+
+def worker_grants(*, extraction: bool) -> list[str]:
+    """Revoke first: revoking a whole-table right also removes the column rights in GRANTS."""
+    revoked = [
+        f"REVOKE {rights} ON {name} FROM relance_worker" for rights, name in EXTRACTION_GRANTS
+    ]
+    granted = [f"GRANT {rights} ON {name} TO relance_worker" for rights, name in EXTRACTION_GRANTS]
+    return [*revoked, *GRANTS, *(granted if extraction else [])]
 
 
 def deployment_binding() -> dict[str, str]:
@@ -309,7 +376,7 @@ def provision(url: str) -> None:
                 sql.Identifier(role), sql.Literal(password)
             )
             connection.exec_driver_sql(statement.as_string())
-        for grant in GRANTS:
+        for grant in worker_grants(extraction=simulated_extraction()):
             connection.exec_driver_sql(grant)
 
     try:
@@ -337,7 +404,9 @@ def main(service: str) -> None:
         provision(os.environ["DATABASE_URL"])
         return
     if service in {"web", "ingest", "worker", "relay", "vault"}:
-        check_binding(os.environ["DATABASE_URL"], keyed=service in {"web", "ingest"})
+        # Only a worker that extracts holds the field key.
+        keyed = service in {"web", "ingest"} or (service == "worker" and simulated_extraction())
+        check_binding(os.environ["DATABASE_URL"], keyed=keyed)
     os.execv(  # noqa: S606 - fixed application entrypoint; no shell
         sys.executable,
         [

@@ -137,17 +137,23 @@ class CommandRunner:
     """The relay's dispatcher. Each command is one transaction."""
 
     def __init__(
-        self, database_url: str, origin: str, *, clock: Callable[[], datetime] = utc_now
+        self,
+        database_url: str,
+        origin: str,
+        *,
+        drafts: bool = False,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._database_url = database_url
         self._origin = web_origin(origin)
+        self._drafts = drafts
         self._clock = clock
 
     async def __call__(self, command: Command, refs: tuple[Ref, ...]) -> Message:
         return await asyncio.to_thread(self.run, command, refs)
 
     def run(self, command: Command, refs: tuple[Ref, ...]) -> Message:
-        if command.verb == Verb.DRAFT:
+        if command.verb == Verb.DRAFT and not self._drafts:
             return Message("ack", "Drafts are unavailable.")
         try:
             with connect(self._database_url, row_factory=dict_row) as connection:
@@ -162,6 +168,8 @@ class CommandRunner:
                 return self._change_item(connection, command, refs, Action.DONE)
             case Verb.SNOOZE:
                 return self._change_item(connection, command, refs, Action.SNOOZE)
+            case Verb.DRAFT:
+                return self._draft(connection, command, refs)
             case Verb.WHY:
                 return self._why(connection, resolve(command, "item", refs).number)
             case Verb.APPROVE | Verb.REJECT:
@@ -191,9 +199,10 @@ class CommandRunner:
             "SELECT * FROM crm.relay_items(%s, %s) ORDER BY created_at, ref", (ref, term)
         ).fetchall()
 
-    def _change_item(
-        self, connection: Connection, command: Command, refs: tuple[Ref, ...], action: Action
-    ) -> Message:
+    def _lock_item(
+        self, connection: Connection, command: Command, refs: tuple[Ref, ...]
+    ) -> tuple[int, ItemState]:
+        """Hold the item as the owner saw it, or refuse if it or a message behind it changed."""
         ref, written, version = seen(command, "item", refs)
         row = connection.execute(
             "SELECT * FROM crm.relay_lock_item(%s, %s, %s)", (ref, written, version)
@@ -202,7 +211,12 @@ class CommandRunner:
             raise Refused(f"There is no item {ref}.")
         if row.pop("changed"):
             raise Refused(self._item_tag(connection, ref) + changed("Item", ref, command))
-        state = ItemState(**row)
+        return ref, ItemState(**row)
+
+    def _change_item(
+        self, connection: Connection, command: Command, refs: tuple[Ref, ...], action: Action
+    ) -> Message:
+        ref, state = self._lock_item(connection, command, refs)
         now = self._clock()
         if action == Action.SNOOZE and (command.until is None or command.until <= now):
             raise Refused("That time has already passed.")
@@ -218,6 +232,17 @@ class CommandRunner:
         until = planned.snoozed_until
         head = "Done:" if until is None else f"Snoozed until {day(until)}, {until:%H:%M} UTC:"
         return one_line(head, [shown], label)
+
+    def _draft(self, connection: Connection, command: Command, refs: tuple[Ref, ...]) -> Message:
+        """Ask the worker for a suggested reply. It arrives later, as a message of its own."""
+        ref, state = self._lock_item(connection, command, refs)
+        if state.status not in {"open", "snoozed"}:
+            raise Refused(f"{self._item_tag(connection, ref)}Item {ref} is already {state.status}.")
+        row = connection.execute("SELECT relay.request_draft(%s) AS requested", (ref,)).fetchone()
+        if row is None or not row["requested"]:
+            tag = self._item_tag(connection, ref)
+            raise Refused(f"{tag}The messages behind item {ref} have no text left to answer.")
+        return one_line("Writing a draft for:", self._items(connection, ref=ref), label)
 
     def _item_tag(self, connection: Connection, ref: int) -> str:
         rows = self._items(connection, ref=ref)

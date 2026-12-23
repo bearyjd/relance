@@ -92,6 +92,7 @@ def plan(lines: list[Line], stored: dict[tuple[str, int], list[Stored]]) -> Plan
             if row.body is not None:
                 live[row.kind, row.body].append(row.id)
         erased = sum(row.body is None for row in rows)
+        expired = [row.id for row in rows if row.expired]
         deleted = [index for index in indexes if lines[index].body is None]
         unmatched = []
         for index in indexes:
@@ -102,9 +103,13 @@ def plan(lines: list[Line], stored: dict[tuple[str, int], list[Stored]]) -> Plan
                 matches.pop()
             else:
                 unmatched.append(index)
+        # An expired message the export no longer shows was deleted. Its text is gone, so when there
+        # are fewer unknown lines than expired rows, any of those rows can be the deleted one.
+        if deleted and len(unmatched) < len(expired):
+            erase += expired
         # An export can still hold a message erased here. Its text is gone, so it cannot be told
         # apart from the other unknown lines: none of them is stored.
-        if erased > len(deleted) or any(row.expired for row in rows):
+        if erased > len(deleted) or expired:
             unmatched = []
         if deleted:
             # The export does not say which messages went. Erase all it no longer shows here.
@@ -174,7 +179,9 @@ def import_export(
     if (
         connection.execute(
             "SELECT 1 FROM ingest.conversations "
-            "WHERE id = %s AND channel = 'whatsapp' AND enabled FOR UPDATE",
+            # A bridged room is filled by the adapter: an export would store it all twice.
+            "WHERE id = %s AND channel = 'whatsapp' AND enabled "
+            "AND NOT starts_with(external_id, '!') FOR UPDATE",
             (conversation,),
         ).fetchone()
         is None

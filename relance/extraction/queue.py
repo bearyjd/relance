@@ -8,7 +8,7 @@ from uuid import UUID
 
 import psycopg
 
-from relance.crm.corrections import prune_stale_corrections
+from relance.crm.corrections import erase_corrections, prune_stale_corrections
 from relance.db.limits import LIMITS
 
 from .reader import IngestReader
@@ -127,7 +127,9 @@ class ExtractionQueue:
         self, connection: psycopg.Connection[tuple[object, ...]], event: IngestEvent
     ) -> None:
         cleanup_only = event.type == "message.correction_invalidated"
-        if not cleanup_only and event.type not in WORK and event.type not in RETRACTIONS:
+        expired = event.type == "message.expired"
+        relevant = event.type in WORK or event.type in RETRACTIONS or expired
+        if not cleanup_only and not relevant:
             return
         conversation = event.conversation_id
         message = event.message_id
@@ -152,13 +154,16 @@ class ExtractionQueue:
                     "WHERE conversation_id = %s AND lease_id = %s",
                     (conversation, current[1]),
                 )
+        if expired:
+            # An example goes with the text it quotes. Items and notes stay.
+            erase_corrections(connection, conversation, message)
         if event.type == "message.edited":
             prune_stale_corrections(connection, conversation, message)
         if event.type in RETRACTIONS:
             self._redactions.apply(
                 SourceEvent(event.type, conversation, message), connection=connection
             )
-        if event.type == "message.erased":
+        if expired or event.type == "message.erased":
             connection.execute(
                 "DELETE FROM core.extraction_pending "
                 "WHERE conversation_id = %s AND message_id = %s",
@@ -171,7 +176,11 @@ class ExtractionQueue:
             """
             INSERT INTO core.extraction_pending
               (message_id, conversation_id, event_seq, last_activity_at)
-            VALUES (%s, %s, %s, %s)
+            SELECT %s, %s, %s, %s
+             -- Losing its quote brings back no text for a message that has expired.
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM ingest.messages WHERE id = %s AND body_enc IS NULL
+             )
             ON CONFLICT (message_id) DO UPDATE SET
               event_seq = EXCLUDED.event_seq, lease_id = NULL, lease_until = NULL,
               lease_scope_xid = NULL,
@@ -181,7 +190,7 @@ class ExtractionQueue:
               ready_at = CASE WHEN %s THEN now() ELSE core.extraction_pending.ready_at END,
               attempts = CASE WHEN %s THEN 0 ELSE core.extraction_pending.attempts END
             """,
-            (message, conversation, event.seq, activity_at, reset_retry, reset_retry),
+            (message, conversation, event.seq, activity_at, message, reset_retry, reset_retry),
         )
 
 

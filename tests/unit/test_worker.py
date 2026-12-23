@@ -90,17 +90,22 @@ def test_registry_rejects_duplicates_and_follows_the_consumer_settings() -> None
 
     def names(crm: bool, knowledge: bool) -> list[str]:
         ingest = cast(IngestReader, MagicMock())
-        return [job.name for job in build_jobs("unused", ingest, crm=crm, knowledge=knowledge)]
+        jobs = build_jobs("unused", ingest, crm=crm, knowledge=knowledge, keep_days=90)
+        return [job.name for job in jobs]
 
     crm, knowledge = ["wake_items", "age_out_items"], ["expire_candidates"]
-    assert names(True, True) == ["collect", *crm, *knowledge]
-    assert names(False, True) == ["collect", *knowledge]
-    assert names(True, False) == ["collect", *crm]
-    assert names(False, False) == ["collect"]
+    assert names(True, True) == ["collect", "expire_bodies", "prune_drafts", *crm, *knowledge]
+    assert names(False, True) == ["collect", "expire_bodies", "prune_drafts", *knowledge]
+    assert names(True, False) == ["collect", "expire_bodies", "prune_drafts", *crm]
+    assert names(False, False) == ["collect", "expire_bodies", "prune_drafts"]
 
 
 def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.MonkeyPatch) -> None:
     items, candidates, queue = MagicMock(), MagicMock(), MagicMock()
+    expire = MagicMock(return_value=4)
+    monkeypatch.setattr("relance.worker.expire_bodies", expire)
+    prune = MagicMock(return_value=5)
+    monkeypatch.setattr("relance.worker.prune_drafts", prune)
     items.return_value.apply_due.return_value = 1
     candidates.return_value.expire.return_value = 2
     queue.return_value.advance_purge.return_value = False
@@ -108,16 +113,19 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     monkeypatch.setattr("relance.worker.CandidateStore", candidates)
     monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
     monkeypatch.setattr("relance.worker.collect_events", AsyncMock(return_value=3))
-    jobs = build_jobs("unused", cast(IngestReader, MagicMock()), crm=True, knowledge=True)
+    ingest = cast(IngestReader, MagicMock())
+    jobs = build_jobs("unused", ingest, crm=True, knowledge=True, keep_days=7)
 
     async def run() -> list[int]:
         return [await job.run(NOW) for job in jobs]
 
-    assert asyncio.run(run()) == [3, 1, 1, 2]
+    assert asyncio.run(run()) == [3, 4, 5, 1, 1, 2]
     calls = items.return_value.apply_due.call_args_list
     assert [call.args[0] for call in calls] == [Action.WAKE, Action.AGED_OUT]
     assert all(call.kwargs == {"now": NOW, "limit": 100} for call in calls)
     candidates.return_value.expire.assert_called_once_with(now=NOW, limit=100)
+    expire.assert_called_once_with("unused", days=7, now=NOW, limit=100)
+    prune.assert_called_once_with("unused")
 
 
 def test_purge_steps_and_collection_do_not_hold_each_other_up(
@@ -127,7 +135,8 @@ def test_purge_steps_and_collection_do_not_hold_each_other_up(
     monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
     monkeypatch.setattr("relance.worker.collect_events", collected)
     step = queue.return_value.advance_purge
-    job = build_jobs("unused", cast(IngestReader, MagicMock()), crm=False, knowledge=False)[0]
+    ingest = cast(IngestReader, MagicMock())
+    job = build_jobs("unused", ingest, crm=False, knowledge=False, keep_days=90)[0]
 
     async def run() -> int:
         return await job.run(NOW)
@@ -180,16 +189,16 @@ def test_health_reports_disabled_extraction_and_kept_work_in_every_mode(
 @pytest.mark.parametrize(
     "off,expected",
     [
-        ("RELANCE_CRM_ENABLED", {"crm": False, "knowledge": True}),
-        ("RELANCE_KNOWLEDGE_ENABLED", {"crm": True, "knowledge": False}),
+        ("RELANCE_CRM_ENABLED", {"crm": False, "knowledge": True, "keep_days": 90}),
+        ("RELANCE_KNOWLEDGE_ENABLED", {"crm": True, "knowledge": False, "keep_days": 90}),
     ],
 )
 def test_each_consumer_setting_reaches_only_its_own_jobs(
-    off: str, expected: dict[str, bool], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    off: str, expected: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     token = tmp_path / "token"
     token.write_text("synthetic\n")
-    for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED"):
+    for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED", "RELANCE_RETENTION_DAYS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(off, "false")
     monkeypatch.setenv("DATABASE_URL", "unused")
@@ -206,6 +215,7 @@ def test_compose_passes_both_consumer_settings_to_the_worker() -> None:
     service = compose.split("\n  worker:\n")[1].split("\n\n")[0]
     for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED"):
         assert f"      {name}: ${{{name}:-true}}\n" in service
+    assert "      RELANCE_RETENTION_DAYS: ${RELANCE_RETENTION_DAYS:-90}\n" in service
 
 
 def test_health_reports_a_job_that_hangs_without_failing() -> None:
@@ -312,3 +322,70 @@ def test_pending_work_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
     result.fetchone.return_value = None
     with pytest.raises(RuntimeError, match="count pending"):
         ExtractionQueue("unused").pending()
+
+
+def extracting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    token, key = tmp_path / "token", tmp_path / "key"
+    token.write_text("synthetic\n")
+    key.write_bytes(bytes(32))
+    key.chmod(0o400)
+    for name, value in {
+        "RELANCE_DEPLOY_MODE": "simulator",
+        "RELANCE_EXTRACTION": "simulator",
+        "DATABASE_URL": "unused",
+        "RELANCE_INGEST_ORIGIN": "http://ingest:8000",
+        "RELANCE_INGEST_READ_TOKEN_FILE": str(token),
+        "RELANCE_FIELD_KEY_FILE": str(key),
+        "RELANCE_CRM_ENABLED": "true",
+        "RELANCE_KNOWLEDGE_ENABLED": "true",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_only_the_simulator_registers_the_extraction_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extracting(tmp_path, monkeypatch)
+    built: list[Worker] = []
+
+    def create(worker: Worker, *_: object, simulated: bool) -> bool:
+        built.append(worker)
+        return simulated
+
+    monkeypatch.setattr("relance.worker.create_app", create)
+    assert from_env() and {"extract", "write_drafts"} <= built[-1].states.keys()
+    # Drafts answer items, which belong to the CRM.
+    monkeypatch.setenv("RELANCE_CRM_ENABLED", "false")
+    assert from_env() and "extract" in built[-1].states
+    assert "write_drafts" not in built[-1].states
+    # With both consumers off a result would be thrown away, so the work stays queued.
+    monkeypatch.setenv("RELANCE_KNOWLEDGE_ENABLED", "false")
+    assert not from_env() and "extract" not in built[-1].states
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "live")
+    with pytest.raises(ValueError, match="only in the simulator"):
+        from_env()
+    monkeypatch.delenv("RELANCE_DEPLOY_MODE")
+    with pytest.raises(ValueError, match="only in the simulator"):
+        from_env()
+
+
+def test_health_names_the_simulated_dispatch(caplog: pytest.LogCaptureFixture) -> None:
+    queue = MagicMock()
+    queue.pending.return_value = 2
+    worker = Worker([Job("fixture", 60, returning(0))])
+    with TestClient(create_app(worker, queue, AsyncMock(), simulated=True)) as client:
+        body = client.get("/healthz").json()
+    assert body["extraction"] == {"dispatch": "simulated", "pending": 2}
+    assert "extraction_dispatch_simulated" in caplog.text
+
+
+def test_only_the_extraction_overlay_mounts_the_field_key_in_the_worker() -> None:
+    root = Path(__file__).parents[2]
+    base = (root / "compose.yaml").read_text().split("\n  worker:\n")[1].split("\n\n")[0]
+    assert "field" not in base and "RELANCE_EXTRACTION" not in base
+    overlay = (root / "compose.extraction.yaml").read_text()
+    # The volume setup refuses the setting in a live deployment before anything else starts.
+    for service in ("initialize", "migrate", "relay", "worker"):
+        part = overlay.split(f"\n  {service}:\n")[1]
+        assert part.startswith("    environment:\n      RELANCE_EXTRACTION: simulator\n")
+    assert overlay.count("field:/run/relance/field:ro") == 1

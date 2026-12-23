@@ -72,7 +72,7 @@ RULES = {
     Action.DONE: Rule(ACTIVE, "done", "user", resolution="user"),
     Action.AUTO_DONE: Rule(ACTIVE, "done", "pipeline", resolution="auto"),
     Action.WITHDRAWN: Rule(ACTIVE, "done", "pipeline", resolution="withdrawn"),
-    Action.AGED_OUT: Rule(ACTIVE, "done", "system", resolution="aged_out"),
+    Action.AGED_OUT: Rule(OPEN, "done", "system", resolution="aged_out"),
     Action.NOT_A_TASK: Rule(ACTIVE, "dismissed", "user", dismiss_reason="not_a_task"),
     Action.WRONG: Rule(ACTIVE, "dismissed", "user", dismiss_reason="wrong"),
     Action.REOPEN: Rule(frozenset({"done"}), "open", "user"),
@@ -156,6 +156,41 @@ def source_revisions(connection: psycopg.Connection[DictRow], ids: list[UUID]) -
     }
 
 
+def record_transition(
+    connection: psycopg.Connection[DictRow],
+    item: UUID,
+    state: ItemState,
+    action: Action,
+    *,
+    until: datetime | None = None,
+    now: datetime | None = None,
+) -> ItemState:
+    """Write a permitted transition and its event while the caller holds the item row lock."""
+    # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
+    now = now or datetime.now(UTC)
+    updated = plan_transition(state, action, now, until=until)
+    connection.execute(
+        "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
+        "dismiss_reason = %s, closed_at = %s, "
+        "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
+        (
+            updated.status,
+            updated.snoozed_until,
+            updated.resolution,
+            updated.dismiss_reason,
+            updated.closed_at,
+            now,
+            item,
+        ),
+    )
+    connection.execute(
+        "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (item, rule_for(action).actor, action.value, state.status, updated.status, now),
+    )
+    return updated
+
+
 class ItemStore:
     def __init__(self, url: str) -> None:
         self._url = url
@@ -209,11 +244,7 @@ class ItemStore:
             ):
                 raise InvalidTransition("The item sources changed since its review")
             state = ItemState(**row)
-            # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
-            now = datetime.now(UTC)
-            updated = plan_transition(state, action, now, until=until)
-            self._write(connection, item, action, state, updated, now)
-            return updated
+            return record_transition(connection, item, state, action, until=until)
 
     def apply_due(self, action: Action, *, now: datetime, limit: int = 100) -> int:
         """Apply one time-based system transition to a batch of items that have reached it."""
@@ -227,36 +258,5 @@ class ItemStore:
             for row in rows:
                 item = row.pop("id")
                 state = ItemState(**row)
-                self._write(
-                    connection, item, action, state, plan_transition(state, action, now), now
-                )
+                record_transition(connection, item, state, action, now=now)
             return len(rows)
-
-    @staticmethod
-    def _write(
-        connection: psycopg.Connection[DictRow],
-        item: UUID,
-        action: Action,
-        state: ItemState,
-        updated: ItemState,
-        now: datetime,
-    ) -> None:
-        connection.execute(
-            "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
-            "dismiss_reason = %s, closed_at = %s, "
-            "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
-            (
-                updated.status,
-                updated.snoozed_until,
-                updated.resolution,
-                updated.dismiss_reason,
-                updated.closed_at,
-                now,
-                item,
-            ),
-        )
-        connection.execute(
-            "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
-            "VALUES (%s, %s, %s, %s, %s, %s)",
-            (item, rule_for(action).actor, action.value, state.status, updated.status, now),
-        )

@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0023"
-down_revision = "0022"
+revision = "0028"
+down_revision = "0027"
 
 SIGNATURES = (
     "core.web_purge_scope(text, uuid)",
@@ -50,6 +50,7 @@ def upgrade() -> None:
         ("crm.item_events", "item_id"),
         ("crm.item_classification_sources", "message_id"),
         ("crm.corrections", "item_id"),
+        ("knowledge.candidate_extracted_sources", "message_id"),
         ("knowledge.notes", "candidate_id"),
         ("knowledge.sink_deliveries", "note_id"),
     ):
@@ -57,7 +58,9 @@ def upgrade() -> None:
         op.execute(f"CREATE INDEX {name} ON {table} ({column})")
     # What a purge covers. A contact includes the contacts merged into it. Its one-to-one
     # conversations go whole, unless someone else wrote there too; elsewhere only what is
-    # linked to the contact goes. `seen` names this exact scope, for the owner's confirmation.
+    # linked to the contact goes. A one-to-one conversation is the contact's if its ID says so,
+    # or if the contact wrote or reacted there: the ID of a bridged room names nobody.
+    # `seen` names this exact scope, for the owner's confirmation.
     op.execute("""
         CREATE FUNCTION core.web_purge_scope(target_kind text, target uuid) RETURNS TABLE (
             contact_ids uuid[], identity_ids uuid[], conversation_ids uuid[], seen text
@@ -92,13 +95,20 @@ def upgrade() -> None:
                      WHERE identity.contact_id = ANY(contact_ids) ORDER BY identity.id);
                 conversation_ids := ARRAY(
                     SELECT chat.id FROM ingest.conversations chat
-                     WHERE chat.type = 'direct' AND NOT chat.purging AND EXISTS (
+                     WHERE chat.type = 'direct' AND NOT chat.purging AND (EXISTS (
                          SELECT 1 FROM ingest.identities identity
                           WHERE identity.id = ANY(identity_ids)
                             AND identity.channel = chat.channel
                             AND (identity.value = chat.external_id OR (chat.channel = 'whatsapp'
                                  AND starts_with(identity.value, chat.id::text || ':')))
-                     ) AND NOT EXISTS (
+                     ) OR chat.id IN (
+                         SELECT message.conversation_id FROM ingest.messages message
+                          WHERE message.author_identity_id = ANY(identity_ids)
+                         UNION
+                         SELECT message.conversation_id FROM ingest.reactions reaction
+                           JOIN ingest.messages message ON message.id = reaction.message_id
+                          WHERE reaction.author_key = ANY(identity_ids::text[])
+                     )) AND NOT EXISTS (
                          SELECT 1 FROM ingest.messages message
                           WHERE message.conversation_id = chat.id
                             AND message.author_identity_id <> ALL(identity_ids)
@@ -299,8 +309,14 @@ def upgrade() -> None:
                 OR correction.source_message_ids && message_keys
                 OR correction.id IN (SELECT correction_id FROM crm.correction_sources
                                       WHERE message_id = ANY(message_keys));
+            DELETE FROM relay.drafts WHERE item_id = ANY(item_keys);
             DELETE FROM crm.items WHERE id = ANY(item_keys);
             IF message_keys <> '{}' THEN
+                -- Other people's items and candidates also list the messages of a later pass
+                -- that added nothing to them. Those rows go, and the item or candidate stays.
+                DELETE FROM crm.item_extracted_sources WHERE message_id = ANY(message_keys);
+                DELETE FROM knowledge.candidate_extracted_sources
+                 WHERE message_id = ANY(message_keys);
                 DELETE FROM core.extraction_pending WHERE message_id = ANY(message_keys);
                 DELETE FROM ingest.events WHERE message_id = ANY(message_keys);
                 DELETE FROM ingest.messages WHERE id = ANY(message_keys);
@@ -309,7 +325,8 @@ def upgrade() -> None:
             END IF;
 
             -- Other people's replies stay, without saying whom they quoted. Every recorded
-            -- revision loses the quote too, so that their items and notes stay current.
+            -- revision loses the quote too, so that their items and notes stay current. The mark
+            -- keeps such a reply from passing for one that quoted nothing, as after an erasure.
             keys := purge.identity_ids::text[];
             quoting := ARRAY(SELECT id FROM ingest.messages
                               WHERE quote_author_key = ANY(keys) LIMIT batch);
@@ -329,7 +346,8 @@ def upgrade() -> None:
                 UPDATE crm.correction_sources
                    SET quote_author_key = NULL, quote_ts_ms = NULL
                  WHERE message_id = ANY(quoting);
-                UPDATE ingest.messages SET quote_author_key = NULL, quote_ts_ms = NULL
+                UPDATE ingest.messages
+                   SET quote_author_key = NULL, quote_ts_ms = NULL, quote_lost = true
                  WHERE id = ANY(quoting);
             END IF;
             IF quoting <> '{}' OR item_keys <> '{}' OR candidate_keys <> '{}'
@@ -437,4 +455,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0023 needs a forward fix to preserve unfinished purges")
+    raise RuntimeError("Revision 0028 needs a forward fix to preserve unfinished purges")

@@ -14,9 +14,10 @@
 <ul class="rows">
 {% for row in configured %}
   <li>
-    <div>{{ row.channel | channel_tag }}{{ row.title }}<small>{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small></div>
+    <div>{{ row.channel | channel_tag }}{{ row.title }}<small>{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small>
+      {% if row.channel == 'whatsapp' and row.external_id.startswith('!') %}<small>Bridged room, untested against the live service{% if not bridge_enabled %}. The bridge adapter is off{% endif %}</small>{% endif %}</div>
     <div class="enable">
-      {% if row.channel == 'whatsapp' %}<a href="/conversations/{{ row.id }}/import">Import</a>{% endif %}
+      {% if row.channel == 'whatsapp' and not row.external_id.startswith('!') %}<a href="/conversations/{{ row.id }}/import">Import</a>{% endif %}
       <form action="/settings/{{ row.id }}/knowledge" method="post" class="enable">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <label>Knowledge
@@ -39,7 +40,7 @@
 {% else %}<p>No conversations enabled.</p>{% endif %}
 {% if waiting is not none %}
 <h2>Waiting for extraction</h2>
-<p>Extraction is turned off, so queued messages are kept and nothing is sent to a provider.</p>
+<p>Queued messages are kept until extraction handles them. Nothing is sent to a provider.</p>
 {% if waiting %}
 <ul class="rows">
 {% for row in waiting %}
@@ -84,6 +85,22 @@
 {% if purges_enabled %}
 <h2>Purge a contact</h2>
 <p><a href="/purge/contact">Choose a contact to purge</a>, including people from disabled conversations.</p>
+{% endif %}
+{% if bridge_enabled %}
+<h2>WhatsApp bridge</h2>
+<p>This adapter is untested against the live service. Linking a bridge to WhatsApp can get your account banned: read the steps in HUMAN_STEPS.md first. Enabling a room stores the messages written in it from now on, and their senders' names.</p>
+<form action="/settings/bridge" method="post" class="enable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Room ID <input name="room" maxlength="401" required></label>
+  <label>Name <input name="title" maxlength="200" required></label>
+  <label>Type
+    <select name="kind"><option value="direct">Direct</option><option value="group">Group</option></select>
+  </label>
+  <label>Knowledge
+    <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+  </label>
+  <button>Enable room</button>
+</form>
 {% endif %}
 <h2>WhatsApp exports</h2>
 <p>Create a conversation here, then import its exported chat into it. Enabling it stores the messages and participant names from the files you import.</p>
