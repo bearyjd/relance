@@ -23,6 +23,8 @@ SIGNAL = "compose.signal.yaml"
 BRIDGE = "compose.bridge.yaml"
 EXTRACTION = "compose.extraction.yaml"
 LABELLING = "compose.labelling.yaml"
+# The names a build may read when it names no file: Docker takes Dockerfile, Podman either.
+BUILD_FILES = ("Containerfile", "containerfile", "Dockerfile", "dockerfile")
 OVERLAYS = (BRIDGE, EXTRACTION, LABELLING, SIGNAL)
 NOT_SEARCHED = {".git", ".venv", "data", "node_modules"}
 Document = dict[str, Any]
@@ -147,27 +149,30 @@ def merge(base: Any, over: Any, key: str = "") -> Any:
     return over
 
 
-def configurations(root: Path = ROOT) -> dict[str, tuple[Document, tuple[str, ...]]]:
-    """Each configuration with the overlays in it."""
-    base = load(BASE)
-    result: dict[str, tuple[Document, tuple[str, ...]]] = {BASE: (base, ())}
+def configurations(root: Path = ROOT) -> dict[str, tuple[Document, tuple[str, ...], Path]]:
+    """Each configuration with the overlays in it and the folder its paths start from."""
+    base = load(BASE, root)
+    result: dict[str, tuple[Document, tuple[str, ...], Path]] = {BASE: (base, (), root)}
     everything = base
     for name in compose_files(root):
         if name in OVERLAYS:
             overlay = load(name, root)
-            result[name] = (merge(base, overlay), (name,))
+            result[name] = (merge(base, overlay), (name,), root)
             everything = merge(everything, overlay)
         elif name != BASE:
             document = load(name, root)
             services = {f"{name}:{key}": value for key, value in document["services"].items()}
-            result[name] = ({**document, "services": services}, ())
-    result["all files"] = (everything, OVERLAYS)
+            folder = (root / name).parent
+            result[name] = ({**document, "services": services}, (), folder)
+    result["all files"] = (everything, OVERLAYS, root)
     return result
 
 
 def unpinned_bases(containerfile: str) -> list[str]:
     stages: set[str] = set()
-    unpinned = []
+    # A syntax line names an image that is pulled to read the file.
+    syntax = re.findall(r"(?im)^#\s*syntax\s*=\s*(\S+)", containerfile)
+    unpinned = [image for image in syntax if not is_pinned(image)]
     for line in containerfile.splitlines():
         words = line.split()
         if not words:
@@ -194,7 +199,7 @@ def is_limit(value: object) -> bool:
     return match is not None and float(match[1]) > 0
 
 
-def image_problems(service: Mapping[str, Any]) -> Iterator[str]:
+def image_problems(service: Mapping[str, Any], folder: Path) -> Iterator[str]:
     image = service.get("image", "")
     if "build" not in service:
         if not is_pinned(image):
@@ -204,14 +209,19 @@ def image_problems(service: Mapping[str, Any]) -> Iterator[str]:
         yield "a built image must be named under localhost/"
     build = service["build"]
     build = {"context": build} if isinstance(build, str) else build
-    path = ROOT / build.get("context", ".") / build.get("dockerfile", "Containerfile")
     if set(build) - {"context", "dockerfile"}:
         yield "unchecked build setting"
-    elif unpinned_bases(path.read_text()):
+        return
+    context = folder / build.get("context", ".")
+    names = [build["dockerfile"]] if "dockerfile" in build else BUILD_FILES
+    paths = [context / name for name in names if (context / name).is_file()]
+    if not paths:
+        yield "has no build file to check"
+    elif any(unpinned_bases(path.read_text()) for path in paths):
         yield "built from an image that is not pinned to a digest"
 
 
-def service_problems(name: str, service: Mapping[str, Any]) -> Iterator[str]:
+def service_problems(name: str, service: Mapping[str, Any], folder: Path) -> Iterator[str]:
     for key in sorted(set(service) - SERVICE_KEYS):
         yield f"unchecked setting {key}"
     user = str(service.get("user", ""))
@@ -234,7 +244,7 @@ def service_problems(name: str, service: Mapping[str, Any]) -> Iterator[str]:
     for key in ("mem_limit", "cpus", "pids_limit"):
         if not is_limit(service.get(key, "")):
             yield f"has no {key}"
-    yield from image_problems(service)
+    yield from image_problems(service, folder)
     if service.get("ports", []) != PUBLISHED.get(name, []):
         yield "published ports differ from the listed ones"
 
@@ -265,7 +275,7 @@ def network_problems(
             yield f"joins {network}, which is not internal"
 
 
-def problems(document: Document, layers: tuple[str, ...] = ()) -> list[str]:
+def problems(document: Document, layers: tuple[str, ...] = (), folder: Path = ROOT) -> list[str]:
     found = []
     for key in sorted(set(document) - {"services", "networks", "volumes"}):
         if not key.startswith("x-"):
@@ -279,7 +289,7 @@ def problems(document: Document, layers: tuple[str, ...] = ()) -> list[str]:
     found += [f"volume {name}: has settings" for name, volume in volumes.items() if volume]
     for name, service in document["services"].items():
         reasons = [
-            *service_problems(name, service),
+            *service_problems(name, service, folder),
             *mount_problems(name, service, volumes, layers),
             *network_problems(name, service, networks, layers),
         ]
@@ -355,7 +365,7 @@ def test_a_standalone_file_is_checked_alone(tmp_path: Path, file: str, service: 
     ],
 )
 def test_an_exception_allows_only_its_own_source(service: str, mount: str) -> None:
-    document, layers = configurations()["all files"]
+    document, layers, _ = configurations()["all files"]
     document = copy.deepcopy(document)
     mounts = document["services"][service].get("volumes", [])
     kept = [other for other in mounts if target_of(other) != target_of(mount)]
@@ -367,7 +377,7 @@ def test_an_overlay_exception_does_not_hold_without_the_overlay() -> None:
     exceptions = (WRITABLE_MOUNTS, HOST_PATHS, OUTBOUND)
     excepted = {layer for table in exceptions for layer, _ in table.values()} - {BASE}
     for name in OVERLAYS:
-        document, layers = configurations()[name]
+        document, layers, _ = configurations()[name]
         assert layers == (name,)
         assert bool(problems(document)) is (name in excepted), name
     live = configurations()[SIGNAL][0]
@@ -410,7 +420,7 @@ def removals(document: Document) -> Iterator[tuple[str, Document]]:
 
 
 def test_removing_any_one_setting_is_caught() -> None:
-    document, layers = configurations()["all files"]
+    document, layers, _ = configurations()["all files"]
     cases = dict(removals(document))
     assert len(cases) > 8 * len(document["services"])
     assert [case for case, broken in cases.items() if not problems(broken, layers)] == []
@@ -479,3 +489,35 @@ def test_an_unpinned_base_image_is_caught() -> None:
     assert unpinned_bases("FROM python:3.12-slim\n") == ["python:3.12-slim"]
     assert unpinned_bases(good + "COPY --from=alpine:3 /b /b\n") == ["alpine:3"]
     assert unpinned_bases(good + "RUN --mount=type=bind,from=alpine:3 ls\n") == ["alpine:3"]
+
+
+@pytest.mark.parametrize(
+    "build,files",
+    [
+        # Compose resolves the context from the folder of the file that declares it.
+        (".", {"ops/Containerfile": "FROM alpine:latest\n"}),
+        ({"context": ".", "dockerfile": "Backup"}, {"ops/Backup": "FROM alpine:latest\n"}),
+        # With no dockerfile named, Docker builds Dockerfile even beside a pinned Containerfile.
+        (".", {"ops/Containerfile": "FROM {pinned}\n", "ops/Dockerfile": "FROM alpine:latest\n"}),
+        # The syntax line pulls the image that reads the build file.
+        (".", {"ops/Dockerfile": "# syntax=docker/dockerfile:1\nFROM {pinned}\n"}),
+        (".", {}),
+    ],
+)
+def test_the_build_file_compose_reads_is_checked(
+    tmp_path: Path, build: object, files: dict[str, str]
+) -> None:
+    hardened = load(BASE)["services"]["worker"]
+    service = {key: value for key, value in hardened.items() if key not in {"networks", "volumes"}}
+    service |= {"build": build, "network_mode": "none"}
+    (tmp_path / "ops").mkdir()
+    (tmp_path / BASE).write_text("services: {}\n")
+    (tmp_path / "ops/compose.backup.yaml").write_text(
+        yaml.safe_dump({"services": {"backup": service}})
+    )
+    pinned = "docker.io/library/python@sha256:" + "a" * 64
+    for name, text in files.items():
+        (tmp_path / name).write_text(text.format(pinned=pinned))
+    found = problems(*configurations(tmp_path)["ops/compose.backup.yaml"])
+    reasons = ("built from an image that is not pinned to a digest", "has no build file to check")
+    assert found in ([f"ops/compose.backup.yaml:backup: {reason}"] for reason in reasons), found
