@@ -36,6 +36,7 @@ class Target:
     id: UUID
     author_key: str
     erased: bool
+    deleted: bool  # erased because it was deleted for everyone, not because it expired
     kind: str
 
 
@@ -68,6 +69,11 @@ def append_event(
         "INSERT INTO ingest.events (type, conversation_id, message_id) VALUES (%s, %s, %s)",
         (kind, conversation, message),
     )
+
+
+def deleted_for_everyone(message: DictRow) -> bool:
+    """Whether a delete was already applied. Expiry leaves derived text for a delete to redact."""
+    return message["erased_at"] is not None and message["erased_reason"] != "retention"
 
 
 class IngestStore:
@@ -436,7 +442,8 @@ class IngestStore:
         sent: int,
     ) -> Target | None:
         rows = connection.execute(
-            "SELECT m.id, m.from_me, m.author_key, m.erased_at, m.kind, i.value AS aci "
+            "SELECT m.id, m.from_me, m.author_key, m.erased_at, m.erased_reason, m.kind, "
+            "i.value AS aci "
             "FROM ingest.messages m LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
             "WHERE conversation_id = %s AND sent_ts_ms = %s",
             (conversation, sent),
@@ -450,7 +457,11 @@ class IngestStore:
             return None
         row = matching[0]
         return Target(
-            UUID(str(row["id"])), row["author_key"], row["erased_at"] is not None, row["kind"]
+            UUID(str(row["id"])),
+            row["author_key"],
+            row["erased_at"] is not None,
+            deleted_for_everyone(row),
+            row["kind"],
         )
 
     def _delete(
@@ -470,7 +481,7 @@ class IngestStore:
                 "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
                 (conversation, author, event.target_timestamp),
             )
-        if target is None or target.erased:
+        if target is None or target.deleted:
             return None
         self._erase(connection, conversation, target.id, target.author_key, event.target_timestamp)
         return target.id
@@ -607,7 +618,8 @@ class IngestStore:
         rows = connection.execute(
             "SELECT m.author_key, i.value AS aci FROM ingest.messages m "
             "LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
-            "WHERE conversation_id = %s AND sent_ts_ms = %s AND erased_at IS NULL",
+            "WHERE conversation_id = %s AND sent_ts_ms = %s "
+            "AND (erased_at IS NULL OR erased_reason = 'retention')",
             (conversation, sent),
         ).fetchall()
         for row in rows:
@@ -656,7 +668,8 @@ class IngestStore:
                 "e.conversation_id, e.message_id, e.contact_id, e.created_at "
                 "FROM ingest.events e JOIN ingest.conversations c ON c.id = e.conversation_id "
                 "WHERE e.seq > %s AND (c.enabled OR "
-                "e.type IN ('message.erased', 'message.quote_erased', 'message.edited')) "
+                "e.type IN ('message.erased', 'message.quote_erased', 'message.expired', "
+                "'message.edited')) "
                 "ORDER BY e.seq LIMIT %s",
                 (after, limit),
             ).fetchall()

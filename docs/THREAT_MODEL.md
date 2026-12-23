@@ -51,7 +51,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 
 ## Purge
 
-**Not built yet,** and neither are retention and encrypted backups. Until they are, message bodies are kept without limit, and a copy you make yourself is not encrypted. What follows is the design.
+**Not built yet,** and neither are encrypted backups. Until they are, a copy you make yourself is not encrypted. Retention erases message bodies after 90 days by default. What follows is the design.
 
 `purge contact` and `purge conversation` publish an event; each module deletes its rows and acknowledges; the purge is complete only when all have. Sinks retract. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. New tables are covered without editing the test. Backups expire within 14 days; the purge screen says so.
 

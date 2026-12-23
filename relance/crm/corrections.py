@@ -36,6 +36,17 @@ def prune_stale_corrections(
     )
 
 
+def erase_corrections(
+    connection: psycopg.Connection[tuple[object, ...]], conversation: UUID, message: UUID
+) -> None:
+    """Erase captured examples that used a message whose text is gone."""
+    connection.execute(
+        "DELETE FROM crm.corrections "
+        "WHERE conversation_id = %s AND source_message_ids @> ARRAY[%s]::uuid[]",
+        (conversation, message),
+    )
+
+
 class CorrectionStore:
     def __init__(self, url: str, protector: FieldProtector) -> None:
         self._url = url

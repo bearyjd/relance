@@ -2,8 +2,8 @@
 
 from alembic import op
 
-revision = "0025"
-down_revision = "0024"
+revision = "0026"
+down_revision = "0025"
 
 SIGNATURES = (
     "core.append_audit(text, uuid, jsonb)",
@@ -94,4 +94,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0025 needs a forward fix to preserve the audit log")
+    raise RuntimeError("Revision 0026 needs a forward fix to preserve the audit log")

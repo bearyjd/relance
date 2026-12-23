@@ -108,6 +108,19 @@ def test_expired_text_is_not_stored_again_beside_a_deletion() -> None:
     assert decided.new == [] and decided.erase == []
 
 
+def test_a_deletion_reaches_expired_messages_the_export_no_longer_shows() -> None:
+    rows = [Stored(uuid4(), place, "text", None, expired=True) for place in range(2)]
+    stored = {("a", NOW): rows}
+    # Both are still shown, so the deleted one is another message.
+    assert plan([text("one"), text("two"), text(None)], stored).erase == []
+    # One is missing. Which one cannot be told, so both count as deleted.
+    gone = plan([text("one"), text(None)], stored)
+    assert gone.erase == [row.id for row in rows] and gone.new == []
+    # Without a deletion mark the file is only shorter or older.
+    assert plan([text("one")], stored) == plan([text("two")], stored)
+    assert plan([text("one")], stored).erase == []
+
+
 @pytest.mark.parametrize("seed", range(300))
 def test_no_import_order_leaves_withdrawn_text_readable(seed: int) -> None:
     """One minute on a phone: messages are sent, edited and deleted between exports."""

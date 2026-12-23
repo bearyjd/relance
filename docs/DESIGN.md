@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction dispatch, purge, retention and backups. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction dispatch, purge and backups. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
 
 ## Accepted readings of the brief
 
@@ -54,7 +54,7 @@ flowchart LR
 | `signal-cli` | account keys | be reached over TCP |
 | `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
 | `ingest` | allowlist, messages, identity | send |
-| `worker` | event collection, source redactions, scheduled transitions; later extraction and retention | reach signal-cli, the gateway or a provider; decrypt message bodies |
+| `worker` | event collection, source redactions, scheduled transitions, retention; later extraction | reach signal-cli, the gateway or a provider; decrypt message bodies |
 | `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
 | `vault` | the Markdown vault volume | reach the network beyond Postgres; read a note except to deliver it |
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
@@ -315,7 +315,9 @@ disabled ones refuse. The web role has no write access to messages: two database
   row stays. Where there are more erased rows than such lines, no unknown line from that participant
   and time is stored, so an older export cannot bring the text back. An export does not say which
   message was deleted, so an edited message, or one missing from an older export, can be lost too if
-  it shares its written time with a deleted one.
+  it shares its written time with a deleted one. Expired messages have no text to compare: they count as
+  deleted when the export has such a line and fewer unknown lines than there are expired messages.
+  An edited or new line of the same time can hide such a deletion.
 - **Answers:** the same file with a different date order or participant is refused. It would add
   nothing, but the new answers would mislead later imports.
 - **Media** is stored as `[attachment]` or its caption. File names are dropped.
@@ -334,7 +336,13 @@ disabled ones refuse. The web role has no write access to messages: two database
   The browser admits two simultaneous searches per worker. A scan skips encrypted bodies over 256
   KiB and indicates the limit in the results. Candidate-origin notes require recorded source links.
   No embeddings in v1.
-- **Retention:** bodies 90 days; items and notes until purged. Not built yet: bodies are kept without limit.
+- **Retention:** bodies 90 days (`RELANCE_RETENTION_DAYS`), or `retention_days` of the conversation where
+  that is set; items and notes until purged. The age counts from when Relance stored the message, not from
+  the sent time, which the sender chooses: imported history is kept for the whole period after the import.
+  The worker erases bodies in batches, in disabled conversations too, along with attachment names, reactions,
+  queued extraction work and the correction examples that quote them. The row stays, so a second delivery, a
+  late edit or a new import cannot bring the text back. It publishes `message.expired`, which redacts nothing.
+  A delete-for-everyone that arrives after a body expired is still applied to the items and notes.
 
 ## LLM providers and redaction
 

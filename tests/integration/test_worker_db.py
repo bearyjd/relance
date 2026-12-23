@@ -49,7 +49,7 @@ class Stack:
         async def once() -> None:
             transport = httpx2.ASGITransport(app=create_app(self.store, TOKEN))
             reader = IngestReader("http://ingest", TOKEN, transport=transport)
-            jobs = build_jobs(self.worker, reader, crm=crm, knowledge=know)
+            jobs = build_jobs(self.worker, reader, crm=crm, knowledge=know, keep_days=90)
             try:
                 for job in jobs:
 
@@ -170,11 +170,12 @@ def test_every_worker_connection_bounds_a_vanished_database(
         "wake_items",
         "age_out_items",
         "expire_candidates",
+        "expire_bodies",
     }
     assert ExtractionQueue(stack.worker).pending() == 1
     DerivedRedactions(stack.worker).apply(SourceEvent("message.erased", scope, erased))
-    # Two for collection, one for each transition, one for health and one for a redaction.
-    assert len(settings) == 7
+    # Two for collection, one for each transition and retention, one for health, one redaction.
+    assert len(settings) == 8
     for used in settings:
         assert {name: used.get(name) for name in LIMITS} == {
             name: str(value) for name, value in LIMITS.items()

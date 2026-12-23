@@ -170,6 +170,9 @@ GRANTS = (
     # only as present or erased there: the worker holds no key to decrypt it. Candidate text is
     # readable because expiry looks for text left to trim.
     "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge TO relance_worker",
+    # Its only write to messages: erase bodies that are old enough.
+    "GRANT EXECUTE ON FUNCTION ingest.expire_bodies(timestamptz, integer, integer) "
+    "TO relance_worker",
     "GRANT SELECT ON core.compose_deployment TO relance_worker",
     "GRANT SELECT, UPDATE (seq) ON core.extraction_cursor TO relance_worker",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON core.extraction_pending TO relance_worker",

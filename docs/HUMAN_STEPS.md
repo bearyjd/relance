@@ -10,11 +10,12 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 |---|---|
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction stays off until you decide. No setting turns it on |
 | [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
-| [PR #74](https://github.com/bearyjd/relance/pull/74), purge: two high findings after three review rounds | Retention and backups wait for it |
+| [PR #74](https://github.com/bearyjd/relance/pull/74), purge: two high findings after three review rounds | Backups wait for it |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
 
 **Before you enable real conversations,** know that this version cannot purge a contact or
-conversation, never deletes old message bodies, and makes no backups. Delete-for-everyone does work.
+conversation, and makes no backups. Delete-for-everyone does work, and message text is erased after 90 days
+(see [Background worker](#background-worker)).
 
 ## 0. Try it with fictional data
 
@@ -320,7 +321,7 @@ back in it. Do not return a restored copy to service until those deletions have 
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0023:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0026:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -329,6 +330,8 @@ From a version before 22 December 2026 (database revision 0015 or earlier) to re
 - Set `RELANCE_WEB_ORIGIN`, or the links in highlights do not open on your phone.
 - Notes you saved earlier are written to the vault volume as Markdown files.
 - A command typed before the upgrade about an existing item is refused. Send it again.
+- Message text is erased for good 90 days after Relance stored it, counted from before the upgrade too.
+  To keep it longer, set `RELANCE_RETENTION_DAYS` in `.env` **before** you start the new version.
 - Wrong passwords are now counted in the database, so restarting the web service does not reset the limit.
 - Logs are one JSON object per line and leave out error text. PostgreSQL's log also leaves out ordinary
   errors.
@@ -367,7 +370,13 @@ the application services start. Use a fresh Compose project for a new deployment
 
 The `worker` service needs no setup. Set `RELANCE_CRM_ENABLED=false` or
 `RELANCE_KNOWLEDGE_ENABLED=false` in `.env` to stop that consumer's scheduled
-changes. Deletions still apply to both. Check it with:
+changes. Deletions still apply to both.
+
+It also erases message text 90 days after Relance stored it. Items, notes and vault files stay. Set
+`RELANCE_RETENTION_DAYS` in `.env` to a whole number from 1 to 3650 to change that; with any other value
+the worker does not start. Erased text cannot be brought back, not even by importing the chat again.
+
+Check it with:
 
 ```sh
 relance exec -T worker python -c \
@@ -375,8 +384,8 @@ relance exec -T worker python -c \
 ```
 
 It reports extraction dispatch as `disabled` and counts the messages waiting for it.
-The status is `degraded` while a job is failing or overdue. If a job stays overdue
-with no failures, it is hanging: restart the `worker` service.
+`retention` shows the job that erases old text. The status is `degraded` while a job is failing or
+overdue. If a job stays overdue with no failures, it is hanging: restart the `worker` service.
 
 ## Knowledge vault
 

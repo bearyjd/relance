@@ -19,7 +19,16 @@ SERVICES = frozenset(
     {"web", "ingest", "gateway", "worker", "relay", "vault", "initialize", "migrate"}
 )
 SOURCES = frozenset({"relance", "uvicorn", "asyncio", "httpx2", "psycopg", "alembic", "py"})
-JOBS = frozenset({"collect", "wake_items", "age_out_items", "expire_candidates", "deliver_vault"})
+JOBS = frozenset(
+    {
+        "collect",
+        "wake_items",
+        "age_out_items",
+        "expire_candidates",
+        "expire_bodies",
+        "deliver_vault",
+    }
+)
 EVENTS = frozenset(
     {
         "acknowledgement_not_confirmed",
