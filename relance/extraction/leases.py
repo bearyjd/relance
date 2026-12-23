@@ -65,6 +65,14 @@ class Leases:
         ).fetchone()
         return str(row["version"]) if row is not None else None
 
+    @staticmethod
+    def _takes_notes(connection: Connection, conversation: UUID) -> bool:
+        row = connection.execute(
+            "SELECT 1 FROM ingest.conversations WHERE id = %s AND knowledge_enabled",
+            (conversation,),
+        ).fetchone()
+        return row is not None
+
     def ready(self) -> list[UUID]:
         """List conversations with work past its retry delay, the longest waiting first."""
         with self._connect() as connection:
@@ -75,11 +83,21 @@ class Leases:
             ).fetchall()
         return [row["conversation_id"] for row in rows]
 
-    def claim(self, conversation: UUID, *, priority: bool = False) -> Lease | None:
+    def claim(
+        self,
+        conversation: UUID,
+        *,
+        priority: bool = False,
+        crm: bool = True,
+        knowledge: bool = True,
+    ) -> Lease | None:
+        """Lease ready work, unless no active consumer would use what this conversation holds."""
         with self._connect() as connection:
             now = self._locked_time(connection)
             permission = self._permission(connection, conversation)
-            if permission is None:
+            if permission is None or not (
+                crm or (knowledge and self._takes_notes(connection, conversation))
+            ):
                 return None
             active = connection.execute(
                 "SELECT 1 FROM core.extraction_pending WHERE conversation_id = %s "

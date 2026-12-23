@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from relance.knowledge.dispatch import Deferred, PendingResponse, SubmissionPermit
 
+from .output import MAX_ITEMS, MAX_KNOWLEDGE, MAX_RESOLUTIONS
 from .provider import ExtractionInput, Message, OpenItem
 
 
@@ -125,7 +126,7 @@ class FakeLLM:
                     if resolution is not None:
                         resolutions[open_item["ref"]] = resolution
         return {
-            "items": items[:10],
-            "knowledge": knowledge[:10],
-            "resolutions": list(resolutions.values())[:20],
+            "items": items[:MAX_ITEMS],
+            "knowledge": knowledge[:MAX_KNOWLEDGE],
+            "resolutions": list(resolutions.values())[:MAX_RESOLUTIONS],
         }

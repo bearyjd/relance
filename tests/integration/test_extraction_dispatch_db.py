@@ -351,13 +351,42 @@ def test_a_message_too_long_to_extract_does_not_hold_up_the_others(
 
 def test_a_batch_over_the_request_limit_is_split(database_url: str, role: str) -> None:
     chat, model = Chat(database_url), Model()
-    for number in range(20):
+    # Half of them is fewer than an answer can hold, so each message is sent once.
+    for number in range(18):
         chat.them(f"Could you send survey {number}" + " really" * 1500)
     runs = 0
     while step(chat, role, model):
         runs += 1
-    assert runs > 1 and len(chat.items()) == 20 and chat.pending() == set()
-    assert sum(len(prompt["new"]) for prompt in model.prompts) == 20
+    assert runs > 1 and len(chat.items()) == 18 and chat.pending() == set()
+    assert sum(len(prompt["new"]) for prompt in model.prompts) == 18
+
+
+def test_more_requests_than_one_answer_can_hold_are_all_stored(
+    database_url: str, role: str
+) -> None:
+    chat, model = Chat(database_url), Model()
+    asks = [f"Could you send survey {number}" for number in range(20)]
+    notes = [f"We decided to use fixture {number}" for number in range(12)]
+    for text in asks + notes:
+        chat.them(text)
+    while step(chat, role, model):
+        pass
+    assert sorted(chat.summaries()) == sorted((text, "open") for text in asks)
+    assert sorted(text for text, _ in chat.candidates()) == sorted(notes)
+    assert chat.pending() == set()
+
+
+def test_work_waits_for_the_crm_where_knowledge_is_off(database_url: str, role: str) -> None:
+    chat, model = Chat(database_url, knowledge=False), Model()
+    source = chat.message(chat.them("Could you send the pretend survey"))
+    assert step(chat, role, model, crm=False) == 0
+    assert step(chat, role, model, crm=False, knowledge=False) == 0
+    [row] = chat.rows("SELECT message_id, attempts, lease_id FROM core.extraction_pending")
+    assert row == {"message_id": source, "attempts": 0, "lease_id": None}
+    assert model.prompts == []
+    assert step(chat, role, model) == 1
+    assert chat.summaries() == [("Could you send the pretend survey", "open")]
+    assert chat.pending() == set()
 
 
 @pytest.mark.parametrize("crm", [True, False])

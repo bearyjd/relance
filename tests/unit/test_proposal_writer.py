@@ -94,6 +94,7 @@ class Database:
             "all_later": later,
             "waiting": False,
             "quoted": [],
+            "unquoted": True,
             "astray": False,
             "sent": NOW,
         }
@@ -347,8 +348,12 @@ def test_resolution_needs_the_right_author_order_and_an_unambiguous_item(settle:
         closed = {**rival, "status": "done", "closed_at": NOW + timedelta(minutes=minutes)}
         assert run(Database([stored(), closed]), resolution()) == (1, [event])
     linked = Database([stored(), rival])
-    linked.order["quoted"] = [ITEM]
+    linked.order.update(quoted=[ITEM], unquoted=False)
     assert run(linked, resolution()) == (1, ["auto_done"])
+    # Another cited message without a quote may have meant the rival.
+    mixed = Database([stored(), rival])
+    mixed.order["quoted"] = [ITEM]
+    assert run(mixed, resolution()) == (1, ["maybe_done"])
     astray = Database([stored()])
     astray.order["astray"] = True
     assert run(astray, resolution()) == (1, ["maybe_done"])
@@ -359,7 +364,7 @@ def test_resolution_needs_the_right_author_order_and_an_unambiguous_item(settle:
         assert run(unsure, resolution()) == (1, ["maybe_done"])
     for quoted in ([rival["id"]], [ITEM, rival["id"]], [uuid4()]):
         other = Database([stored(), rival])
-        other.order["quoted"] = quoted
+        other.order.update(quoted=quoted, unquoted=False)
         assert run(other, resolution()) == (1, ["maybe_done"])
 
 

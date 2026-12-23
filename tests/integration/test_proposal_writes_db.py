@@ -1475,6 +1475,54 @@ def test_a_reply_does_not_close_an_item_while_an_earlier_request_waits(
     assert chat.items()[0]["status"] == "done"
 
 
+@pytest.mark.parametrize("stored", [True, False])
+def test_a_quote_does_not_speak_for_an_unquoted_reply(database_url: str, stored: bool) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.them("Could you book the room")
+    if stored:
+        assert chat.write(answer([{**ROOM, "sources": ["m2"]}])) == Written(1, 0, 0)
+    else:
+        chat.defer()
+    chat.me("Which survey?", quote=(chat.contact, survey))
+    chat.me("Done")
+    prepared = chat.prepare()
+    both = sorted(prepared.window.new_sources)
+    assert chat.commit(prepared, answer((), [settled(1, *both)])) == Written(0, 1, 0)
+    item = chat.items()[0]
+    assert (item["status"], item["maybe_done"]) == ("open", True)
+    # Replies that all quote the request still close it.
+    chat.me("Here it is", quote=(chat.contact, survey))
+    chat.me("And the second page", quote=(chat.contact, survey))
+    prepared = chat.prepare()
+    both = sorted(prepared.window.new_sources)
+    assert chat.commit(prepared, answer((), [settled(1, *both)])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
+def test_an_unquoted_reply_from_before_a_waiting_request_still_counts(database_url: str) -> None:
+    chat = Chat(database_url)
+    survey = chat.them("Could you send the survey")
+    assert chat.write(answer([SURVEY])) == Written(1, 0, 0)
+    chat.me("Done")
+    prepared = chat.prepare()
+    chat.leases.release(prepared.lease)
+    waiting = chat.message(chat.them("Could you book the room"))
+    chat.me("Here it is", quote=(chat.contact, survey))
+    chat.collect()
+    chat.run(
+        "UPDATE core.extraction_pending SET ready_at = now() + interval '1 hour' "
+        "WHERE message_id = %s",
+        waiting,
+    )
+    prepared = chat.prepare()
+    both = sorted(prepared.window.new_sources)
+    assert len(both) == 2
+    assert chat.commit(prepared, answer((), [settled(1, *both)])) == Written(0, 1, 0)
+    assert chat.items()[0]["status"] == "done"
+
+
 def test_a_message_sent_after_the_reply_does_not_make_it_doubtful(database_url: str) -> None:
     chat = Chat(database_url)
     chat.them("Could you send the survey")

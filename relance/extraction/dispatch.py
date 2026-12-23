@@ -20,6 +20,7 @@ from relance.logs import log_event
 from .fake import FakeLLM
 from .leases import Lease, Leases
 from .materialize import ProposalWriter
+from .output import ExtractionOutput
 from .pipeline import ExtractionPipeline
 from .provider import LLMProvider
 from .reader import IngestReader
@@ -53,26 +54,19 @@ class Extractor:
         """Try one segment of each waiting conversation and return how many were stored."""
         stored = 0
         for conversation in await asyncio.to_thread(self._leases.ready):
-            lease = await asyncio.to_thread(self._leases.claim, conversation)
+            lease = await asyncio.to_thread(
+                self._leases.claim, conversation, crm=self._crm, knowledge=self._knowledge
+            )
             if lease is not None:
                 stored += await self._segment(lease)
         return stored
 
     async def _segment(self, lease: Lease) -> bool:
         try:
-            while True:
-                try:
-                    window = await self._window(lease)
-                    break
-                except UnavailableWindow:
-                    if len(lease.jobs) == 1:
-                        raise
-                    # One unreadable message, or too much text, must not hold up the others.
-                    half = len(lease.jobs) // 2
-                    lease = await asyncio.to_thread(self._leases.narrow, lease, half)
-            output = await self._pipeline.extract(
-                window.prompt, crm_enabled=self._crm, knowledge_enabled=self._knowledge
-            )
+            while (read := await self._read(lease)) is None:
+                half = len(lease.jobs) // 2
+                lease = await asyncio.to_thread(self._leases.narrow, lease, half)
+            window, output = read
             await asyncio.to_thread(
                 self._writer.commit,
                 lease,
@@ -87,6 +81,26 @@ class Extractor:
             await asyncio.to_thread(self._leases.defer, lease)
             return False
         return True
+
+    async def _read(self, lease: Lease) -> tuple[Window, ExtractionOutput] | None:
+        """Extract the leased messages, or return None if fewer must be tried."""
+        divisible = len(lease.jobs) > 1
+        try:
+            window = await self._window(lease)
+        except UnavailableWindow:
+            if divisible:
+                # One unreadable message, or too much text, must not hold up the others.
+                return None
+            raise
+        output = await self._pipeline.extract(
+            window.prompt, crm_enabled=self._crm, knowledge_enabled=self._knowledge
+        )
+        if output.at_limit:
+            if divisible:
+                # The commit acknowledges every message, also one whose request was left out.
+                return None
+            log_event(logger, logging.WARNING, "extraction_output_at_limit")
+        return window, output
 
     async def _window(self, lease: Lease) -> Window:
         fresh = {job.message_id for job in lease.jobs}

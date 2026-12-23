@@ -36,6 +36,25 @@ def test_claim_does_not_load_jobs_for_disabled_or_currently_leased_conversations
     assert connection.execute.call_count == 4
 
 
+@pytest.mark.parametrize("knowledge", [True, False])
+def test_work_that_no_active_consumer_would_use_is_not_leased(
+    monkeypatch: pytest.MonkeyPatch, knowledge: bool
+) -> None:
+    manager = MagicMock()
+    connection = manager.__enter__.return_value
+    monkeypatch.setattr(Leases, "_connect", lambda _: manager)
+    connection.execute.side_effect = [
+        response(row={"seq": 0}),
+        response(row={"stamp": NOW}),
+        response(row={"version": "41"}),
+        response(),
+    ]
+    assert Leases("unused").claim(uuid4(), crm=False, knowledge=knowledge) is None
+    statements = [call.args[0] for call in connection.execute.call_args_list]
+    assert len(statements) == (4 if knowledge else 3)
+    assert not any("extraction_pending" in statement for statement in statements)
+
+
 def test_lease_retries_only_current_generation_and_release_preserves_work(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -665,8 +665,9 @@ class _Batch:
             )
         }
         quoted = set(order["quoted"])
+        # A quote speaks only for its own message. Any unquoted one may have meant a rival.
         linked = not order["astray"] and (
-            item.id in quoted and not rivals & quoted if quoted else not rivals
+            not rivals if order["unquoted"] else item.id in quoted and not rivals & quoted
         )
         if (
             entry.confidence >= MIN_CLOSE_CONFIDENCE
@@ -736,20 +737,22 @@ class _Batch:
                        COALESCE((SELECT max(at) FROM crm.item_events
                                   WHERE item_id = %(item)s AND actor = 'user'
                                     AND event IN ('reopen', 'undo')), '-infinity') AS reopened,
-                       bool_or(quote_author_key IS NOT NULL) AS quotes
+                       bool_or(quote_author_key IS NULL) AS unquoted
                   FROM evidence
             )
             SELECT COALESCE(span.last >= span.stated AND span.last > span.reopened, false) AS later,
                    COALESCE(span.first >= span.stated AND span.first > span.reopened, false)
                        AS all_later,
                    span.first AS sent,
-                   -- The evidence may answer an earlier message that is still waiting. A quote
-                   -- rules that out, unless the quoted message itself is waiting.
-                   EXISTS (SELECT 1 FROM waiting WHERE waiting.sent_at <= span.last
-                              AND (NOT span.quotes OR EXISTS (
-                                  SELECT 1 FROM evidence
-                                   WHERE evidence.quote_author_key = waiting.author_key
-                                     AND evidence.quote_ts_ms = waiting.sent_ts_ms))) AS waiting,
+                   span.unquoted,
+                   -- Each cited message may answer an earlier one that is still waiting. Its own
+                   -- quote rules that out, unless the quoted message itself is waiting.
+                   EXISTS (SELECT 1 FROM waiting JOIN evidence
+                               ON CASE WHEN evidence.quote_author_key IS NULL
+                                       THEN waiting.sent_at <= evidence.sent_at
+                                       ELSE waiting.author_key = evidence.quote_author_key
+                                        AND waiting.sent_ts_ms = evidence.quote_ts_ms
+                                  END) AS waiting,
                    -- A quote of anything but this item's own messages points elsewhere. So does
                    -- one whose target was erased or never stored.
                    EXISTS (SELECT 1 FROM evidence WHERE evidence.quote_lost OR (

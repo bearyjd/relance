@@ -13,6 +13,7 @@ from relance.extraction import dispatch
 from relance.extraction.dispatch import Extractor, simulated
 from relance.extraction.fake import FakeLLM
 from relance.extraction.leases import Lease, Work
+from relance.extraction.provider import ExtractionInput
 from relance.extraction.reader import ConversationPolicy, Message, Snapshot
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
@@ -111,6 +112,7 @@ def test_knowledge_alone_sees_no_items_or_corrections(monkeypatch: pytest.Monkey
     rig.corrections.load.assert_not_called()
     rig.connect.assert_not_called()
     assert rig.writer.commit.call_args.kwargs == {"crm_enabled": False, "knowledge_enabled": True}
+    assert rig.leases.claim.call_args.kwargs == {"crm": False, "knowledge": True}
 
 
 @pytest.mark.parametrize("where", ["provider", "writer", "corrections"])
@@ -147,6 +149,44 @@ def test_an_unreadable_message_is_narrowed_down_and_deferred_alone(
     [deferred] = rig.leases.defer.call_args.args
     assert deferred.jobs == held.jobs[:1]
     rig.writer.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("section", "count"), [("items", 10), ("knowledge", 10), ("resolutions", 20)]
+)
+def test_a_full_output_is_not_committed_until_one_message_is_left(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, section: str, count: int
+) -> None:
+    rig, held = Rig(monkeypatch), lease(5)
+    sizes = []
+
+    def full(request: ExtractionInput) -> object:
+        sizes.append(len(request["new"]))
+        cited = {"sources": [request["new"][0]["mid"]], "confidence": 0.9}
+        rows: dict[str, dict[str, object]] = {
+            "items": {
+                "kind": "fyi",
+                "who": "me",
+                "summary": "Synthetic",
+                "directed_at_me": True,
+                "due_date": None,
+                "due_hint": None,
+                "same_as": None,
+            },
+            "knowledge": {"kind": "decision", "subject": "Synthetic", "text": "Synthetic"},
+            "resolutions": {"ref": 1, "outcome": "done"},
+        }
+        nothing: dict[str, object] = {"items": [], "knowledge": [], "resolutions": []}
+        return {**nothing, section: [{**rows[section], **cited}] * count}
+
+    rig.provider.extract.side_effect = full
+    assert rig.run(held) == 1
+    assert sizes == [5, 2, 1]
+    [call] = rig.writer.commit.call_args_list
+    assert call.args[0].jobs == held.jobs[:1] and len(call.args[2][section]) == count
+    # What a single message may have lost is at least reported.
+    assert caplog.text.count("extraction_output_at_limit") == 1
+    rig.leases.defer.assert_not_called()
 
 
 def test_a_failure_to_defer_reaches_the_job_runner(monkeypatch: pytest.MonkeyPatch) -> None:
