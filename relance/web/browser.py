@@ -455,7 +455,7 @@ def create_app(
             )
         }
         action = owner_actions.get(values["action"])
-        if action is None:
+        if action is None and values["action"] != "still_open":
             raise HTTPException(status_code=422, detail="Unknown item action")
         try:
             shown_at = datetime.fromisoformat(values["version"])
@@ -469,6 +469,15 @@ def create_app(
         until = datetime.now(UTC) + timedelta(hours=24) if action == Action.SNOOZE else None
 
         def apply(transaction: psycopg.Connection[DictRow]) -> bool:
+            if action is None:
+                items.keep_open(
+                    conversation,
+                    ref,
+                    transaction=transaction,
+                    expected_updated_at=shown_at,
+                    expected_sources=values["evidence"],
+                )
+                return True
             items.apply_owner_action(
                 conversation,
                 ref,
