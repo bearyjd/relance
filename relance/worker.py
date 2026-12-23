@@ -44,6 +44,7 @@ class Job:
     run: Callable[[datetime], Awaitable[int]]
     batch: int = BATCH
     section: str = "jobs"  # where /healthz reports it
+    max_retry: float = MAX_RETRY
 
 
 @dataclass
@@ -72,7 +73,7 @@ class Worker:
             handled = await job.run(now)
         except Exception as error:
             state.failures += 1
-            delay = min(MAX_RETRY, FIRST_RETRY * 2.0 ** min(state.failures - 1, 10))
+            delay = min(job.max_retry, FIRST_RETRY * 2.0 ** min(state.failures - 1, 10))
             # Driver and HTTP messages can quote rows or URLs, so log only the error class.
             log_event(
                 logger,
@@ -122,16 +123,18 @@ class Worker:
 def build_jobs(
     url: str, ingest: IngestReader, *, crm: bool, knowledge: bool, keep_days: int
 ) -> list[Job]:
-    """List the jobs to run. Collection also applies erasures and purges, so it is always on.
+    """List the jobs to run. Collection also applies erasures, so it is always on.
 
-    Retention covers every stored body and draft, so it runs whichever consumers are on.
+    Purges and retention cover all stored data, so they run whichever consumers are on.
     """
     queue, items, candidates = ExtractionQueue(url), ItemStore(url), CandidateStore(url)
 
     async def collect(_: datetime) -> int:
-        # Neither may hold up the other: a purge needs no ingest service, and a purge that
-        # fails must not delay erasures or other purges. Its error is still reported and
-        # retried. A second failure ends the steps, as each can take the whole time limit.
+        return await collect_events(queue, ingest, limit=BATCH)
+
+    async def purge(_: datetime) -> int:
+        # A purge that fails must not delay the others, and is still reported and retried. A
+        # second failure ends the steps, as each can take the whole time limit.
         failure = None
         more = False
         for _step in range(PURGE_STEPS):
@@ -144,10 +147,9 @@ def build_jobs(
                 continue
             if not more:
                 break
-        collected = await collect_events(queue, ingest, limit=BATCH)
         if failure is not None:
             raise failure
-        return BATCH if more else collected
+        return BATCH if more else 0
 
     async def wake(now: datetime) -> int:
         return await asyncio.to_thread(items.apply_due, Action.WAKE, now=now, limit=BATCH)
@@ -166,6 +168,9 @@ def build_jobs(
 
     jobs = [
         Job("collect", 5, collect),
+        # The database makes a failed purge wait. The job itself must not wait longer each time,
+        # or one purge that keeps failing would hold up the others.
+        Job("advance_purges", 5, purge, section="purge", max_retry=FIRST_RETRY),
         Job("expire_bodies", 600, retain, section="retention"),
         Job("prune_drafts", 30, prune, section="retention"),
     ]

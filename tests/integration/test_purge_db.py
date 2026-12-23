@@ -12,6 +12,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +33,7 @@ from psycopg.rows import dict_row
 from sqlalchemy.engine import make_url
 
 from relance.db.fields import Field, FieldProtector, InvalidProtectedField
+from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
 from relance.extraction.dispatch import simulated
@@ -41,6 +43,7 @@ from relance.extraction.queue import ExtractionQueue, IngestEvent
 from relance.extraction.reader import IngestReader, IngestReadError
 from relance.ingest.app import create_app as ingest_app
 from relance.ingest.identity import ContactBook
+from relance.ingest.matrix import BridgeUnavailable, MatrixReader, sync_once
 from relance.ingest.matrix_events import Edit, Message, Redaction
 from relance.ingest.matrix_store import MatrixStore, author_value
 from relance.ingest.store import IngestStore
@@ -54,7 +57,8 @@ from relance.web.contacts import Contacts
 from relance.web.label_file import LabelFile
 from relance.web.labelling import FIELDS, Labelling
 from relance.web.purges import Purges
-from relance.worker import build_jobs
+from relance.worker import Worker, build_jobs
+from scripts.matrix_simulator import API, ORIGIN, Homeserver
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
 HOST = "relance.example.test"
@@ -359,9 +363,14 @@ class World:
         return scope
 
     def follow(self, room: str, *events: Message | Edit | Redaction, **names: str) -> None:
-        MatrixStore(self.admin, self.protector, OWNER, {MATRIX_OWNER}, {MATRIX_BOT}).apply(
+        store = self.bridge()
+        store.apply(
             room, events, {f"@whatsapp_{key}:example.test": name for key, name in names.items()}
         )
+        store.save_cursor("s0")
+
+    def bridge(self) -> MatrixStore:
+        return MatrixStore(self.admin, self.protector, OWNER, {MATRIX_OWNER}, {MATRIX_BOT})
 
     def approve(self, scope: UUID, made: dict[str, Any]) -> UUID:
         status, note, code, _ = self.rows(
@@ -583,19 +592,19 @@ class World:
         )
 
     def collect(self, *, broken: bool = False) -> None:
-        """Run the deployed collection job, as the worker's role, until it is idle."""
+        """Run the deployed purge and collection jobs, as the worker's role, until idle."""
 
         async def run() -> None:
             transport = httpx2.ASGITransport(app=ingest_app(self.ingest, TOKEN))
             reader = IngestReader(
                 "http://ingest", "wrong" if broken else TOKEN, transport=transport
             )
-            job = build_jobs(self.urls["worker"], reader, crm=False, knowledge=False, keep_days=90)[
-                0
-            ]
+            jobs = build_jobs(self.urls["worker"], reader, crm=False, knowledge=False, keep_days=90)
             try:
-                while await job.run(datetime.now(UTC)) >= job.batch:
-                    pass
+                for name in ("advance_purges", "collect"):
+                    job = next(job for job in jobs if job.name == name)
+                    while await job.run(datetime.now(UTC)) >= job.batch:
+                        pass
             finally:
                 await reader.aclose()
 
@@ -1043,6 +1052,29 @@ def test_a_busy_database_refuses_the_request_and_records_nothing(world: World) -
     assert world.identity(world.dana) == (world.dana_identity, world.dana_contact)
 
 
+def test_a_purge_request_never_outlasts_what_signal_ingest_waits_for(world: World) -> None:
+    """Two waits under the limit each must not add up while the first conversation is locked."""
+    chats = [key for (key,) in world.rows("SELECT id FROM ingest.conversations ORDER BY id")]
+
+    def hold(chat: UUID, seconds: float, ready: threading.Event) -> None:
+        with psycopg.connect(world.admin) as other:
+            other.execute("SELECT 1 FROM ingest.conversations WHERE id = %s FOR SHARE", (chat,))
+            ready.set()
+            time.sleep(seconds)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for chat, seconds in ((chats[-2], 3.5), (chats[-1], 7)):
+            ready = threading.Event()
+            pool.submit(hold, chat, seconds, ready)
+            assert ready.wait(5)
+        asked = pool.submit(world.purge, "contact", world.dana_contact)
+        time.sleep(0.5)
+        with psycopg.connect(world.admin, **LIMITS) as ingest:
+            ingest.execute("SELECT 1 FROM ingest.conversations WHERE id = %s FOR UPDATE", chats[:1])
+        assert asked.result() == 503
+    assert world.rows("SELECT 1 FROM core.purges") == []
+
+
 def test_the_owner_sees_the_scope_and_must_confirm_exactly_that(world: World) -> None:
     page = world.page("contact", world.dana_contact)
     for shown in (f"Dana {CANARY}", f"WhatsApp {CANARY}", f"Bridged {CANARY}", "Example team"):
@@ -1229,6 +1261,51 @@ def test_a_failing_purge_neither_blocks_the_others_nor_is_given_up(world: World)
     world.rows("UPDATE core.purges SET retry_at = now() WHERE cleared_at IS NULL")
     world.finish()
     assert world.left() == []
+
+
+def test_a_purge_that_keeps_failing_slows_neither_collection_nor_other_purges(
+    world: World,
+) -> None:
+    """The jobs run as the worker schedules them, with the waiting taken out."""
+    world.rows(
+        "CREATE FUNCTION public.refuse() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN RAISE EXCEPTION 'synthetic'; END $$"
+    )
+    world.rows(
+        "CREATE TRIGGER refuse BEFORE DELETE ON ingest.conversations FOR EACH ROW "
+        "WHEN (OLD.type = 'group') EXECUTE FUNCTION public.refuse()"
+    )
+    assert world.purge("conversation", world.team) == 303
+
+    async def run() -> None:
+        transport = httpx2.ASGITransport(app=ingest_app(world.ingest, TOKEN))
+        reader = IngestReader("http://ingest", TOKEN, transport=transport)
+        jobs = build_jobs(world.urls["worker"], reader, crm=False, knowledge=False, keep_days=90)
+        collect, purge = jobs[:2]
+        worker = Worker(jobs)
+        failed = 0
+        for turn in range(8):
+            world.say(world.robin, f"Turn {turn}", group=None)
+            assert await worker.step(collect) == collect.every
+            assert worker.states["collect"].failures == 0
+            assert ExtractionQueue(world.urls["worker"]).cursor() == world.value(
+                "SELECT max(seq) FROM ingest.events"
+            )
+            if turn == 6:
+                assert world.purge("contact", world.dana_contact) == 303
+            waited = await worker.step(purge)
+            assert waited <= 5
+            failed += worker.states["advance_purges"].failures > 0
+            if turn < 6:  # the worst case: it is due again at every run
+                world.rows("UPDATE core.purges SET retry_at = now()")
+        await reader.aclose()
+        assert failed >= 6
+
+    asyncio.run(run())
+    assert world.rows("SELECT kind, cleared_at IS NULL FROM core.purges ORDER BY requested_at") == [
+        ("conversation", True),
+        ("contact", False),
+    ]
 
 
 def test_everyone_can_be_purged_from_the_web_pages(
@@ -1427,6 +1504,92 @@ def test_a_bridged_one_to_one_room_goes_whole_with_its_contact(world: World, tra
         world.value("SELECT count(*) FROM ingest.messages WHERE conversation_id = %s", group) == 3
     )
     assert world.identity(author_value(world.protector, QUINN))[0] != identity
+
+
+def test_a_bridge_read_that_is_repeated_does_not_bring_back_a_purged_person(world: World) -> None:
+    """One room fails, so the position is not saved and the others are read again."""
+    server, broken = Homeserver(), "!broken:example.test"
+    server.names = {QUINN: "Quinn Secretname", "@whatsapp_robin:example.test": "Robin Bridged"}
+    group = world.bridged(GROUP, "group", "Bridged group")
+    world.bridged(broken, "group", "Another group")
+    stamp = time.time_ns() // 1_000_000 + 60_000
+    robin = "@whatsapp_robin:example.test"
+    hers = server.message(GROUP, QUINN, "SECRET old text", stamp)
+    withdrawn = server.message(GROUP, QUINN, "SECRET withdrawn", stamp + 1)
+    answer = {"m.relates_to": {"m.in_reply_to": {"event_id": hers}}}
+    reply = server.message(GROUP, robin, "Robin stays", stamp + 2, **answer)
+    edit = server.edit(GROUP, QUINN, hers, "SECRET edit", stamp + 3)
+    server.redact(GROUP, withdrawn, stamp + 4, QUINN)
+    # More than one response holds, so the adapter has to ask for this room's history.
+    for number in range(101):
+        server.message(broken, robin, f"Number {number}", stamp + number)
+    failing = True
+
+    def answers(request: httpx2.Request) -> httpx2.Response:
+        if failing and request.url.path == f"{API}/rooms/{broken}/messages":
+            return httpx2.Response(502)
+        return server.handle(request)
+
+    async def read() -> None:
+        reader = MatrixReader(ORIGIN, TOKEN, transport=httpx2.MockTransport(answers))
+        try:
+            await sync_once(reader, world.bridge())
+        finally:
+            await reader.close()
+
+    def linked() -> dict[str, bool]:
+        return dict(
+            world.rows(
+                "SELECT event_id, message_id IS NOT NULL FROM ingest.bridge_events "
+                "WHERE conversation_id = %s",
+                group,
+            )
+        )
+
+    world.rows("UPDATE ingest.bridge_cursor SET since = 's0'")
+    with pytest.raises(BridgeUnavailable):
+        asyncio.run(read())
+    identity, contact = world.identity(author_value(world.protector, QUINN))
+    assert linked() == {hers: True, withdrawn: True, reply: True, edit: True}
+    world.traces = {
+        "SECRET",
+        "Secretname",
+        author_value(world.protector, QUINN),
+        *map(str, (identity, contact)),
+    }
+    assert world.purge("contact", contact) == 303
+    with pytest.raises(BridgeUnavailable):
+        asyncio.run(read())
+    world.finish()
+    # Only the random IDs of events that can still be read again are left.
+    assert world.left() == []
+    assert linked() == {hers: False, withdrawn: False, reply: True, edit: False}
+    with pytest.raises(BridgeUnavailable):
+        asyncio.run(read())
+    world.finish()
+    assert linked() == {hers: False, withdrawn: False, reply: True, edit: False}
+
+    failing = False
+    asyncio.run(read())
+    world.finish()
+    world.traces |= {hers + '"', withdrawn + '"', edit + '"'}
+    assert world.left() == []
+    assert linked() == {reply: True}
+    assert [row["text"] for row in world.ingest.messages(group, 100) or []] == ["Robin stays"]
+    # What she writes from now on is new.
+    server.message(GROUP, QUINN, "A new message", stamp + 200)
+    asyncio.run(read())
+    assert world.identity(author_value(world.protector, QUINN))[0] != identity
+
+
+def test_a_purge_keeps_no_event_id_once_the_bridge_has_caught_up(world: World) -> None:
+    stamp = time.time_ns() // 1_000_000 + 60_000
+    group = world.bridged(
+        GROUP, "group", "Bridged group", Message("$q1", QUINN, stamp, "text", "Hi"), quinn="Quinn"
+    )
+    assert world.purge("contact", world.identity(author_value(world.protector, QUINN))[1]) == 303
+    world.collect()
+    assert world.rows("SELECT 1 FROM ingest.bridge_events WHERE conversation_id = %s", group) == []
 
 
 def test_a_bridged_direct_room_with_other_people_keeps_their_messages(world: World) -> None:

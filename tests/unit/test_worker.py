@@ -94,10 +94,29 @@ def test_registry_rejects_duplicates_and_follows_the_consumer_settings() -> None
         return [job.name for job in jobs]
 
     crm, knowledge = ["wake_items", "age_out_items"], ["expire_candidates"]
-    assert names(True, True) == ["collect", "expire_bodies", "prune_drafts", *crm, *knowledge]
-    assert names(False, True) == ["collect", "expire_bodies", "prune_drafts", *knowledge]
-    assert names(True, False) == ["collect", "expire_bodies", "prune_drafts", *crm]
-    assert names(False, False) == ["collect", "expire_bodies", "prune_drafts"]
+    assert names(True, True) == [
+        "collect",
+        "advance_purges",
+        "expire_bodies",
+        "prune_drafts",
+        *crm,
+        *knowledge,
+    ]
+    assert names(False, True) == [
+        "collect",
+        "advance_purges",
+        "expire_bodies",
+        "prune_drafts",
+        *knowledge,
+    ]
+    assert names(True, False) == [
+        "collect",
+        "advance_purges",
+        "expire_bodies",
+        "prune_drafts",
+        *crm,
+    ]
+    assert names(False, False) == ["collect", "advance_purges", "expire_bodies", "prune_drafts"]
 
 
 def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,7 +138,7 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     async def run() -> list[int]:
         return [await job.run(NOW) for job in jobs]
 
-    assert asyncio.run(run()) == [3, 4, 5, 1, 1, 2]
+    assert asyncio.run(run()) == [3, 0, 4, 5, 1, 1, 2]
     calls = items.return_value.apply_due.call_args_list
     assert [call.args[0] for call in calls] == [Action.WAKE, Action.AGED_OUT]
     assert all(call.kwargs == {"now": NOW, "limit": 100} for call in calls)
@@ -128,7 +147,7 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     prune.assert_called_once_with("unused")
 
 
-def test_purge_steps_and_collection_do_not_hold_each_other_up(
+def test_a_failing_purge_leaves_the_others_and_collection_their_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     queue, collected = MagicMock(), AsyncMock(return_value=3)
@@ -136,25 +155,32 @@ def test_purge_steps_and_collection_do_not_hold_each_other_up(
     monkeypatch.setattr("relance.worker.collect_events", collected)
     step = queue.return_value.advance_purge
     ingest = cast(IngestReader, MagicMock())
-    job = build_jobs("unused", ingest, crm=False, knowledge=False, keep_days=90)[0]
+    jobs = build_jobs("unused", ingest, crm=False, knowledge=False, keep_days=90)
+    collect, job = jobs[:2]
+    assert (collect.name, job.name, job.section) == ("collect", "advance_purges", "purge")
 
     async def run() -> int:
         return await job.run(NOW)
 
     step.side_effect = [True, True, False]
-    assert asyncio.run(run()) == 3
+    assert asyncio.run(run()) == 0
     assert step.call_count == 3
     # More steps are waiting than one run takes, so the job runs again at once.
     step.reset_mock(side_effect=True)
     step.return_value = True
     assert asyncio.run(run()) == job.batch
     assert step.call_count == PURGE_STEPS
-    # A failing purge is reported only after the erasures in the feed were applied.
-    collected.reset_mock()
+    # However often it fails, the next run is no later, and collection does not notice.
     step.side_effect = psycopg.OperationalError("synthetic")
-    with pytest.raises(psycopg.OperationalError):
-        asyncio.run(run())
-    collected.assert_awaited_once()
+    worker = Worker(jobs, clock=lambda: NOW)
+
+    async def alternate() -> list[tuple[float, float]]:
+        return [(await worker.step(job), await worker.step(collect)) for _ in range(8)]
+
+    assert asyncio.run(alternate()) == [(5, 5)] * 8
+    assert worker.states["advance_purges"].failures == 8
+    assert worker.states["collect"].failures == 0
+    assert collected.await_count == 8
     # One failure leaves the other purges their turn. A second one ends the steps.
     for answers, calls in (
         ([psycopg.OperationalError("synthetic"), True, False], 3),

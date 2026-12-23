@@ -411,7 +411,8 @@ suggested reply; without it, drafts are unavailable. A live stack with this file
 start. The overlay also gives the worker the field key and more database rights. To take both back,
 run `up -d` without it.
 
-`retention` shows the jobs that erase old text and unsent drafts. The status is `degraded` while a job is failing or
+`retention` shows the jobs that erase old text and unsent drafts, and `purge` the job that works through
+purges. The status is `degraded` while a job is failing or
 overdue. If a job stays overdue with no failures, it is hanging: restart the `worker` service.
 
 ## Knowledge vault
@@ -436,7 +437,8 @@ or for a retry. While `retrying` is above zero, look for `vault_delivery_failed`
 Use the Purge link on a contact's page or in Settings. For someone without a contact page, use "Choose a
 contact to purge" in Settings. The worker does the removing, and Settings shows the purge until the
 vault has finished too. A WhatsApp chat in which only you wrote is not linked to anyone: purge it
-from Settings. If one stays there, check the `worker` and `vault` services
+from Settings. Messages from a purged person that reach Relance later, for example because the WhatsApp
+bridge was behind, are stored as a new contact. If a purge stays in Settings, check the `worker` and `vault` services
 as described above. If you made a labelled evaluation set and the labelling page is off, delete
 `data/eval/labelled.jsonl` or turn the page on until the segments are gone.
 

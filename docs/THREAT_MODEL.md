@@ -56,6 +56,8 @@ One user, one homelab. The assets are other people's messages, your account, and
 
 The web role records a purge and the worker removes the rows in committed steps, both through database functions ([design](DESIGN.md#purge)). The purge is complete only when the vault has removed its files. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. A new table fails the test until it is seeded or excused.
 
+While the WhatsApp bridge has to repeat a read, the random event IDs of the purged messages it could store again are kept, without text, name or number. They go after its next complete read. If you turn the bridge off in the middle of one, they stay until it runs again.
+
 Out of reach: Signal on your phone, signal-cli's own contact store, highlights already sent, and copies you made. Backups, once they exist, expire within 14 days. Deleted rows stay in PostgreSQL's files until vacuum and log recycling, protected by disk encryption alone. Notes sent with the `note` command name nobody by ID, so they stay.
 
 ## Not defended

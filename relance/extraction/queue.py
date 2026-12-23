@@ -68,6 +68,8 @@ class ExtractionQueue:
         """
         try:
             with psycopg.connect(self._url, **LIMITS) as connection:
+                # Below the 5 s after which Signal ingest gives up on a conversation locked here.
+                connection.execute("SET LOCAL statement_timeout = '4s'")
                 row = connection.execute("SELECT core.advance_purge(%s)", (limit,)).fetchone()
         except psycopg.Error as error:
             if error.sqlstate is not None:  # otherwise the database was not reached

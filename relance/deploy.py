@@ -168,7 +168,7 @@ GRANTS = (
     # Read and written only while the Matrix bridge adapter is on. The cursor row comes from the
     # migration.
     "GRANT SELECT, INSERT ON ingest.bridge_events TO relance_ingest",
-    "GRANT SELECT, UPDATE (since) ON ingest.bridge_cursor TO relance_ingest",
+    "GRANT SELECT, UPDATE (since, reads) ON ingest.bridge_cursor TO relance_ingest",
     # The worker writes queue state, system transitions and redactions. Without EXTRACTION_GRANTS
     # it cannot create items or candidates, and it can never create notes. It reads message
     # revisions to drop stale corrections. A body counts only as present or erased there: this

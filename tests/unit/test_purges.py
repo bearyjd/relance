@@ -109,7 +109,7 @@ class Tables:
         result = MagicMock()
         if any(part in query for part in self.slow):
             raise psycopg.errors.QueryCanceled
-        if "set_config" in query:
+        if "set_config" in query or query.startswith("SET LOCAL"):
             pass
         elif "web_purge_scope" in query:
             result.fetchone.return_value = self.scope
@@ -258,9 +258,10 @@ def test_missing_targets_and_refused_requests() -> None:
     with pytest.raises(PurgeUnavailable):
         tables.page()
     busy = MagicMock()
-    busy.execute.side_effect = psycopg.errors.LockNotAvailable
-    with pytest.raises(PurgeBusy):
-        view.record(busy, "contact", TARGET, SEEN)
+    for error in (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
+        busy.execute.side_effect = [None, error]
+        with pytest.raises(PurgeBusy):
+            view.record(busy, "contact", TARGET, SEEN)
     assert view.running(connection)[0]["requested_at"].startswith("2026-02-03")
 
 
@@ -405,7 +406,7 @@ def test_a_refused_purge_step_is_postponed_and_still_reported(
     monkeypatch.setattr("relance.extraction.queue.psycopg.connect", connect)
     queue = ExtractionQueue("unused")
     for postponed in (MagicMock(), psycopg.OperationalError("synthetic")):
-        execute.side_effect = [psycopg.errors.QueryCanceled(), postponed]
+        execute.side_effect = [None, psycopg.errors.QueryCanceled(), postponed]
         with pytest.raises(psycopg.errors.QueryCanceled):
             queue.advance_purge()
         assert execute.call_args.args == ("SELECT core.postpone_purge()",)

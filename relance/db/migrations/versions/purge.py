@@ -39,6 +39,17 @@ def upgrade() -> None:
     """)
     # Counts purge steps, so that a collector cannot record a page of events read before one.
     op.execute("ALTER TABLE core.extraction_cursor ADD COLUMN purges bigint NOT NULL DEFAULT 0")
+    # The bridge reads everything since its saved position again when one room fails, and skips
+    # the events it knows. A purge therefore marks the rows of its messages instead of deleting
+    # them. `reads` tells which events can still come back: those linked since the position was
+    # last saved. The rows of all others go when the purge steps end.
+    op.execute("ALTER TABLE ingest.bridge_cursor ADD COLUMN reads bigint NOT NULL DEFAULT 0")
+    op.execute("""
+        ALTER TABLE ingest.bridge_events
+            ADD COLUMN reads bigint NOT NULL DEFAULT 0,
+            ADD COLUMN purged boolean NOT NULL DEFAULT false
+    """)
+    op.execute("CREATE INDEX bridge_events_purged ON ingest.bridge_events (reads) WHERE purged")
     # Each step looks rows up by message, item or author, and so do the foreign keys.
     for table, column in (
         ("ingest.messages", "author_identity_id"),
@@ -232,6 +243,8 @@ def upgrade() -> None:
              WHERE cleared_at IS NULL AND retry_at <= clock_timestamp()
              ORDER BY retry_at, id LIMIT 1 FOR UPDATE SKIP LOCKED;
             IF NOT FOUND THEN
+                DELETE FROM ingest.bridge_events entry USING ingest.bridge_cursor position
+                 WHERE entry.purged AND entry.reads < position.reads;
                 -- Only the vault is left. A removal without a note comes from a purge.
                 finished := ARRAY(SELECT id FROM core.purges WHERE cleared_at IS NOT NULL);
                 IF finished = '{}' OR EXISTS (
@@ -319,6 +332,9 @@ def upgrade() -> None:
                  WHERE message_id = ANY(message_keys);
                 DELETE FROM core.extraction_pending WHERE message_id = ANY(message_keys);
                 DELETE FROM ingest.events WHERE message_id = ANY(message_keys);
+                UPDATE ingest.bridge_events SET message_id = NULL, purged = true
+                 WHERE message_id = ANY(message_keys)
+                   AND conversation_id <> ALL(purge.conversation_ids);
                 DELETE FROM ingest.messages WHERE id = ANY(message_keys);
                 UPDATE core.extraction_cursor SET purges = purges + 1;
                 RETURN true;

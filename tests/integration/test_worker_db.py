@@ -167,6 +167,7 @@ def test_every_worker_connection_bounds_a_vanished_database(
     monkeypatch.setattr(psycopg, "connect", record)
     assert set(stack.run(datetime.now(UTC))) == {
         "collect",
+        "advance_purges",
         "wake_items",
         "age_out_items",
         "expire_candidates",

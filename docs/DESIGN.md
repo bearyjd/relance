@@ -81,12 +81,14 @@ The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `
 ### Worker
 
 `relance.worker` runs a short list of named jobs (`build_jobs`), each on its own schedule. A failing
-job retries after 5 seconds, doubling up to 5 minutes, and the others carry on. Every job commits or
+job retries after 5 seconds, doubling up to 5 minutes unless the table says otherwise, and the others
+carry on. Every job commits or
 rolls back as a whole, so a restart resumes from the database.
 
 | Job | Every | Runs when |
 |---|---|---|
-| `collect`: up to 20 committed purge steps, then ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `advance_purges`: up to 20 committed steps of the [purges](#purge) that are due | 5 s, also after a failure | always |
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
 | `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
@@ -373,12 +375,19 @@ take too long are replaced by a note, so a large history never blocks the purge.
 
 `core.web_request_purge` records the purge and detaches its target in one commit, after waiting for
 writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
-being purged. The worker's `collect` job calls `core.advance_purge`, which commits up to 100 messages at a
+being purged. The request gives up after 4 seconds in all, and a step does too, because Signal ingest
+waits 5 seconds for a conversation and then loses the message. The worker's `advance_purges` job calls `core.advance_purge`, which commits up to 100 messages at a
 time with everything derived from them, and picks its rows by what is left. An interrupted purge therefore
 resumes at the next run. A purge whose step fails waits 5 seconds, then longer each time up to 5 minutes,
 while the others go on, and Settings says so. Each step also invalidates a page of events the collector has already read.
 When the database is clean the purge forgets its IDs. Its row goes once the vault has removed every file.
 Neither role can delete a message itself: both only execute these functions.
+
+The bridge reads events again when one room's read fails, so a purged message could come back that way.
+For events linked since the bridge last saved its position, the step therefore keeps the row in
+`ingest.bridge_events`: the conversation, the random event ID and the mark `purged`. The bridge skips
+them, and the worker deletes them once the position has moved on. After a complete read nothing is kept.
+A message the bridge had not stored before the purge is a new one, like a Signal message still on its way.
 
 `tests/integration/test_purge_db.py` reads tables and columns from the catalogue. A new column that is
 neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge.

@@ -28,6 +28,7 @@ JOBS = frozenset(
         "expire_candidates",
         "expire_bodies",
         "deliver_vault",
+        "advance_purges",
         "prune_drafts",
         "write_drafts",
     }

@@ -315,10 +315,13 @@ class Purges:
 
     def record(self, connection: Connection, kind: str, target: UUID, seen: str) -> None:
         try:
+            # For the whole request, as it keeps each conversation it has locked while it waits for
+            # the next. Signal ingest gives up on one after 5 s and loses the message.
+            connection.execute("SET LOCAL statement_timeout = '4s'")
             row = connection.execute(
                 "SELECT core.web_request_purge(%s, %s, %s) AS answer", (kind, target, seen)
             ).fetchone()
-        except LockNotAvailable:
+        except (LockNotAvailable, QueryCanceled):
             raise PurgeBusy from None
         answer = None if row is None else row["answer"]
         if answer == "gone":
