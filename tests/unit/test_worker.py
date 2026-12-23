@@ -85,16 +85,18 @@ def test_registry_rejects_duplicates_and_follows_the_consumer_settings() -> None
         return [job.name for job in jobs]
 
     crm, knowledge = ["wake_items", "age_out_items"], ["expire_candidates"]
-    assert names(True, True) == ["collect", "expire_bodies", *crm, *knowledge]
-    assert names(False, True) == ["collect", "expire_bodies", *knowledge]
-    assert names(True, False) == ["collect", "expire_bodies", *crm]
-    assert names(False, False) == ["collect", "expire_bodies"]
+    assert names(True, True) == ["collect", "expire_bodies", "prune_drafts", *crm, *knowledge]
+    assert names(False, True) == ["collect", "expire_bodies", "prune_drafts", *knowledge]
+    assert names(True, False) == ["collect", "expire_bodies", "prune_drafts", *crm]
+    assert names(False, False) == ["collect", "expire_bodies", "prune_drafts"]
 
 
 def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.MonkeyPatch) -> None:
     items, candidates, queue = MagicMock(), MagicMock(), MagicMock()
     expire = MagicMock(return_value=4)
     monkeypatch.setattr("relance.worker.expire_bodies", expire)
+    prune = MagicMock(return_value=5)
+    monkeypatch.setattr("relance.worker.prune_drafts", prune)
     items.return_value.apply_due.return_value = 1
     candidates.return_value.expire.return_value = 2
     monkeypatch.setattr("relance.worker.ItemStore", items)
@@ -107,12 +109,13 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     async def run() -> list[int]:
         return [await job.run(NOW) for job in jobs]
 
-    assert asyncio.run(run()) == [3, 4, 1, 1, 2]
+    assert asyncio.run(run()) == [3, 4, 5, 1, 1, 2]
     calls = items.return_value.apply_due.call_args_list
     assert [call.args[0] for call in calls] == [Action.WAKE, Action.AGED_OUT]
     assert all(call.kwargs == {"now": NOW, "limit": 100} for call in calls)
     candidates.return_value.expire.assert_called_once_with(now=NOW, limit=100)
     expire.assert_called_once_with("unused", days=7, now=NOW, limit=100)
+    prune.assert_called_once_with("unused")
 
 
 @pytest.mark.parametrize("mode", ["simulator", "live"])
@@ -301,9 +304,11 @@ def test_only_the_simulator_registers_the_extraction_job(
         return simulated
 
     monkeypatch.setattr("relance.worker.create_app", create)
-    assert from_env() and "extract" in built[-1].states
+    assert from_env() and {"extract", "write_drafts"} <= built[-1].states.keys()
+    # Drafts answer items, which belong to the CRM.
     monkeypatch.setenv("RELANCE_CRM_ENABLED", "false")
     assert from_env() and "extract" in built[-1].states
+    assert "write_drafts" not in built[-1].states
     # With both consumers off a result would be thrown away, so the work stays queued.
     monkeypatch.setenv("RELANCE_KNOWLEDGE_ENABLED", "false")
     assert not from_env() and "extract" not in built[-1].states
@@ -331,7 +336,7 @@ def test_only_the_extraction_overlay_mounts_the_field_key_in_the_worker() -> Non
     assert "field" not in base and "RELANCE_EXTRACTION" not in base
     overlay = (root / "compose.extraction.yaml").read_text()
     # The volume setup refuses the setting in a live deployment before anything else starts.
-    for service in ("initialize", "migrate", "worker"):
+    for service in ("initialize", "migrate", "relay", "worker"):
         part = overlay.split(f"\n  {service}:\n")[1]
         assert part.startswith("    environment:\n      RELANCE_EXTRACTION: simulator\n")
     assert overlay.count("field:/run/relance/field:ro") == 1

@@ -336,7 +336,7 @@ back in it. Do not return a restored copy to service until those deletions have 
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0026:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0027:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -403,11 +403,12 @@ It reports extraction dispatch as `disabled` and counts the messages waiting for
 
 To see items and note candidates from the synthetic conversations, add `compose.extraction.yaml` to
 the simulator stack. A conversation is read once it has been quiet for 10 minutes. It uses simple
-rules, not a model, and nothing leaves the machine. A live stack with this file refuses to
+rules, not a model, and nothing leaves the machine. With it, `draft 12` in Note to Self answers with a
+suggested reply; without it, drafts are unavailable. A live stack with this file refuses to
 start. The overlay also gives the worker the field key and more database rights. To take both back,
 run `up -d` without it.
 
-`retention` shows the job that erases old text. The status is `degraded` while a job is failing or
+`retention` shows the jobs that erase old text and unsent drafts. The status is `degraded` while a job is failing or
 overdue. If a job stays overdue with no failures, it is hanging: restart the `worker` service.
 
 ## Knowledge vault

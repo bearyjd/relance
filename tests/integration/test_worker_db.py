@@ -171,11 +171,13 @@ def test_every_worker_connection_bounds_a_vanished_database(
         "age_out_items",
         "expire_candidates",
         "expire_bodies",
+        "prune_drafts",
     }
     assert ExtractionQueue(stack.worker).pending() == 1
     DerivedRedactions(stack.worker).apply(SourceEvent("message.erased", scope, erased))
-    # Two for collection, one for each transition and retention, one for health, one redaction.
-    assert len(settings) == 8
+    # Two for collection, one for each transition, retention and drafts, one for health, one
+    # redaction.
+    assert len(settings) == 9
     for used in settings:
         assert {name: used.get(name) for name in LIMITS} == {
             name: str(value) for name, value in LIMITS.items()
