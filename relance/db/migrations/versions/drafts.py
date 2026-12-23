@@ -9,7 +9,7 @@ SIGNATURES = (
     "relay.draft_current(relay.drafts)",
     "relay.request_draft(bigint)",
     "relay.waiting_drafts()",
-    "relay.finish_draft(bigint, text)",
+    "relay.finish_draft(uuid, text)",
     "relay.take_draft()",
     "relay.prune_drafts()",
 )
@@ -19,9 +19,12 @@ def upgrade() -> None:
     # One row per accepted `draft N`, deleted in the transaction that records its answer as
     # sent. Unlogged, so the text stays out of the write-ahead log. A database crash empties the
     # table, which loses a draft and cannot repeat one.
+    # It also resets every sequence of the table, so a request needs a key that never returns:
+    # a late reply must not land in a newer request about another conversation.
     op.execute("""
         CREATE UNLOGGED TABLE relay.drafts (
-            id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            created_at       timestamptz NOT NULL DEFAULT clock_timestamp(),
             item_id          uuid NOT NULL,
             item_ref         bigint NOT NULL,
             conversation_id  uuid NOT NULL,
@@ -84,7 +87,7 @@ def upgrade() -> None:
     # What the worker still has to write, with the newest messages the item cites.
     op.execute("""
         CREATE FUNCTION relay.waiting_drafts()
-        RETURNS TABLE (id bigint, conversation_id uuid, kind text, sources uuid[])
+        RETURNS TABLE (id uuid, conversation_id uuid, kind text, sources uuid[])
         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
             SELECT draft.id, draft.conversation_id, item.kind, ARRAY(
                        SELECT message.id FROM crm.item_sources link
@@ -93,13 +96,14 @@ def upgrade() -> None:
                         ORDER BY message.sent_ts_ms DESC, message.id DESC LIMIT 10)
               FROM relay.drafts draft JOIN crm.items item ON item.id = draft.item_id
              WHERE NOT draft.done AND relay.draft_current(draft)
-             ORDER BY draft.id LIMIT 20
+             ORDER BY draft.created_at, draft.id LIMIT 20
         $$
     """)
     # Store the text once, or none if the request no longer stands or nothing was written. The
     # conversation lock comes first, in the order ingest uses, and holds off edits and erasures.
+    # A request that is gone, such as after a database crash, is left alone.
     op.execute("""
-        CREATE FUNCTION relay.finish_draft(draft_id bigint, reply text) RETURNS void
+        CREATE FUNCTION relay.finish_draft(draft_id uuid, reply text) RETURNS void
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
         DECLARE
             chosen record;
@@ -109,6 +113,9 @@ def upgrade() -> None:
             END IF;
             SELECT draft.conversation_id, draft.item_id INTO chosen
               FROM relay.drafts draft WHERE draft.id = draft_id;
+            IF NOT FOUND THEN
+                RETURN;
+            END IF;
             PERFORM 1 FROM ingest.conversations conversation
              WHERE conversation.id = chosen.conversation_id FOR SHARE;
             PERFORM 1 FROM crm.items item WHERE item.id = chosen.item_id FOR SHARE;
@@ -133,7 +140,7 @@ def upgrade() -> None:
             END IF;
             SELECT draft.id, draft.conversation_id, draft.item_id INTO chosen
               FROM relay.drafts draft WHERE draft.done OR NOT relay.draft_current(draft)
-             ORDER BY draft.id LIMIT 1;
+             ORDER BY draft.created_at, draft.id LIMIT 1;
             IF NOT FOUND THEN
                 RETURN;
             END IF;
@@ -149,12 +156,18 @@ def upgrade() -> None:
     """)
     # Runs whether or not drafts are on, so no text outlives a stopped relay. The empty row stays
     # a little longer, so that a running relay can still say that there is no draft.
+    #
+    # UPDATE and DELETE leave the old text in the table's file, also after a normal send. So a
+    # table that holds anything is written anew, with only the rows that are left, and its old
+    # file goes. That needs the table alone. It never waits for it, because commands would queue
+    # behind the wait: if the table is in use, the next run does it.
     op.execute("""
         CREATE FUNCTION relay.prune_drafts() RETURNS integer
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
         DECLARE
             removed integer;
             cleared integer;
+            kept relay.drafts[];
         BEGIN
             DELETE FROM relay.drafts draft
              WHERE draft.expires_at <= clock_timestamp() - interval '1 minute';
@@ -162,6 +175,16 @@ def upgrade() -> None:
             UPDATE relay.drafts draft SET body = NULL
              WHERE draft.body IS NOT NULL AND NOT relay.draft_current(draft);
             GET DIAGNOSTICS cleared = ROW_COUNT;
+            IF pg_relation_size('relay.drafts') > 0 THEN
+                BEGIN
+                    LOCK TABLE relay.drafts IN ACCESS EXCLUSIVE MODE NOWAIT;
+                    SELECT array_agg(draft) INTO kept FROM relay.drafts draft;
+                    TRUNCATE relay.drafts;
+                    INSERT INTO relay.drafts SELECT draft.* FROM unnest(kept) draft;
+                EXCEPTION WHEN lock_not_available THEN
+                    NULL;
+                END;
+            END IF;
             RETURN removed + cleared;
         END;
         $$

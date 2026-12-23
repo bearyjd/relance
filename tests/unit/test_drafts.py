@@ -87,10 +87,11 @@ def test_model_output_is_checked_before_it_is_stored(output: object, stored: str
 def test_the_worker_answers_each_request_once(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    numbers = [uuid4() for _ in range(4)]
     connect = MagicMock()
     connection = connect.return_value.__enter__.return_value
     connection.execute.return_value.fetchall.return_value = [
-        Request(number, SCOPE, "ask", [SOURCE]) for number in range(1, 5)
+        Request(number, SCOPE, "ask", [SOURCE]) for number in numbers
     ]
     monkeypatch.setattr("relance.extraction.drafts.psycopg.connect", connect)
     ingest = MagicMock()
@@ -105,7 +106,8 @@ def test_the_worker_answers_each_request_once(
     assert asyncio.run(Drafter("unused", ingest).run(NOW)) == 4
     assert all(call.args == (SCOPE, {SOURCE}) for call in ingest.snapshot.await_args_list)
     finished = [call.args[1] for call in connection.execute.call_args_list if len(call.args) > 1]
-    assert finished == [(1, "Yes, I can send the map."), (2, None), (3, None), (4, None)]
+    replies = ["Yes, I can send the map.", None, None, None]
+    assert finished == list(zip(numbers, replies, strict=True))
     assert "draft_failed" in caplog.text and "private" not in caplog.text
 
 

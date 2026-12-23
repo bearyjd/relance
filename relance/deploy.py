@@ -266,7 +266,7 @@ EXTRACTION_GRANTS = (
     ("SELECT, INSERT, UPDATE", "knowledge.candidate_extracted_sources"),
     ("SELECT, INSERT", "knowledge.candidate_offers"),
     # Without this no draft can be stored, whatever the relay asks for.
-    ("EXECUTE", "FUNCTION relay.waiting_drafts(), relay.finish_draft(bigint, text)"),
+    ("EXECUTE", "FUNCTION relay.waiting_drafts(), relay.finish_draft(uuid, text)"),
 )
 
 

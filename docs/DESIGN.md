@@ -425,7 +425,8 @@ Drafts exist only in the simulator with `compose.extraction.yaml`. A live relay 
 setting, and without it the worker has no right to store a draft.
 
 1. **Request.** The relay checks the command like `done N`, so a stale one is refused, then records the
-   item, its version and the version of the conversation row in `relay.drafts`. It answers with one line.
+   item, its version and the version of the conversation row in `relay.drafts`, under a random key that is
+   never used again. It answers with one line.
    A closed item, or one whose cited messages have no text left, is refused.
 2. **Writing.** The worker reads the messages the item cites through `IngestReader` and gives only those
    to `FakeLLM`. The database stores the reply, once, if the request still stands.
@@ -438,8 +439,11 @@ setting, and without it the worker has no right to store a draft.
 - **Restarts.** Like every relay message a draft is sent at most once. A crash after the row is deleted, or
   a gateway that cannot be reached, loses it; ask again.
 - **Stored text** is not encrypted, because the relay has no key. It normally lasts a few seconds. The table is
-  unlogged, so the text stays out of the write-ahead log, and `prune_drafts` erases it within 30 seconds of the
-  request no longer standing, even when the relay is down.
+  unlogged, so the text stays out of the write-ahead log. `prune_drafts` runs every 30 seconds, even when the
+  relay is down. It clears text whose request no longer stands, then writes the table to a new file with only
+  the rows that are left, because PostgreSQL keeps deleted text in the old one. While something else is using
+  the table, such as a backup, the new file waits for a later run. The disk may keep the blocks of the old file
+  until they are reused.
 - **Residual:** a change in the moment between that transaction and the send cannot recall the message, and
   a draft already in Note to Self stays there.
 

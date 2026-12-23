@@ -21,7 +21,7 @@ assert "field" not in {path.name for path in Path("/run/relance").iterdir()}
 with psycopg.connect(url) as connection:
     assert connection.execute(
         "SELECT has_any_column_privilege('relay.drafts', 'SELECT, INSERT, UPDATE'), "
-        "has_function_privilege('relay.finish_draft(bigint, text)', 'EXECUTE')"
+        "has_function_privilege('relay.finish_draft(uuid, text)', 'EXECUTE')"
     ).fetchone() == (False, False)
 PY
 
@@ -48,7 +48,7 @@ url = make_conninfo(host="postgres", dbname="relance", user="relance_worker",
 with psycopg.connect(url) as connection:
     assert connection.execute(
         "SELECT has_function_privilege('relay.prune_drafts()', 'EXECUTE'), "
-        "has_function_privilege('relay.finish_draft(bigint, text)', 'EXECUTE')"
+        "has_function_privilege('relay.finish_draft(uuid, text)', 'EXECUTE')"
     ).fetchone() == (True, False)
 PY
 

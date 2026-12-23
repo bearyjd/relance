@@ -25,7 +25,7 @@ MAX_REPLY = 1000
 
 @dataclass(frozen=True)
 class Request:
-    id: int
+    id: UUID
     conversation_id: UUID
     kind: str
     sources: list[UUID]
@@ -74,7 +74,7 @@ class Drafter:
             return None
         return checked(await self._model.draft(request.kind, cited))
 
-    def _finish(self, number: int, reply: str | None) -> None:
+    def _finish(self, request: UUID, reply: str | None) -> None:
         with psycopg.connect(self._url, **LIMITS) as connection:
             connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
-            connection.execute("SELECT relay.finish_draft(%s, %s)", (number, reply))
+            connection.execute("SELECT relay.finish_draft(%s, %s)", (request, reply))

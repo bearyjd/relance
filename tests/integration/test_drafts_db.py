@@ -155,7 +155,7 @@ def notice(ref: int) -> str:
 
 
 def rows() -> list[tuple[Any, ...]]:
-    return db("SELECT done, body FROM relay.drafts ORDER BY id")
+    return db("SELECT done, body FROM relay.drafts ORDER BY created_at")
 
 
 @pytest.mark.parametrize("quoted", [False, True])
@@ -325,6 +325,95 @@ def test_a_second_worker_cannot_replace_a_written_draft(desk: Desk) -> None:
     assert rows() == [(True, REPLY)]
 
 
+def test_a_late_reply_never_reaches_a_newer_request(
+    desk: Desk, sent: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database crash empties the table and restarts its sequences, as TRUNCATE does here."""
+
+    async def draft(*_: object) -> object:
+        db("TRUNCATE relay.drafts RESTART IDENTITY")
+        await asyncio.to_thread(desk.ask)
+        return "Text from the lost request"
+
+    db("TRUNCATE relay.drafts RESTART IDENTITY")  # So that a counter would repeat its first number.
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeLLM, "draft", draft)
+        desk.ask()
+        assert desk.write() == 1
+    assert rows() == [(False, None)]
+    assert desk.write() == 1 and desk.deliver() == 1
+    assert sent[-1] == f"{TAG}Draft for item {desk.ref}: {REPLY}"
+
+
+def stored() -> tuple[str, int]:
+    """The file that holds the table, and its size."""
+    [(path, size)] = db(
+        "SELECT pg_relation_filepath('relay.drafts'), pg_relation_size('relay.drafts')"
+    )
+    return path, size
+
+
+def test_the_cleanup_leaves_no_old_text_in_the_table_file(desk: Desk) -> None:
+    desk.ask()
+    desk.write()
+    assert desk.deliver() == 1 and rows() == []
+    # The sent row is gone, but its text is still in the file until the cleanup.
+    before, size = stored()
+    assert size > 0
+    # One request is still waiting, which must not keep the text of the other.
+    desk.ask()
+    waiting = db("SELECT * FROM relay.drafts")
+    assert prune_drafts(desk.worker) == 0 and db("SELECT * FROM relay.drafts") == waiting
+    after, size = stored()
+    assert after != before and size == 8192
+    assert desk.write() == 1 and desk.deliver() == 1
+    assert prune_drafts(desk.worker) == 0
+    empty, size = stored()
+    assert size == 0
+    assert prune_drafts(desk.worker) == 0 and stored() == (empty, 0)
+
+
+def test_the_cleanup_does_not_wait_for_a_table_in_use(desk: Desk) -> None:
+    desk.ask()
+    desk.write()
+    desk.run_out()
+    with psycopg.connect(os.environ["DATABASE_URL"]) as reader:  # Such as pg_dump.
+        reader.execute("SELECT 1 FROM relay.drafts")
+        assert prune_drafts(desk.worker) == 1 and rows() == [(True, None)]
+        assert stored()[1] > 0
+        desk.world.store.take_draft()
+    prune_drafts(desk.worker)
+    assert stored()[1] == 0
+
+
+@pytest.mark.parametrize("step", ["finish", "take"])
+def test_a_step_that_waited_for_the_cleanup_still_finds_its_request(desk: Desk, step: str) -> None:
+    desk.ask()
+    [(request,)] = db("SELECT id FROM relay.drafts")
+    if step == "take":
+        desk.write()
+
+    def finish() -> None:
+        with psycopg.connect(desk.worker) as connection:
+            connection.execute("SELECT relay.finish_draft(%s, %s)", (request, REPLY))
+
+    before = stored()
+    with (
+        psycopg.connect(os.environ["DATABASE_URL"]) as cleanup,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        cleanup.execute("SELECT relay.prune_drafts()")
+        waiting = pool.submit(finish if step == "finish" else desk.world.store.take_draft)
+        wait_for_blocked("relation")
+        cleanup.commit()
+        taken = waiting.result(timeout=5)
+    assert stored() != before
+    if step == "finish":
+        assert rows() == [(True, REPLY)]
+    else:
+        assert taken is not None and taken[1].reply == REPLY and rows() == []
+
+
 def test_two_relays_send_a_draft_once(desk: Desk) -> None:
     desk.ask()
     desk.write()
@@ -385,7 +474,7 @@ def test_without_extraction_the_worker_role_can_store_no_draft(desk: Desk) -> No
         for statement in (
             "SELECT body FROM relay.drafts",
             "INSERT INTO relay.drafts (done) VALUES (true)",
-            "SELECT relay.finish_draft(1, 'Example')",
+            "SELECT relay.finish_draft(gen_random_uuid(), 'Example')",
             "SELECT * FROM relay.waiting_drafts()",
         ):
             with (
