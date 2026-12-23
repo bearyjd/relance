@@ -271,6 +271,15 @@ owner. The rest were accepted by the build agent for the reason given.
 
 - The webhook half of P3-11: vault-only output.
 
+## Merge checks (#13)
+
+Found in the third review round of #2 and fixed only in #13, which changes gate files and so waits for the owner.
+
+- **Open, high:** the `invariants` job in `ci.yml` runs `uv sync` with the pull request's own `pyproject.toml` and
+  `uv.lock` before it runs the base branch's tests, so an added package can make them pass.
+- **Open, high:** `ci/guard.py` does not treat `Containerfile`, Compose files or `.env` as gate files, so a pull
+  request can have the smoke test check a stand-in service.
+
 ## Commands and relay (#58, #62, #66, #70)
 
 - A multi-line note is ignored without an answer: every command is one line.
@@ -323,6 +332,8 @@ owner. The rest were accepted by the build agent for the reason given.
 
 ## Providers and labelling (#59, #63)
 
+- **Open, medium:** no test sends a well-formed Codex tool event to `codex_output`, which does refuse one. P2-16 stays
+  open for this.
 - A server declared local that forwards elsewhere is detected only where Ollama reports it.
 - Ollama's context window is not set. Check it before wiring, because a short default could cut a large window.
 - Names inside message text are not redacted.

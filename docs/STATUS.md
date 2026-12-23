@@ -33,7 +33,7 @@ are not in `reviews/`; open findings are listed below and in [WAIVERS](reviews/W
 | Phase | Criteria with a passing test | Open |
 |---|---|---|
 | [P1 Ingest](prp/P1-ingest.md) | 12 of 16 | 4 |
-| [P2 CRM and knowledge](prp/P2-crm-knowledge.md) | 9 of 18 | 9 |
+| [P2 CRM and knowledge](prp/P2-crm-knowledge.md) | 8 of 18 | 10 |
 | [P3 Relay and commands](prp/P3-relay-commands.md) | 8 of 12 | 4, one of them partly waived |
 | [P4 WhatsApp](prp/P4-whatsapp.md) | 7 of 7 | 0 |
 | [P5 Hardening](prp/P5-hardening.md) | 3 of 11 | 8 |
@@ -47,7 +47,7 @@ Each criterion names its test or the reason it is open.
 | External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any real model |
 | [#61](https://github.com/bearyjd/relance/pull/61), extraction proposal writer | Parked after three review rounds with one high finding (rewording the same evidence can bring back rejected knowledge) and five medium | Extraction wiring, the pipeline invariant tests (P2-01 to P2-05), drafts, the end-to-end demo |
 | [#74](https://github.com/bearyjd/relance/pull/74), purge | Blocked after three review rounds with two high findings: a bridged one-to-one room is not purged whole, and it conflicts with `main` | Everything under Skipped |
-| [#13](https://github.com/bearyjd/relance/pull/13), two gaps in the merge guard | Changes gate files, so only the owner can merge it | Nothing |
+| [#13](https://github.com/bearyjd/relance/pull/13), fix for two high-severity gaps in the merge checks | Changes gate files, so only the owner can merge it. Until then both gaps are open on `main` (see [Known defects](#known-defects-on-main)) | No feature, but trust in green checks: merge it before other pull requests |
 
 Also open: dependency updates [#15](https://github.com/bearyjd/relance/pull/15) and
 [#73](https://github.com/bearyjd/relance/pull/73), and [#17](https://github.com/bearyjd/relance/pull/17),
@@ -66,10 +66,14 @@ The webhook sink is not skipped but waived: the owner chose vault-only output.
 
 ## Known defects on `main`
 
-All are medium or lower and not fixed. Most were found in review, the last two while checking these documents.
+None is fixed. The first two are **high**, as #13 rates them; the rest are medium or lower. Most were found
+in review, the last two while checking these documents.
 
 | Defect | Effect |
 |---|---|
+| **High:** the `invariants` job runs the base branch's tests in an environment built from the pull request's own `pyproject.toml` and `uv.lock` | A pull request can add a package that makes those tests pass. #13 fixes it |
+| **High:** `guard` accepts any change to `Containerfile`, the Compose files or `.env` | A pull request can make the smoke test build and check a stand-in instead of Relance. #13 fixes it |
+| No test sends a well-formed Codex tool event to the output check | P2-16 is not proven. The code does refuse such output, and no service uses it yet |
 | A candidate highlight uses the stored subject even if the source message was edited afterwards (#67) | Text a sender edited away can reach Note to Self. No candidates are created today |
 | Links in some Indic scripts, or with certain invisible characters, are not replaced in highlights (#67) | P3-08 is not met |
 | Three filters that choose what a highlight announces have no test (#67) | A regression would go unnoticed |
@@ -109,8 +113,8 @@ comes first here:
 4. **A real WhatsApp export.** The format, the English system phrases and the date variants come from
    documentation.
 5. **ntfy**, for both the link alert and the ping.
-6. **Upgrade of a database with real data,** and any restore from a copy. The copy commands were run on
-   a simulator stack only.
+6. **Upgrade of a database with real data,** and any restore from a copy. The upgrade steps, copy
+   included, were run once from revision 0015 to 0023 on a simulator stack with no conversations stored.
 7. **Any language model.** Claude, Codex, Ollama and OpenAI-compatible providers were tested with
    responses written by hand. Eval numbers come from the rule-based `FakeLLM` and say nothing about
    real quality.

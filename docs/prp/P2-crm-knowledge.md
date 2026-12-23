@@ -31,8 +31,8 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
   - Test: `tests/unit/test_eval_baseline.py`: `test_workflow_command_writes_report_and_fails_a_regression`. The `comment` job posted the numbers on this run's pull requests, for example #76.
 - [x] P2-11 All real providers pass recorded-response tests; a non-local provider receives redacted text and placeholders are restored.
   - Test: `tests/unit/test_http_providers.py`: `test_recorded_response_is_redacted_outbound_and_restored`; `tests/unit/test_subscription_provider.py`: `test_provider_redacts_request_and_restores_display_text`. The responses are written by hand to the documented shapes, not captured from a live service.
-- [x] P2-16 `claude_cli` refuses a session that lists any tool or MCP server; `codex_cli` discards output after any non-message event.
-  - Test: `tests/unit/test_subscription_provider.py`: `test_claude_requires_empty_capability_lists`, `test_unapproved_or_incomplete_stream_never_falls_back`.
+- [ ] P2-16 `claude_cli` refuses a session that lists any tool or MCP server; `codex_cli` discards output after any non-message event.
+  - Open: The Codex half is built, not proven. The only tool event in `tests/unit/test_subscription_provider.py`: `test_unapproved_or_incomplete_stream_never_falls_back` has no ID or text, so it is refused as malformed. No test sends a well-formed one. The Claude half is tested there and in `test_claude_requires_empty_capability_lists`.
 - [x] P2-17 The `llm` container has no database, signal socket, body key or data mount, and leaves no transcript on persistent disk.
   - Test: `tests/unit/test_llm_launcher.py`: `test_launcher_uses_fixed_container_boundary`; `tests/unit/test_llm_runner.py`: `test_worker_requires_disposable_runtime`, `test_extra_mount_is_refused`.
 - [ ] P2-18 A usage-limit error falls back or queues with backoff; no segment is lost.

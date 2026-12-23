@@ -14,7 +14,7 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [x] P1-01 `make check` runs lint, types, unit, integration against fake-signal and `tests/invariants/`, and passes on a clean clone with no network keys.
   - Test: `make check` and the CI jobs `lint`, `test`, `invariants`, `no-real-data` and `sast` pass on `main`; none holds a provider key.
 - [x] P1-02 `guard.yml` fails a probe PR that deletes, skips or xfails an invariant test, lowers the coverage floor or baseline, or changes workflows together with other code. It does not execute PR code.
-  - Test: `tests/unit/test_guard.py`: `test_weakening_is_refused`, `test_main_exit_codes`. `guard.yml` reads the pull request through git only. PR #13 closes two gaps outside this wording and waits for the owner.
+  - Test: `tests/unit/test_guard.py`: `test_weakening_is_refused`, `test_main_exit_codes`. `guard.yml` reads the pull request through git only. Two high-severity gaps outside this wording are open until the owner merges PR #13 (see WAIVERS).
 - [x] P1-03 The no-real-data check fails on a non-reserved phone number, a signal-cli data directory or a `.env` file, and passes on the repo.
   - Test: `tests/invariants/test_no_real_data.py`: `test_real_looking_numbers_fail`, `test_private_paths_fail`, `test_this_repository_and_its_history_are_clean`.
 - [x] P1-04 fake-signal replays every envelope kind in DESIGN Q1 and Q2 plus link-state changes; `docs/signal-cli-contract.md` pins v0.14.11; contract tests run against `SIGNAL_CLI_SOCKET` when set.

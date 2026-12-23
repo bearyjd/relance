@@ -11,7 +11,7 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction stays off until you decide. No setting turns it on |
 | [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
 | [PR #74](https://github.com/bearyjd/relance/pull/74), purge: two high findings after three review rounds | Retention, backups and the audit log wait for it |
-| [PR #13](https://github.com/bearyjd/relance/pull/13), two gaps in the merge guard | It changes gate files, so only you can merge it. See [Changing a gate](#changing-a-gate) |
+| [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
 
 **Before you enable real conversations,** know that this version cannot purge a contact or
 conversation, never deletes old message bodies, and makes no backups. Delete-for-everyone does work.
@@ -283,14 +283,18 @@ database. There is no release yet, so you upgrade from `main`.
 
 1. Read [What changes](#what-changes-when-you-upgrade) below.
 2. Set `COPY_DIR` to a private directory outside the checkout, so that nothing real can be committed.
-   Stop the services that write, and copy the database and its key:
+   Stop everything, start only the database, and copy it and its key:
 
    ```sh
-   umask 077 && mkdir -p "$COPY_DIR"
-   relance stop gateway ingest worker relay vault web
-   relance exec -T postgres pg_dump -U relance -Fc relance > "$COPY_DIR/relance.dump"
-   podman volume export relance-live_field > "$COPY_DIR/field.tar"
+   umask 077 && mkdir -p "$COPY_DIR" && relance down && relance up -d postgres &&
+     until relance exec -T postgres pg_isready -h 127.0.0.1 -U relance; do sleep 1; done &&
+     relance exec -T postgres pg_dump -U relance -Fc relance > "$COPY_DIR/relance.dump" &&
+     podman volume export relance-live_field > "$COPY_DIR/field.tar" && echo "Copy complete"
    ```
+
+   Go on only if it prints `Copy complete`. If it does not, `relance up -d` starts the version you had.
+   This works from any version, because it does not name services that an older one lacks. Nothing is
+   stored while Relance is stopped.
 
    Keep both files on an encrypted disk. The first holds names, summaries and notes as plain text. The
    second is the key to every message body: without it, a restored database cannot be read. Delete old

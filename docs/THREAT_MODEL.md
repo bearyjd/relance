@@ -47,7 +47,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T16 | Account restricted by Signal for unofficial client | Low volume, self-only sends | Unknown; no data found |
 | T18 | Injected text drives the vendor CLI to use a tool and read its own credential | Tools disabled, runtime check, isolated `llm` container, output schema | A CLI update that adds a tool we have not disabled, until the check catches it |
 | T19 | A workflows-only PR weakens CI | `guard.yml` runs from `main`; branch protection names the required checks | Workflow changes still need a human read |
-| T17 | The autonomous build agent weakens its own gates | `guard.yml` runs from the base branch and never executes PR code; CI must be green | On a private free repo nothing server-side stops a direct merge. An admin token can also remove protection. |
+| T17 | The autonomous build agent weakens its own gates | `guard.yml` runs from the base branch and never executes PR code; CI must be green | Two high-severity gaps are open until #13 merges: a pull request can choose the environment its invariant tests run in, or have the smoke test check a stand-in service. On a private free repo nothing server-side stops a direct merge. An admin token can also remove protection. |
 
 ## Purge
 
