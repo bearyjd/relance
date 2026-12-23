@@ -19,6 +19,7 @@ from relance.db.fields import FieldProtector
 from relance.extraction.mode import simulated_extraction
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
+from relance.ingest.retention import expire_bodies, retention_days
 from relance.knowledge.candidates import CandidateStore
 from relance.logs import log_event
 from relance.metrics import Sample, exposition
@@ -41,6 +42,7 @@ class Job:
     every: float
     run: Callable[[datetime], Awaitable[int]]
     batch: int = BATCH
+    section: str = "jobs"  # where /healthz reports it
 
 
 @dataclass
@@ -56,6 +58,7 @@ class Worker:
         self._jobs = tuple(jobs)
         self._clock = clock
         self._started = clock()
+        self.sections = {job.name: job.section for job in self._jobs}
         self.states = {job.name: JobState() for job in self._jobs}
         if len(self.states) != len(self._jobs):
             raise ValueError("Worker job names must be unique")
@@ -115,8 +118,13 @@ class Worker:
                 group.create_task(self._repeat(job))
 
 
-def build_jobs(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) -> list[Job]:
-    """List the jobs to run. Collection also applies erasures, so no setting turns it off."""
+def build_jobs(
+    url: str, ingest: IngestReader, *, crm: bool, knowledge: bool, keep_days: int
+) -> list[Job]:
+    """List the jobs to run. Collection also applies erasures, so no setting turns it off.
+
+    Retention covers every stored body, so it runs whichever consumers are on.
+    """
     queue, items, candidates = ExtractionQueue(url), ItemStore(url), CandidateStore(url)
 
     async def collect(_: datetime) -> int:
@@ -131,7 +139,10 @@ def build_jobs(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) ->
     async def expire(now: datetime) -> int:
         return await asyncio.to_thread(candidates.expire, now=now, limit=BATCH)
 
-    jobs = [Job("collect", 5, collect)]
+    async def retain(now: datetime) -> int:
+        return await asyncio.to_thread(expire_bodies, url, days=keep_days, now=now, limit=BATCH)
+
+    jobs = [Job("collect", 5, collect), Job("expire_bodies", 600, retain, section="retention")]
     if crm:
         jobs += [Job("wake_items", 30, wake), Job("age_out_items", 600, age_out)]
     if knowledge:
@@ -174,17 +185,17 @@ def job_app(
             raise HTTPException(status_code=503, detail="Worker database unavailable") from None
         overdue = worker.overdue()
         failing = overdue or any(state.failures for state in worker.states.values())
+        sections: dict[str, dict[str, Any]] = {"jobs": {}}
+        for name, state in worker.states.items():
+            sections.setdefault(worker.sections[name], {})[name] = {
+                "failures": state.failures,
+                "last_success": state.last_success,
+                "overdue": name in overdue,
+            }
         return {
             "status": "degraded" if failing or not healthy else "ok",
             **details,
-            "jobs": {
-                name: {
-                    "failures": state.failures,
-                    "last_success": state.last_success,
-                    "overdue": name in overdue,
-                }
-                for name, state in worker.states.items()
-            },
+            **sections,
         }
 
     @app.get("/metrics")
@@ -247,7 +258,7 @@ def from_env() -> FastAPI:
         Path(os.environ["RELANCE_INGEST_READ_TOKEN_FILE"]).read_text().strip(),
     )
     crm, knowledge = enabled("RELANCE_CRM_ENABLED"), enabled("RELANCE_KNOWLEDGE_ENABLED")
-    jobs = build_jobs(url, ingest, crm=crm, knowledge=knowledge)
+    jobs = build_jobs(url, ingest, crm=crm, knowledge=knowledge, keep_days=retention_days())
     # With both consumers off nothing would use a result, so the work is kept.
     extract = simulated_extraction() and (crm or knowledge)
     if extract:

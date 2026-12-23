@@ -81,33 +81,38 @@ def test_registry_rejects_duplicates_and_follows_the_consumer_settings() -> None
 
     def names(crm: bool, knowledge: bool) -> list[str]:
         ingest = cast(IngestReader, MagicMock())
-        return [job.name for job in build_jobs("unused", ingest, crm=crm, knowledge=knowledge)]
+        jobs = build_jobs("unused", ingest, crm=crm, knowledge=knowledge, keep_days=90)
+        return [job.name for job in jobs]
 
     crm, knowledge = ["wake_items", "age_out_items"], ["expire_candidates"]
-    assert names(True, True) == ["collect", *crm, *knowledge]
-    assert names(False, True) == ["collect", *knowledge]
-    assert names(True, False) == ["collect", *crm]
-    assert names(False, False) == ["collect"]
+    assert names(True, True) == ["collect", "expire_bodies", *crm, *knowledge]
+    assert names(False, True) == ["collect", "expire_bodies", *knowledge]
+    assert names(True, False) == ["collect", "expire_bodies", *crm]
+    assert names(False, False) == ["collect", "expire_bodies"]
 
 
 def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.MonkeyPatch) -> None:
     items, candidates, queue = MagicMock(), MagicMock(), MagicMock()
+    expire = MagicMock(return_value=4)
+    monkeypatch.setattr("relance.worker.expire_bodies", expire)
     items.return_value.apply_due.return_value = 1
     candidates.return_value.expire.return_value = 2
     monkeypatch.setattr("relance.worker.ItemStore", items)
     monkeypatch.setattr("relance.worker.CandidateStore", candidates)
     monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
     monkeypatch.setattr("relance.worker.collect_events", AsyncMock(return_value=3))
-    jobs = build_jobs("unused", cast(IngestReader, MagicMock()), crm=True, knowledge=True)
+    ingest = cast(IngestReader, MagicMock())
+    jobs = build_jobs("unused", ingest, crm=True, knowledge=True, keep_days=7)
 
     async def run() -> list[int]:
         return [await job.run(NOW) for job in jobs]
 
-    assert asyncio.run(run()) == [3, 1, 1, 2]
+    assert asyncio.run(run()) == [3, 4, 1, 1, 2]
     calls = items.return_value.apply_due.call_args_list
     assert [call.args[0] for call in calls] == [Action.WAKE, Action.AGED_OUT]
     assert all(call.kwargs == {"now": NOW, "limit": 100} for call in calls)
     candidates.return_value.expire.assert_called_once_with(now=NOW, limit=100)
+    expire.assert_called_once_with("unused", days=7, now=NOW, limit=100)
 
 
 @pytest.mark.parametrize("mode", ["simulator", "live"])
@@ -132,16 +137,16 @@ def test_health_reports_disabled_extraction_and_kept_work_in_every_mode(
 @pytest.mark.parametrize(
     "off,expected",
     [
-        ("RELANCE_CRM_ENABLED", {"crm": False, "knowledge": True}),
-        ("RELANCE_KNOWLEDGE_ENABLED", {"crm": True, "knowledge": False}),
+        ("RELANCE_CRM_ENABLED", {"crm": False, "knowledge": True, "keep_days": 90}),
+        ("RELANCE_KNOWLEDGE_ENABLED", {"crm": True, "knowledge": False, "keep_days": 90}),
     ],
 )
 def test_each_consumer_setting_reaches_only_its_own_jobs(
-    off: str, expected: dict[str, bool], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    off: str, expected: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     token = tmp_path / "token"
     token.write_text("synthetic\n")
-    for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED"):
+    for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED", "RELANCE_RETENTION_DAYS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(off, "false")
     monkeypatch.setenv("DATABASE_URL", "unused")
@@ -158,6 +163,7 @@ def test_compose_passes_both_consumer_settings_to_the_worker() -> None:
     service = compose.split("\n  worker:\n")[1].split("\n\n")[0]
     for name in ("RELANCE_CRM_ENABLED", "RELANCE_KNOWLEDGE_ENABLED"):
         assert f"      {name}: ${{{name}:-true}}\n" in service
+    assert "      RELANCE_RETENTION_DAYS: ${RELANCE_RETENTION_DAYS:-90}\n" in service
 
 
 def test_health_reports_a_job_that_hangs_without_failing() -> None:

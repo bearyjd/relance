@@ -29,6 +29,7 @@ from relance.extraction.provider import ExtractionInput
 from relance.extraction.queue import collect_events
 from relance.extraction.reader import IngestReader
 from relance.ingest.app import create_app
+from relance.ingest.retention import expire_bodies
 
 __all__ = ["database_url", "migrated"]
 NOW = datetime(2026, 2, 3, tzinfo=UTC)
@@ -228,7 +229,26 @@ def test_a_correction_reaches_only_the_next_prompt_of_its_conversation(
     assert chat.candidates() == [("", "retracted")]
 
 
-@pytest.mark.parametrize("change", ["edit", "erase", "disable", "close"])
+def test_expired_text_leaves_its_items_open_to_a_later_reply(database_url: str, role: str) -> None:
+    chat, model = Chat(database_url), Model()
+    chat.them("Good morning")
+    chat.me("Could you send the sample map?")
+    chat.them("Could you send the pretend survey")
+    assert step(chat, role, model) == 1
+    correct(chat, "Could you send the pretend survey")
+    chat.run("UPDATE ingest.messages SET stored_at = now() - interval '91 days'")
+    assert expire_bodies(role, days=90, now=datetime.now(UTC)) == 3
+    chat.them("I sent the sample map.")
+    chat.them("We decided to use the synthetic fixture")
+    model.prompts.clear()
+    assert step(chat, role, model) == 1
+    [prompt] = model.prompts
+    assert prompt["examples"] == [] and prompt["context"] == []
+    assert [item["status"] for item in chat.items()] == ["done", "dismissed"]
+    assert len(chat.candidates()) == 1 and chat.pending() == set()
+
+
+@pytest.mark.parametrize("change", ["edit", "erase", "disable", "close", "expire"])
 def test_a_change_while_the_model_runs_stores_nothing_and_keeps_the_work(
     database_url: str, role: str, change: str
 ) -> None:
@@ -248,6 +268,12 @@ def test_a_change_while_the_model_runs_stores_nothing_and_keeps_the_work(
             chat.erase(source)
         elif change == "disable":
             chat.ingest.disable(chat.scope)
+        elif change == "expire":
+            chat.run(
+                "UPDATE ingest.messages SET stored_at = now() - interval '91 days' "
+                "WHERE sent_at < (SELECT max(sent_at) FROM ingest.messages)"
+            )
+            assert expire_bodies(role, days=90, now=datetime.now(UTC)) == 2
         else:
             chat.close("Could you book the pretend room", Action.DONE)
 

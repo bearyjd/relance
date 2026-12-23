@@ -144,10 +144,22 @@ fi
 "${stack[@]}" run --rm --no-deps -T migrate
 "${stack[@]}" start worker
 "${stack[@]}" exec -T worker python - <<'PY'
+import json
+import time
+import urllib.request
 from pathlib import Path
 import psycopg
 from psycopg.conninfo import make_conninfo
 
+# The next check expects the restarted worker to answer.
+for _ in range(60):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8000/healthz", timeout=5) as response:
+            health = json.load(response)
+        break
+    except OSError:
+        time.sleep(1)
+assert health["extraction"]["dispatch"] == "disabled" and "extract" not in health["jobs"]
 assert {path.name for path in Path("/run/relance").iterdir()} == {"ingest-read", "worker-db"}
 url = make_conninfo(host="postgres", dbname="relance", user="relance_worker",
                     password=Path("/run/relance/worker-db/value").read_text())
