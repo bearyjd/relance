@@ -2,8 +2,8 @@
 
 import asyncio
 import select
+from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from uuid import UUID
@@ -15,6 +15,12 @@ from psycopg.rows import DictRow, dict_row
 from relance.extraction.output import Knowledge, validate_output
 from relance.extraction.reader import IngestReader
 from relance.extraction.window import build_window
+from relance.ingest.versions import (
+    SOURCES,
+    StaleSources,
+    sources_changed,
+)
+from relance.ingest.versions import SourceRevision as SourceRevision
 from relance.knowledge.dispatch import (
     KnowledgeTransport,
     PendingResponse,
@@ -36,21 +42,9 @@ CONSENT = (
     "SELECT knowledge_generation FROM ingest.conversations "
     "WHERE id = %s AND enabled AND knowledge_enabled"
 )
-SOURCES = (
-    "SELECT id, edited_at, quote_author_key, quote_ts_ms FROM ingest.messages "
-    "WHERE conversation_id = %s AND id = ANY(%s) AND body_enc IS NOT NULL"
-)
 
 
-@dataclass(frozen=True)
-class SourceRevision:
-    id: UUID
-    edited_at: datetime | None
-    quote_author_key: str | None
-    quote_ts_ms: int | None
-
-
-class StaleKnowledgeSources(RuntimeError):
+class StaleKnowledgeSources(StaleSources):
     """The supplied knowledge request no longer matches current ingest state."""
 
 
@@ -100,7 +94,7 @@ async def propose(
             ).fetchall()
             _check_sources(actual, by_id)
             permit = SubmissionPermit(deadline, partial(_session_held, connection))
-            submission = asyncio.ensure_future(transport.submit(deepcopy(window.request), permit))
+            submission = asyncio.ensure_future(transport.submit(deepcopy(window.prompt), permit))
             pending = await _acknowledged(submission, permit)
         # The response starts after the lock is released, on a deadline fixed at handoff.
         response = asyncio.ensure_future(pending.receive())
@@ -111,7 +105,7 @@ async def propose(
         if pending is None and submission is not None:
             abandon(submission)
         await release(pending, response)
-    proposals = validate_output(output, window.request, crm_enabled=False).knowledge
+    proposals = validate_output(output, window.prompt, crm_enabled=False).knowledge
     if not proposals:
         return 0
     return await asyncio.to_thread(_commit, url, conversation, generation, versions, proposals)
@@ -163,9 +157,7 @@ def _check_consent(scope: DictRow | None, generation: int) -> None:
 
 
 def _check_sources(actual: list[DictRow], expected: dict[UUID, SourceRevision]) -> None:
-    if len(actual) != len(expected) or any(
-        expected.get(row["id"]) != SourceRevision(**row) for row in actual
-    ):
+    if sources_changed(actual, expected):
         raise StaleKnowledgeSources("A knowledge extraction source changed")
 
 
@@ -187,17 +179,36 @@ def _commit(
         _check_consent(enabled, generation)
         actual = connection.execute(SOURCES, (conversation, list(by_id))).fetchall()
         _check_sources(actual, by_id)
-        return sum(
-            _stage(
-                connection,
-                conversation,
-                proposal,
-                [versions[alias] for alias in proposal.sources],
-                list(by_id.values()),
-            )
-            for proposal in proposals
-            if proposal.subject.strip() and proposal.text.strip()
-        )
+        return stage_proposals(connection, conversation, versions, proposals, list(by_id.values()))
+
+
+def stage_proposals(
+    connection: Connection,
+    conversation: UUID,
+    versions: dict[str, SourceRevision],
+    proposals: list[Knowledge],
+    dependencies: list[SourceRevision],
+    fresh: Sequence[SourceRevision] = (),
+) -> int:
+    """Store proposals once the caller holds the conversation lock and has checked its sources.
+
+    Dependencies list every message the model could see, including uncited ones. Fresh lists the
+    new input this pass acknowledges. Only then can a later pass be recognized as a re-run.
+    """
+    usable = [
+        (proposal, [versions[alias] for alias in proposal.sources])
+        for proposal in proposals
+        if proposal.subject.strip() and proposal.text.strip()
+    ]
+    # Decide this before storing anything: one message can carry several facts.
+    replayed = [
+        bool(fresh) and _replayed(connection, conversation, proposal, sources, fresh)
+        for proposal, sources in usable
+    ]
+    return sum(
+        _stage(connection, conversation, proposal, sources, dependencies, fresh, replay)
+        for (proposal, sources), replay in zip(usable, replayed, strict=True)
+    )
 
 
 def _stage(
@@ -206,6 +217,8 @@ def _stage(
     proposal: Knowledge,
     sources: list[SourceRevision],
     dependencies: list[SourceRevision],
+    fresh: Sequence[SourceRevision] = (),
+    replayed: bool = False,
 ) -> bool:
     """Store a checked proposal while the caller holds the enabled conversation lock."""
     subject, body = proposal.subject.strip(), proposal.text.strip()
@@ -213,12 +226,20 @@ def _stage(
         raise ValueError("A knowledge proposal requires text and sources")
     ids = [source.id for source in sources]
     existing, cutoff = _match(connection, conversation, proposal.kind, subject, body, ids)
-    if _lapsed(connection, conversation, proposal.kind, sources, cutoff):
+    if _lapsed(connection, conversation, proposal.kind, sources, cutoff) is not None:
         return False
     if existing is not None:
+        _cover(connection, existing["id"], fresh)
         if existing["status"] != "pending":
             return False
         return _refresh(connection, existing["id"], sources, dependencies)
+    if replayed:
+        return False
+    if fresh:
+        rejected = _lapsed(connection, conversation, proposal.kind, sources, cutoff, rejected=True)
+        if rejected is not None:
+            _cover(connection, rejected["id"], fresh)
+            return False
     created = connection.execute(
         """
         INSERT INTO knowledge.candidates
@@ -232,6 +253,7 @@ def _stage(
     candidate = created["id"]
     _save_sources(connection, candidate, sources)
     _save_dependencies(connection, candidate, dependencies)
+    _cover(connection, candidate, fresh)
     connection.execute(
         "INSERT INTO knowledge.candidate_events "
         "(candidate_id, actor, event, from_status, to_status) "
@@ -239,6 +261,81 @@ def _stage(
         (candidate,),
     )
     return True
+
+
+def _cover(connection: Connection, candidate: UUID, fresh: Sequence[SourceRevision]) -> None:
+    """Record that this pass took its new messages into account for a candidate."""
+    if not fresh:
+        return
+    connection.execute(
+        """
+        INSERT INTO knowledge.candidate_extracted_sources (candidate_id, message_id, edited_at)
+        SELECT %s, fresh.message_id, fresh.edited_at
+          FROM unnest(%s::uuid[], %s::timestamptz[]) AS fresh(message_id, edited_at)
+        ON CONFLICT (candidate_id, message_id) DO UPDATE SET edited_at = EXCLUDED.edited_at
+        """,
+        (candidate, [source.id for source in fresh], [source.edited_at for source in fresh]),
+    )
+
+
+def _replayed(
+    connection: Connection,
+    conversation: UUID,
+    proposal: Knowledge,
+    sources: list[SourceRevision],
+    fresh: Sequence[SourceRevision],
+) -> bool:
+    """Whether an earlier pass already reported on this evidence with its current text.
+
+    A model may word or classify it differently, so the match uses revisions, not text.
+    """
+    new = {source.id for source in fresh}
+    subject, body = proposal.subject.strip(), proposal.text.strip()
+    ids = [source.id for source in sources]
+    covering = connection.execute(
+        """
+        SELECT prior.kind, prior.status, prior.source_redacted
+          FROM knowledge.candidates prior
+         WHERE prior.conversation_id = %s
+           AND NOT EXISTS (
+               SELECT 1 FROM unnest(%s::uuid[], %s::timestamptz[], %s::boolean[])
+                        AS cited(message_id, edited_at, is_new)
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM knowledge.candidate_extracted_sources taken
+                     WHERE taken.candidate_id = prior.id AND taken.message_id = cited.message_id
+                       AND taken.edited_at IS NOT DISTINCT FROM cited.edited_at
+                ) AND (cited.is_new OR NOT EXISTS (
+                    SELECT 1 FROM knowledge.candidate_dependencies seen
+                     WHERE seen.candidate_id = prior.id AND seen.message_id = cited.message_id
+                       AND seen.source_version_set
+                       AND seen.source_edited_at IS NOT DISTINCT FROM cited.edited_at
+                ))
+           )
+           AND (EXISTS (
+               SELECT 1 FROM knowledge.candidate_offers past
+                WHERE past.candidate_id = prior.id AND past.message_id = ANY(%s)
+           ) OR (NOT prior.source_redacted AND prior.kind = %s
+                 AND ((prior.subject = %s AND prior.body = %s)
+                      OR (prior.original_subject = %s AND prior.original_body = %s))))
+        """,
+        (
+            conversation,
+            ids,
+            [source.edited_at for source in sources],
+            [source.id in new for source in sources],
+            ids,
+            proposal.kind,
+            subject,
+            body,
+            subject,
+            body,
+        ),
+    ).fetchall()
+    if any(not prior["source_redacted"] for prior in covering):
+        return True
+    # Erasure removed the texts. Let the proposal rebuild one the owner had not turned down.
+    alike = [prior for prior in covering if prior["kind"] == proposal.kind] or covering
+    return bool(alike) and all(prior["status"] in {"rejected", "expired"} for prior in alike)
 
 
 MATCH_ATTEMPTS = 3
@@ -323,19 +420,21 @@ def _lapsed(
     kind: str,
     sources: list[SourceRevision],
     cutoff: datetime,
-) -> bool:
-    """Whether an expired candidate already offered all of this evidence.
+    *,
+    rejected: bool = False,
+) -> DictRow | None:
+    """Find an expired, or else a rejected, candidate that already offered all of this evidence.
 
     Expiry erases the text, so the match uses source revisions and retains no content.
     A new or edited source is new evidence.
     """
-    return (
-        connection.execute(
-            """
-            SELECT 1 FROM knowledge.candidates lapsed
+    return connection.execute(
+        """
+            SELECT lapsed.id FROM knowledge.candidates lapsed
              WHERE lapsed.conversation_id = %s AND lapsed.kind = %s AND NOT lapsed.source_redacted
-               AND (lapsed.status = 'expired' OR (lapsed.status = 'pending'
-                    AND lapsed.updated_at <= %s))
+               AND ((lapsed.status = 'expired' OR (lapsed.status = 'pending'
+                    AND lapsed.updated_at <= %s)) AND NOT %s
+                    OR lapsed.status = 'rejected' AND %s)
                AND NOT EXISTS (
                  SELECT 1 FROM unnest(%s::uuid[], %s::timestamptz[], %s::text[], %s::bigint[])
                           AS offered(message_id, edited_at, quote_author, quoted_at)
@@ -358,18 +457,18 @@ def _lapsed(
                )
              LIMIT 1
             """,
-            (
-                conversation,
-                kind,
-                cutoff,
-                [source.id for source in sources],
-                [source.edited_at for source in sources],
-                [source.quote_author_key for source in sources],
-                [source.quote_ts_ms for source in sources],
-            ),
-        ).fetchone()
-        is not None
-    )
+        (
+            conversation,
+            kind,
+            cutoff,
+            rejected,
+            rejected,
+            [source.id for source in sources],
+            [source.edited_at for source in sources],
+            [source.quote_author_key for source in sources],
+            [source.quote_ts_ms for source in sources],
+        ),
+    ).fetchone()
 
 
 def _refresh(

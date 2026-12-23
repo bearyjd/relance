@@ -239,9 +239,10 @@ class MatrixStore(IngestStore):
         connection.execute(
             "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, "
             "author_identity_id, author_key, sent_ts_ms, sent_at, dedupe_ordinal, kind, "
-            "body_enc, key_version, quote_author_key, quote_ts_ms, mentions_me, writer_revision) "
+            "body_enc, key_version, quote_author_key, quote_ts_ms, quote_lost, mentions_me, "
+            "writer_revision) "
             "SELECT %s, %s, 'whatsapp', %s, %s, %s, %s, %s, "
-            "COALESCE(max(dedupe_ordinal) + 1, 0), %s, %s, %s, %s, %s, %s, 4 "
+            "COALESCE(max(dedupe_ordinal) + 1, 0), %s, %s, %s, %s, %s, %s, %s, 4 "
             "FROM ingest.messages "
             "WHERE conversation_id = %s AND author_key = %s AND sent_ts_ms = %s",
             (
@@ -257,6 +258,7 @@ class MatrixStore(IngestStore):
                 self._protector.key_version,
                 None if quoted is None else quoted["author_key"],
                 None if quoted is None else quoted["sent_ts_ms"],
+                quoted is None and event.reply_to is not None,
                 event.mentions_me,
                 conversation,
                 author_key,

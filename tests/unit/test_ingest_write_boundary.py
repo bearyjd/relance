@@ -77,7 +77,7 @@ def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
     assert (
         protector.reveal("message", record, args[8], key_version=args[9]) == "Synthetic raw message"
     )
-    assert args[10:] == ("me", 99, True, 30)
+    assert args[10:] == ("me", 99, False, True, 30)
     assert calls[-1][1] == ("message.created", known, record)
 
 
