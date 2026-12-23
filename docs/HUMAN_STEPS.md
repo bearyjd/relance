@@ -25,6 +25,10 @@ Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD`. Then:
 podman compose up -d --build
 ```
 
+To watch the whole loop, run `COMPOSE="podman compose" ./demo.sh`. Fictional people write to the
+simulated account, a rule-based stand-in for a model turns their messages into items and note
+candidates, and `done`, `snooze` and `approve` are typed in the simulated Note to Self.
+
 Open `http://localhost:8000` and sign in with `relance-simulator`. Choose a fictional conversation in
 Settings. Only this address is published, and only on this computer. Before you go on, remove the
 simulator and its data. With podman-compose, `down -v` leaves the vault volume behind, so name it. The
