@@ -30,7 +30,7 @@
 {% else %}<p>No conversations enabled.</p>{% endif %}
 {% if waiting is not none %}
 <h2>Waiting for extraction</h2>
-<p>Extraction is turned off, so queued messages are kept and nothing is sent to a provider.</p>
+<p>Queued messages are kept until extraction handles them. Nothing is sent to a provider.</p>
 {% if waiting %}
 <ul class="rows">
 {% for row in waiting %}

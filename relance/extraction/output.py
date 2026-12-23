@@ -16,6 +16,10 @@ from pydantic import (
 from .provider import ExtractionInput
 from .redaction import Redactions
 
+MAX_ITEMS = 10
+MAX_KNOWLEDGE = 10
+MAX_RESOLUTIONS = 20
+
 
 class InvalidProviderOutput(ValueError):
     """The provider response failed a protocol or output validation check."""
@@ -86,9 +90,18 @@ class Resolution(CitedOutput):
 
 
 class ExtractionOutput(StrictOutput):
-    items: Annotated[list[Item], Field(max_length=10)]
-    knowledge: Annotated[list[Knowledge], Field(max_length=10)]
-    resolutions: Annotated[list[Resolution], Field(max_length=20)]
+    items: Annotated[list[Item], Field(max_length=MAX_ITEMS)]
+    knowledge: Annotated[list[Knowledge], Field(max_length=MAX_KNOWLEDGE)]
+    resolutions: Annotated[list[Resolution], Field(max_length=MAX_RESOLUTIONS)]
+
+    @property
+    def at_limit(self) -> bool:
+        """Whether a list is full, so the provider may have left something out."""
+        return (
+            len(self.items) >= MAX_ITEMS
+            or len(self.knowledge) >= MAX_KNOWLEDGE
+            or len(self.resolutions) >= MAX_RESOLUTIONS
+        )
 
 
 class OutputSections(StrictOutput):

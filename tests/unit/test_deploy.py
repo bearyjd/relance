@@ -166,3 +166,52 @@ def test_a_service_without_the_field_key_still_checks_its_deployment(
             deploy.check_binding("postgresql://postgres/relance", keyed=False)
     with pytest.raises(ValueError, match="Restore the matching field key"):
         deploy.check_binding("postgresql://postgres/relance")
+
+
+def test_extraction_is_refused_outside_the_simulator(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", "00000000-0000-4000-8000-000000000002")
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "live")
+    monkeypatch.delenv("RELANCE_EXTRACTION", raising=False)
+    assert deploy.deployment()[0] == "live"
+    monkeypatch.setenv("RELANCE_EXTRACTION", "simulator")
+    with pytest.raises(ValueError, match="only in the simulator"):
+        deploy.deployment()
+    monkeypatch.setenv("RELANCE_SIGNAL_OWNER_ACI", deploy.SIMULATOR_OWNER)
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "simulator")
+    assert deploy.deployment()[0] == "simulator"
+    monkeypatch.setenv("RELANCE_EXTRACTION", "true")
+    with pytest.raises(ValueError, match="disabled or simulator"):
+        deploy.deployment()
+
+
+def test_the_worker_gets_extraction_rights_only_while_it_extracts() -> None:
+    off, on = deploy.worker_grants(extraction=False), deploy.worker_grants(extraction=True)
+    extra = on[len(off) :]
+    assert on[: len(off)] == off and len(extra) == len(deploy.EXTRACTION_GRANTS)
+    # Revoking comes first, because it can take column rights that the worker always has.
+    revoked = off[: len(extra)]
+    assert off[len(extra) :] == list(deploy.GRANTS)
+    assert [
+        line.replace("REVOKE ", "GRANT ").replace(" FROM ", " TO ") for line in revoked
+    ] == extra
+    assert all(line.endswith(" TO relance_worker") for line in extra)
+    assert not any("notes" in line or "DELETE ON crm" in line for line in extra)
+
+
+def test_an_extracting_worker_checks_its_field_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(deploy, "ROOT", tmp_path)
+    monkeypatch.setenv("RELANCE_BIND_HOST", "127.0.0.1")
+    monkeypatch.setenv("RELANCE_DEPLOY_MODE", "simulator")
+    monkeypatch.setenv("RELANCE_EXTRACTION", "simulator")
+    monkeypatch.setenv("DATABASE_URL", "")
+    for service in ("worker", "relay"):
+        credential = deploy.secret(f"{service}-db")
+        credential.parent.mkdir()
+        credential.write_text("synthetic credential")
+        monkeypatch.setattr(os, "execv", Mock())
+        verify = Mock()
+        monkeypatch.setattr(deploy, "check_binding", verify)
+        deploy.main(service)
+        assert verify.call_args.kwargs == {"keyed": service == "worker"}
