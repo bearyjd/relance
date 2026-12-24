@@ -30,7 +30,7 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [ ] P5-10 `HUMAN_STEPS.md`, upgrade notes and the `STATUS.md` list of untested items exist and match the code.
   - Open: The documents exist and were checked by hand against `main` at `5be3a82`. Apart from a few commands in HUMAN_STEPS.md, no test keeps them in step with the code.
 - [ ] P5-11 Every acceptance criterion in P1–P5 is checked or waived with a reason.
-  - Open: Every criterion in P1 to P5 has a named test or a reason, but P1-07, P1-09, P1-13, P2-12, P2-16 and P5-10 are neither met nor waived. No test checks this.
+  - Open: Every criterion in P1 to P5 has a named test or a reason, but P1-09 and P5-10 are neither met nor waived. No test checks this.
 
 ## PRs
 1. `purge`. 2. `retention`. 3. `audit-log`. 4. `backup-restore`. 5. `observability`. 6. `rate-limits`. 7. `compose-hardening`. 8. `labelling-ui`. 9. `docs-and-human-steps`.

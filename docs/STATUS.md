@@ -9,7 +9,7 @@ open loops and drafts replies **only in the simulator**, with a rule-based stand
 real account extraction stays off, so no items or note candidates are created from messages there.
 
 **The build has stopped here.** Everything on the roadmap is merged except the audit log (#80). What is left needs
-the owner. The definition of done in the brief is not met: eight acceptance criteria are open, one of
+the owner. The definition of done in the brief is not met: four acceptance criteria are open, one of
 them waived in part.
 
 ## Done in this run
@@ -53,8 +53,8 @@ not in `reviews/`; open findings and accepted limits are listed below and in [WA
 
 | Phase | Criteria with a passing test | Open |
 |---|---|---|
-| [P1 Ingest](prp/P1-ingest.md) | 13 of 16 | P1-07, P1-09, P1-13 |
-| [P2 CRM and knowledge](prp/P2-crm-knowledge.md) | 16 of 18 | P2-12, P2-16 |
+| [P1 Ingest](prp/P1-ingest.md) | 15 of 16 | P1-09 |
+| [P2 CRM and knowledge](prp/P2-crm-knowledge.md) | 18 of 18 | none |
 | [P3 Relay and commands](prp/P3-relay-commands.md) | 11 of 12 | P3-11, waived in part |
 | [P4 WhatsApp](prp/P4-whatsapp.md) | 7 of 7 | none |
 | [P5 Hardening](prp/P5-hardening.md) | 9 of 11 | P5-10, P5-11 |
@@ -82,7 +82,6 @@ None is fixed. The first two are **high**, as #13 rates them; the rest are mediu
 |---|---|
 | **High:** the `invariants` job runs the base branch's tests in an environment built from the pull request's own `pyproject.toml` and `uv.lock` | A pull request can add a package that makes those tests pass. #13 fixes it |
 | **High:** `guard` accepts any change to `Containerfile`, the Compose files or `.env` | A pull request can make the smoke test build and check a stand-in instead of Relance. #13 fixes it |
-| **Medium:** no test sends a well-formed Codex tool event to the output check | P2-16 is not proven. The code does refuse such output, and no service uses it yet |
 | **Medium:** `podman compose down -v` leaves the `vault` volume (seen with podman-compose 1.5.0) | Notes stay on disk as plain text. podman takes `vault` for the existing `vault-db`, so the volume never gets the project's label. HUMAN_STEPS.md gives the extra command; renaming the volume would fix it |
 | Nothing stores an item's score: `relance/crm/scoring.py` is not called | Today shows the oldest item first instead of the order DESIGN.md describes |
 | With `compose.labelling.yaml`, a link at `data` is followed. Only the documented commands stop it | Message text could land outside the checkout. A link at `data/eval` is refused |

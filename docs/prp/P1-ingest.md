@@ -23,20 +23,20 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
   - Test: `tests/unit/test_fake_extraction.py`: `test_corpus_matches_generator`.
 - [x] P1-06 No gateway input can produce a JSON-RPC call with `recipient`, `groupId` or `username`, or a method outside the allowlist (property test).
   - Test: `tests/invariants/test_signal_send_shape.py`: `test_addressable_parameters_are_rejected`, `test_methods_and_types_are_restricted`; `tests/unit/test_signal_gateway.py`: `test_http_gateway`. They use tables of cases, not random input.
-- [ ] P1-07 After replaying the corpus with a partial allowlist, canary strings from non-enabled conversations appear in no table, log or file.
-  - Open: Partly tested. `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api` searches four ingest tables, and `tests/integration/test_observability_db.py`: `test_a_corpus_run_with_failures_logs_no_body_name_or_number` searches the logs. No test searches every table and file.
+- [x] P1-07 After replaying the corpus with a partial allowlist, canary strings from non-enabled conversations appear in no table, log or file.
+  - Test: `tests/integration/test_default_deny_db.py`: `test_a_partial_allowlist_leaves_no_trace_of_the_other_conversations`. It replays the corpus with 3 of 40 conversations enabled and extraction on. It then searches every table, all text handed to encryption, the logs and the vault, and allows no other file to be opened for writing. `test_the_private_frames_would_all_be_stored_in_an_enabled_chat` shows that its edits, reactions and deletions are well formed.
 - [x] P1-08 A quote in an enabled chat of a message from a non-enabled group stores no quoted text.
   - Test: `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api`.
 - [ ] P1-09 Each row of the DESIGN Q2 table has a test.
-  - Open: Two parts of the table are not built: the `fyi` item for a voice note, and "maybe done" from your reaction. `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle` and `tests/unit/test_signal_message_types.py` cover most of the storage rows.
+  - Open: Two parts of the table are not built, so their rows cannot pass: the `fyi` item for a voice note, and "maybe done" from your reaction. Neither is small. Each creates or flags items without a model, on a live account too, so it needs a new worker job, more rights for the worker role, and rules for edits, deletes and purges. The storage half of both rows, and most other rows, are covered by `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle`, `tests/unit/test_signal_message_types.py` and, for the kinds that are dropped, `tests/integration/test_default_deny_db.py`: `test_an_enabled_chat_stores_nothing_of_the_kinds_that_are_dropped`.
 - [x] P1-10 Remote delete and admin delete erase the body, including delete-before-message. A disappearing message is still stored after its timer.
   - Test: `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle`; `tests/invariants/test_signal_retraction.py`: `test_admin_delete_must_be_a_group_event`.
 - [x] P1-11 Bodies and filenames are unreadable in a raw database dump.
   - Test: `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api` (bodies); `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle` (filenames).
 - [x] P1-12 A new number on a known ACI updates one contact; a known number on a new ACI does not merge; merge then undo restores the start state.
   - Test: `tests/integration/test_signal_identity.py`: `test_acl_aci_observations_and_reversible_merge`.
-- [ ] P1-13 Web: every state change needs a session and CSRF token; unknown Host is rejected; non-enabled names are listed but not stored.
-  - Open: Built, partly tested. Every form goes through one check, but no test sends a wrong token to the knowledge edit, or import date and import confirmation forms. `tests/unit/test_web_browser.py`: `test_host_sessions_and_csrf_on_every_browser_mutation` covers the Phase 1 forms, the Host check and the unstored names.
+- [x] P1-13 Web: every state change needs a session and CSRF token; unknown Host is rejected; non-enabled names are listed but not stored.
+  - Test: `tests/unit/test_every_form.py`: `test_the_table_names_every_route_that_changes_something`, `test_a_form_needs_a_session_and_its_token`, `test_an_unknown_host_reaches_no_route`; `tests/unit/test_web_browser.py`: `test_host_sessions_and_csrf_on_every_browser_mutation` (signing in, which has its own token). `tests/integration/test_default_deny_db.py`: `test_a_partial_allowlist_leaves_no_trace_of_the_other_conversations` opens Settings with the names listed and finds the database unchanged.
 - [x] P1-14 Silence or an authorisation error from fake-signal raises one contentless ntfy alert.
   - Test: `tests/integration/test_signal_contract.py`: `test_simulated_link_incident_sends_one_content_free_alert`.
 - [x] P1-15 When ingest or Postgres is down the gateway unsubscribes, and resumes afterwards.
