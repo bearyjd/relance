@@ -32,12 +32,19 @@ Open `http://localhost:8000` and sign in with `relance-simulator`. Choose a fict
 Settings. Only this address is published, and only on this computer. Each container has memory, CPU
 and process limits. Rootless Podman can apply them only if `podman info` lists `cpu`, `memory` and
 `pids` under `cgroupControllers`. Before you go on, remove the
-simulator and its data. With podman-compose, `down -v` leaves the vault volume behind, so name it. The
-prefix is the project name, by default the name of the checkout directory:
+simulator and its data:
 
 ```sh
 podman compose down -v
-podman volume rm relance_vault
+```
+
+A stack started before the notes volume was renamed from `vault` to `notes` may also have left that
+old volume, which `down -v` does not remove. The prefix is the project name, by default the name of the
+checkout directory. Keep the `exists` test: podman completes a partial name, so removing a `vault`
+volume that is not there can remove `vault-db` instead.
+
+```sh
+podman volume exists relance_vault && podman volume rm relance_vault
 ```
 
 ## 1. Prepare the switch to real Signal
@@ -328,20 +335,44 @@ database. There is no release yet, so you upgrade from `main`.
    second is the key to every message body: without it, a restored database cannot be read. Delete old
    copies yourself.
 3. Get the new version and start it. The volumes are kept, and the database is upgraded before the
-   other services start:
+   other services start. The notes volume was renamed from `vault` to `notes`, so if you still have the
+   old one, this moves your note files across first:
 
    ```sh
-   relance down
-   git pull --ff-only
-   relance up -d --build
+   relance down && git pull --ff-only &&
+     if podman volume exists relance-live_vault; then
+       podman volume create --label io.podman.compose.project=relance-live \
+           --label com.docker.compose.project=relance-live relance-live_notes &&
+         (set -o pipefail
+          podman volume export relance-live_vault | podman volume import relance-live_notes -) &&
+         podman volume rm relance-live_vault
+     fi &&
+     relance up -d --build
    ```
+
+   Move them before the new version first starts. Otherwise a removal can run while the files are not
+   there, and a later copy would bring back a note that should be gone. The labels let `down -v` remove
+   the new volume. If the block stops, nothing was started, so fix the cause. If it stopped during the
+   copy, run `podman volume rm relance-live_notes` and repeat the block.
+
+   If it stops because `relance-live_notes` already exists and the new version has run with it, do not
+   copy the old files in. Save them with `podman volume export relance-live_vault > "$COPY_DIR/vault.tar"`,
+   add any note you still want again on its contact's page, run
+   `podman volume exists relance-live_vault && podman volume rm relance-live_vault`, then
+   `relance up -d --build`, and delete the saved file.
 
 4. Check the worker as shown under [Background worker](#background-worker), then sign in.
 5. If you use the labelling page, run the whole block in [step 7](#7-label-your-evaluation-set) again.
    The `up` above leaves the page off, and the overlay now needs `data` opened to the container user.
 
 Never add `-v` to `down` on the live stack: it deletes the database and the key. To delete everything on
-purpose, run `relance down -v` and then `podman volume rm relance-live_vault`, or your notes stay on disk.
+purpose, run the block below. Its second line is for a stack that may still have the old `vault` volume,
+with its note files. Keep the `exists` test, for the reason in [step 0](#0-try-it-with-fictional-data).
+
+```sh
+relance down -v
+podman volume exists relance-live_vault && podman volume rm relance-live_vault
+```
 
 If the upgrade fails, the database keeps its earlier version, and the services do not start. Keep it
 and wait for a fix, or [restore a backup](#restore-a-backup) with the version you had. The unencrypted
@@ -357,7 +388,7 @@ From a version before 22 December 2026 (database revision 0015 or earlier) to re
 - Relance now writes to you. The relay runs commands from Note to Self and sends up to 12 highlights a
   day. If items already exist, a late digest and weekly review can arrive soon after quiet hours.
 - Set `RELANCE_WEB_ORIGIN`, or the links in highlights do not open on your phone.
-- Notes you saved earlier are written to the vault volume as Markdown files.
+- Notes you saved earlier are written to the notes volume as Markdown files.
 - A command typed before the upgrade about an existing item is refused. Send it again.
 - A new voice note in an enabled direct chat adds a "Voice note from" item, and your 👍 or ✅ on a message
   behind an open ask marks it "maybe done". `RELANCE_CRM_ENABLED=false` turns both off.
@@ -436,9 +467,9 @@ the one that made the backup. It only fills an empty database. If anything is wr
 
    To replace a damaged database on the same machine, run `relance down`, then
    `podman volume rm relance-live_pgdata`, which deletes it for good, then `relance up -d postgres`. The field
-   key is still there, and so is the vault volume. Notes written after the backup are only in that volume, and
+   key is still there, and so is the notes volume. Notes written after the backup are only in that volume, and
    step 5 removes them: [copy out](#knowledge-vault) any you want to keep first, while the old stack still runs.
-   If you cannot start it, use `podman volume export relance-live_vault > "$COPY_DIR/vault.tar"`. Do not put
+   If you cannot start it, use `podman volume export relance-live_notes > "$COPY_DIR/vault.tar"`. Do not put
    these copies back into the vault, and delete them when a person in them is purged.
 2. Restore the file. `podman unshare ls "$RELANCE_BACKUP_DIR"` lists the names, which hold the UTC time
    of each backup. The age identity is read from standard input and not stored:
@@ -473,7 +504,7 @@ the one that made the backup. It only fills an empty database. If anything is wr
    The vault then removes every note file that the restored database does not know, whether you renamed it or
    not. Settings shows "Waiting for the vault" for each repeated purge until that is done.
 
-Notes come back in the database. Their files do not: a lost vault volume is not filled again. The web
+Notes come back in the database. Their files do not: a lost notes volume is not filled again. The web
 page shows the notes. On a new machine, [link signal-cli again](#2-link-the-device).
 
 ## Change the password
@@ -534,7 +565,7 @@ overdue. If a job stays overdue with no failures, it is hanging: restart the `wo
 
 ## Knowledge vault
 
-Approved notes and manual notes are written as Markdown files to the `vault` volume, and need no
+Approved notes and manual notes are written as Markdown files to the `notes` volume, and need no
 setup. To copy them out, set `COPY_DIR` to a private directory outside the checkout, which is public:
 
 ```sh
