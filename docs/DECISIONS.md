@@ -93,7 +93,7 @@ service (#69) writes it out.
 | The webhook sink is not built, and P3-11 is waived for that half | the owner chose vault-only output on 2026-12-15 |
 | Extraction runs only in the simulator, with the in-process `FakeLLM`; a live deployment with the setting refuses to start (#82) | whether text may go to an external provider is still the owner's decision |
 | Reviews were done by fresh Claude agents instead of Codex | that is how this run was set up; the brief allows a fresh agent as fallback reviewer |
-| A pull request with a high finding after three review rounds waits for the owner. #80 still does; #61 and #74 did until they merged | the brief's stop rule |
+| A pull request with a high finding after three review rounds waits for the owner. #80 still does, as no review of its later fix is recorded; #61 and #74 did until they merged | the brief's stop rule |
 
 ## Commands and relay (#58, #62, #66, #70)
 

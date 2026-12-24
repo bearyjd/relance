@@ -10,7 +10,7 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 |---|---|
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction and drafts stay off on a real account until you decide. No setting turns them on there |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
-| [PR #80](https://github.com/bearyjd/relance/pull/80), the audit log: a draft with one high finding, in a test that fails every morning (UTC), and conflicts with `main` | Until it merges, sign-ins, settings changes and purges leave no record |
+| [PR #80](https://github.com/bearyjd/relance/pull/80), the audit log: a draft that merges cleanly with `main`. Its last commit, `9881c9a`, changes the test behind the one high finding, but no review of that commit is recorded | Have that commit reviewed before you merge it. Until it merges, sign-ins, settings changes and purge requests leave no entry in an audit log |
 | Does "90 days" count from when Relance stored a message, as built, or from when it was sent? | An imported old chat is kept 90 days from the import |
 
 **Before you enable real conversations,** set up [backups](#backups), or there are none. Delete-for-everyone and

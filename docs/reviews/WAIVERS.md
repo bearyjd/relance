@@ -443,8 +443,13 @@ All of this runs only in the simulator today.
 
 ## Audit log (#80, not merged)
 
-- **Open, high:** `test_the_callers_time_zone_cannot_escape_the_failure_cap`, on that branch only, fails from 00:00 to
-  12:00 UTC. Merging it would turn `main` red for half of each day. The review found no fault in the code it tests.
+- **High, changed but not reviewed again:** after three rounds one finding was left, on that branch only:
+  `test_the_callers_time_zone_cannot_escape_the_failure_cap` failed from 00:00 to 12:00 UTC. The review found no fault
+  in the code it tests. The head `9881c9a` searches more time zones, and the test passed there in the GitHub `test` job
+  shortly after 03:00 UTC, inside that window. No review of this head is recorded on GitHub, so the finding is not closed.
+- The same commit moves the migration to revision 0031, after `main`'s 0030, limits the counts and flags each action may
+  hold, and records purge requests. That is new code without a recorded review. The pull request text still describes
+  the older head, with revision 0028 and no purge requests.
 
 ## Accepted in the docs pull request
 
