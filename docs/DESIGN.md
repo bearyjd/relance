@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see [Accepted readings of the brief](#accepted-readings-of-the-brief).
 
 ## Accepted readings of the brief
 
@@ -189,8 +189,8 @@ A message is identified by (conversation, author, sent timestamp).
 | Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. If the target was erased or never stored, only `messages.quote_lost` records that the reply quoted something. |
 | Link previews, contact cards | Discarded. A contact card is stored as `[contact card]`. |
 | Attachments | Never downloaded. Type, size and encrypted filename kept; the caption is the body. |
-| Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats. Transcription is out of scope, so asks inside voice notes are missed. |
-| Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. |
+| Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats (not built). Transcription is out of scope, so asks inside voice notes are missed. |
+| Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done" (not built); it never closes by itself. |
 | Edits | Body replaced, no history kept, segment re-extracted, derived items updated when the new proposal names them. |
 | Remote and admin deletes | Body erased, derived summaries and knowledge text redacted, sinks retracted. A tombstone handles a delete arriving first. |
 | Disappearing | **Kept after the timer** (owner's choice) and treated like any other message: normal retention, extraction and knowledge. The timer length is recorded and shown as a badge. |
@@ -242,8 +242,8 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   Model dispatch needs the same explicit ordering against allowlist changes and source deletion. A prepared
   snapshot is never an authorization to dispatch.
 - **Size limits:** serialized requests drop optional context before failing oversized new batches.
-  The scheduler must split a fresh batch when it hits this limit and surface individual bodies that
-  exceed the API limit. The model never receives a body cut at that limit.
+  The worker halves a fresh batch that hits this limit and defers a single message that is too long.
+  The model never receives a body cut at that limit.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
 - **Source deletion:** model citations are for display and evidence validation. Privacy dependencies
   use every trusted message shown in a request, even when the model omits it from the citations.
@@ -257,7 +257,7 @@ Details, prompt, schema and metrics are in `EVAL.md`.
 - **Edits:** a proposal replaces an item's text only when it cites an edited message the text came from and names the item with `same_as` or repeats its text. An edit changes only its author's words: if the other side wrote an unchanged message behind the text, the proposal must cite it too, and the owner's unchanged words always keep a commitment's text. In a group, neither the old nor the new text may rest on a third person's message. A message that was only merged into the item later cannot replace its text. Any other proposal becomes a separate item and the old one stays open, because an edit can add a request.
 - **Rebuilding after an erased quote:** erasure removes the item's text, so a new proposal is matched by kind and person among the redacted items from that evidence, or against all of them if none fits. If all those were closed, it adds nothing. If one was still open, it is stored again, which can also bring back a closed sibling of the same kind and person.
 - **Knowledge re-runs:** `knowledge.candidate_extracted_sources` is the counterpart for candidates. Evidence an earlier pass took as new input, with its text unchanged, adds no candidate, whatever its wording or kind and whatever the owner decided. A rejection also covers any later proposal of its kind that cites only the same unchanged messages. An edited message is new evidence. After an erased quote, a candidate returns unless the matching ones were rejected or expired.
-- **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. The digest follows the brief: oldest first, plus everything due today.
+- **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. Nothing stores it yet, so Today shows the oldest item first. The digest follows the brief: oldest first, plus everything due today.
 
 **Trade-off:** CI uses `FakeLLM`, so CI numbers prove the pipeline, not the model. Model quality is only known once you label real segments and run the eval locally.
 
@@ -454,7 +454,7 @@ neither seeded with a canary nor excused by name fails it, and so does a canary 
 | Probed 2026-12-15 | 0 tools, 0 MCP servers | could not read a test file; its code-execution call failed closed |
 
 - **Containment does not rest on flags.** The `llm` container has no database, signal socket, body key or data mount; read-only root; empty working directory on tmpfs; no transcripts on persistent disk.
-- **Limits.** Usage is shared with your own interactive use, and each Codex call carried about 20k tokens of overhead in the probe. Segments are batched, a daily call budget applies, and a limit error queues work with backoff. A queued segment is shown in Settings, never dropped. Sonnet 5.5 or Haiku 5.5 use less of the Claude limit if Opus proves too much.
+- **Limits.** Usage is shared with your own interactive use, and each Codex call carried about 20k tokens of overhead in the probe. Segments are batched, a daily call budget is planned and not built, and a limit error queues work with backoff. A queued segment is shown in Settings, never dropped. Sonnet 5.5 or Haiku 5.5 use less of the Claude limit if Opus proves too much.
 - **Terms.** Anthropic says subscription sign-in is for [ordinary use of its own apps](https://code.claude.com/docs/en/legal-and-compliance), that developers building services should use API keys, and that it does not stop a user signing in to the unmodified CLI with their own subscription. `claude -p` [currently draws on plan limits](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan). OpenAI calls API keys [the right default for automation](https://learn.chatgpt.com/docs/non-interactive-mode), allows ChatGPT sign-in on trusted private runners, and says not to use it in public-repository CI. A personal service with your own credentials looks permitted to us but is a judgment call that either vendor can change. Anyone else running Relance must sign in with their own accounts. `ollama` is the exit.
 - **Training and retention.** Consumer accounts may be used for training unless you turn it off: [Claude privacy settings](https://claude.ai/settings/data-privacy-controls) (30-day retention when off, 5 years when on) and ChatGPT's "Improve the model for everyone", which [also covers Codex](https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance). Turn both off before linking.
 - **CI never has these credentials.** It uses `FakeLLM`.

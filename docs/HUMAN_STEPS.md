@@ -8,9 +8,10 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 
 | Decision | Why it matters |
 |---|---|
-| May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction stays off until you decide. No setting turns it on |
-| [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
+| May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction and drafts stay off on a real account until you decide. No setting turns them on there |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
+| [PR #80](https://github.com/bearyjd/relance/pull/80), the audit log: a draft with one high finding, in a test that fails every morning (UTC), and conflicts with `main` | Until it merges, sign-ins, settings changes and purges leave no record |
+| Does "90 days" count from when Relance stored a message, as built, or from when it was sent? | An imported old chat is kept 90 days from the import |
 
 **Before you enable real conversations,** set up [backups](#backups), or there are none. Delete-for-everyone and
 [purge](#purge-a-contact-or-conversation) do work, and message text is erased after 90 days (see
@@ -143,8 +144,9 @@ Then test Note to Self: send `open` to yourself, and check that one answer comes
 
 There is nothing to set. Messages wait in a queue, and the worker reports extraction as `disabled`.
 The providers for Claude, Codex, Ollama and OpenAI-compatible servers exist, but no running service
-uses them, so the `RELANCE_LLM_*` settings have no effect. This needs PR #61, the wiring after it,
-and your decision above. Until then, use manual notes, search and the message pages.
+uses them, so the `RELANCE_LLM_*` settings have no effect. This needs your decision above, and then the
+work to connect a provider. Until then, use manual notes, search and the message pages. To see items,
+note candidates and drafts on fictional data, use the [simulator](#background-worker).
 
 ## 6. Set the ntfy topic
 
@@ -249,7 +251,7 @@ The parser has not been checked against a real export, so try a short chat first
 3. Check the dates, choose the participant who is you, and import.
 
 Later exports of the same chat go into the same conversation and add only new messages. If you
-answered wrongly the first time, disable that conversation and create a new one. Delete the
+answered wrongly the first time, [purge](#purge-a-contact-or-conversation) that conversation and import into a new one. Delete the
 export from your computer yourself: Relance only drops its own copy.
 
 To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
