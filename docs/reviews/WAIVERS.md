@@ -262,8 +262,9 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 # Run of 22 to 24 December 2026
 
 Reviews in this run were done by fresh Claude agents, not by Codex or another independent model family, with at
-most three rounds per pull request. The owner allowed three more each for #61 and #74. Risks marked **open** are findings that were neither fixed nor accepted by the
-owner. The rest were accepted by the build agent for the reason given.
+most three rounds per pull request. The owner allowed three more each for #61 and #74. Risks marked **open** are
+findings that were neither fixed nor accepted by the owner. The rest were accepted by the build agent for the
+reason given.
 
 ## Waived by the owner's decision
 
