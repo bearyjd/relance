@@ -59,18 +59,19 @@ WRITABLE_MOUNTS = {
     ("postgres", "pgdata", "/var/lib/postgresql/data"): (BASE, "the database itself"),
     ("migrate", "field", "/run/relance/field"): (BASE, "the field key is created here once"),
     ("fake-signal", "signal-socket", "/run/fake-signal"): (BASE, "the simulator's socket"),
-    ("vault", "vault", "/run/relance/vault"): (BASE, "the notes the vault writes and removes"),
+    ("vault", "notes", "/run/relance/vault"): (BASE, "the notes the vault writes and removes"),
     ("web", "./data", "/app/data"): (
         LABELLING,
         "the eval set the owner labels; the parent is mounted so a linked data/eval stays a link",
     ),
     ("backup", BACKUP_DIR, "/run/relance/backups"): (BACKUP, "the encrypted backups"),
     ("initialize", "signal-socket", "/run/relance/socket"): (BASE, INITIALIZE_WRITES),
+    ("initialize", "notes", "/run/relance/vault"): (BASE, INITIALIZE_WRITES),
     **{
         ("initialize", name, f"/run/relance/{name}"): (BASE, INITIALIZE_WRITES)
         for name in (
             "gateway-ingest gateway-self gateway-send gateway-discovery ingest-read web-password "
-            "web-db ingest-db worker-db relay-db vault-db backup-db vault"
+            "web-db ingest-db worker-db relay-db vault-db backup-db"
         ).split()
     },
 }
@@ -296,6 +297,14 @@ def problems(document: Document, layers: tuple[str, ...] = (), folder: Path = RO
     volumes = document.get("volumes", {})
     # A driver option can turn a named volume into a mount of any host path.
     found += [f"volume {name}: has settings" for name, volume in volumes.items() if volume]
+    # podman finds a volume by the start of its name, so podman-compose takes `vault` for
+    # `vault-db`, creates it without the project label, and `down -v` leaves it on disk.
+    found += [
+        f"volume {name}: its name starts the name of volume {other}"
+        for name in volumes
+        for other in volumes
+        if other != name and other.startswith(name)
+    ]
     for name, service in document["services"].items():
         reasons = [
             *service_problems(name, service, folder),
@@ -450,7 +459,7 @@ def test_removing_any_one_setting_is_caught() -> None:
         {"ports": ["127.0.0.1:9000:9000"]},
         {"volumes": ["/var/run/docker.sock:/var/run/docker.sock:ro"]},
         {"volumes": ["pgdata:/backups"]},
-        {"volumes": [{"type": "bind", "source": "vault", "target": "/v", "read_only": True}]},
+        {"volumes": [{"type": "bind", "source": "notes", "target": "/v", "read_only": True}]},
         {"networks": ["frontend"]},
         {"tmpfs": [TEMPORARY, "/app"]},
         {"tmpfs": "/app"},
@@ -487,10 +496,20 @@ def test_a_service_added_later_is_checked(added: Document) -> None:
 
 def test_network_and_volume_settings_are_checked() -> None:
     document = load(BASE)
-    document["volumes"]["vault"] = {"driver_opts": {"device": "/", "o": "bind"}}
+    document["volumes"]["notes"] = {"driver_opts": {"device": "/", "o": "bind"}}
     document["networks"]["database"]["driver"] = "host"
     document["include"] = ["elsewhere.yaml"]
     assert len(problems(document)) == 3
+
+
+@pytest.mark.parametrize("layer", [BASE, "all files"])
+def test_a_volume_name_that_starts_another_is_caught(layer: str) -> None:
+    document, layers, _ = configurations()[layer]
+    document = copy.deepcopy(document)
+    document["volumes"]["vault"] = {}
+    assert problems(document, layers) == [
+        "volume vault: its name starts the name of volume vault-db"
+    ]
 
 
 def test_an_unpinned_base_image_is_caught() -> None:
