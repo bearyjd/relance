@@ -329,7 +329,7 @@ Found in the third review round of #2 and fixed only in #13, which changes gate 
 
 ## Providers and labelling (#59, #63)
 
-- Closed: `tests/unit/test_llm_no_tools.py` sends well-formed Codex tool events to `codex_output`, which refuses them (P2-16).
+- Closed: `tests/unit/test_llm_no_tools.py` sends well-formed Codex tool events, unknown item types and unknown events to `codex_output`, which refuses them (P2-16).
   The events are written by hand to the documented shapes, not captured from the real tool.
 - A server declared local that forwards elsewhere is detected only where Ollama reports it.
 - Ollama's context window is not set. Check it before wiring, because a short default could cut a large window.

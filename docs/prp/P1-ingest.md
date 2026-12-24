@@ -24,7 +24,7 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [x] P1-06 No gateway input can produce a JSON-RPC call with `recipient`, `groupId` or `username`, or a method outside the allowlist (property test).
   - Test: `tests/invariants/test_signal_send_shape.py`: `test_addressable_parameters_are_rejected`, `test_methods_and_types_are_restricted`; `tests/unit/test_signal_gateway.py`: `test_http_gateway`. They use tables of cases, not random input.
 - [x] P1-07 After replaying the corpus with a partial allowlist, canary strings from non-enabled conversations appear in no table, log or file.
-  - Test: `tests/integration/test_default_deny_db.py`: `test_a_partial_allowlist_leaves_no_trace_of_the_other_conversations`. It replays the corpus with 3 of 40 conversations enabled and extraction on. It then searches every table, all text handed to encryption, the logs and the vault, and allows no other file to be opened for writing.
+  - Test: `tests/integration/test_default_deny_db.py`: `test_a_partial_allowlist_leaves_no_trace_of_the_other_conversations`. It replays the corpus with 3 of 40 conversations enabled and extraction on. It then searches every table, all text handed to encryption, the logs and the vault, and allows no other file to be opened for writing. `test_the_private_frames_would_all_be_stored_in_an_enabled_chat` shows that its edits, reactions and deletions are well formed.
 - [x] P1-08 A quote in an enabled chat of a message from a non-enabled group stores no quoted text.
   - Test: `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api`.
 - [ ] P1-09 Each row of the DESIGN Q2 table has a test.

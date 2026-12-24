@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -55,6 +55,7 @@ __all__ = ["output", "stack"]
 ALLOWED = {"p3", "p4", "g1"}
 DENIED = "Vexillary"  # In every body, name, title, file name and quote that must not be kept.
 NOW = datetime(2026, 2, 3, tzinfo=UTC)
+EFFECTS = ("created", "edited", "reacted", "erased")  # What the frames from mark() do, in order.
 WRITES = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND
 Json = dict[str, Any]
 
@@ -160,13 +161,14 @@ def mark(frame: Json, sent: int) -> list[Json]:
     if sent % 20:
         return [frame]
     # Now and then an edit, a reaction and a deletion follow.
-    later = {"timestamp": data["timestamp"], **place}
+    later = {"timestamp": data["timestamp"] + 1, **place}
     edit = {"targetSentTimestamp": data["timestamp"], "dataMessage": {**later, "message": DENIED}}
-    removal = {"targetTimestamp": data["timestamp"], "timestamp": data["timestamp"]}
+    reaction = {**target, "emoji": "✅", "isRemove": False}
+    removal = {"targetTimestamp": data["timestamp"], "timestamp": later["timestamp"]}
     return [
         frame,
         {**author, "editMessage": edit},
-        {**author, "dataMessage": {**later, "reaction": {**target, "emoji": "✅"}}},
+        {**author, "dataMessage": {**later, "reaction": reaction}},
         {**author, "dataMessage": {**later, "remoteDelete": removal}},
     ]
 
@@ -309,6 +311,25 @@ def test_a_partial_allowlist_leaves_no_trace_of_the_other_conversations(
             assert canary not in place
         # A binary column is dumped as hexadecimal digits.
         assert canary.encode().hex() not in stored
+
+
+@pytest.mark.parametrize("kind", ["direct", "group"])
+def test_the_private_frames_would_all_be_stored_in_an_enabled_chat(
+    kind: Literal["direct", "group"], stack: Stack, recorder: Recorder
+) -> None:
+    """A frame that is malformed would be dropped anyway and prove nothing in the replay."""
+    sender = str(uuid4())
+    external = sender if kind == "direct" else "synthetic-group"
+    stack.store.enable(external, kind, NAME)
+    data: Json = {"timestamp": 1_760_000_000_000, "message": BODY}
+    if kind == "group":
+        data["groupInfo"] = {"groupId": external, "type": "DELIVER"}
+    frame = {"sourceUuid": sender, "sourceName": NAME, "sourceNumber": None, "dataMessage": data}
+    for expected, later in zip(EFFECTS, mark(frame, 0), strict=True):
+        assert stack.store.ingest(later) is not None, expected
+        event = "SELECT type FROM ingest.events ORDER BY seq DESC LIMIT 1"
+        assert stack.value(event) == f"message.{expected}"
+    assert f"{BODY} {DENIED}" in recorder.seen and DENIED in recorder.seen
 
 
 def ignored() -> Iterator[tuple[str, Callable[[Json, str], Json]]]:
