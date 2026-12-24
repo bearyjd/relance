@@ -18,7 +18,7 @@ import sys
 import threading
 import traceback
 import warnings
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager, closing, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -46,7 +46,13 @@ from relance.relay.gateway.signal import (
 CANARY = "Vexillary"  # In every body, name, title, file name and broken frame.
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
 OTHER = "00000000-0000-4000-8000-000000000002"
+NUMBER = "+12025550147"
+OWNER_NUMBER = "+12025550101"
+STAMP = 4102444800123  # Signal names a message by its sender and time.
+# Who wrote, where and when say as much as the text. Group ids and names carry the canary.
+MARKS = (CANARY, OTHER, NUMBER, str(STAMP))
 TOKENS = GatewayTokens("example-ingest-" * 3, "example-self-" * 3, "example-send-" * 3)
+GROUP_ID = f"group-{CANARY}"
 TOPIC = "https://ntfy.example.test/topic"
 
 Json = dict[str, Any]
@@ -138,7 +144,7 @@ class Watch:
     def clean(self) -> None:
         out, err = self.capfd.readouterr()
         for text in (*self.said, out, err):
-            assert CANARY not in text
+            assert not [mark for mark in MARKS if mark in text]
         # The one thing that may leave is the fixed alert or highlight text.
         assert set(self.pings) <= {link_health.ALERT.encode(), link_health.PING.encode()}
         assert WRITTEN == []
@@ -174,9 +180,24 @@ SENT = {
     "results": [{"type": "SUCCESS", "recipientAddress": {"uuid": str(OWNER)}}],
 }
 ANSWERS: dict[str, Reply] = {
-    "listAccounts": reply(result=[{"aci": str(OWNER), "number": None}]),
-    "listContacts": reply(result=[{"uuid": OTHER, "name": CANARY}]),
-    "listGroups": reply(result=[{"id": "synthetic-group", "name": CANARY}]),
+    "listAccounts": reply(result=[{"aci": str(OWNER), "number": OWNER_NUMBER}]),
+    # Of each: one good row, one that loses its name and two that are left out.
+    "listContacts": reply(
+        result=[
+            {"uuid": OTHER, "number": NUMBER, "name": CANARY},
+            {"uuid": OTHER, "name": [CANARY]},
+            {"uuid": None, "number": NUMBER, "name": CANARY},
+            CANARY,
+        ]
+    ),
+    "listGroups": reply(
+        result=[
+            {"id": GROUP_ID, "name": CANARY},
+            {"id": GROUP_ID, "name": [CANARY]},
+            {"id": None, "name": CANARY},
+            CANARY,
+        ]
+    ),
     "subscribeReceive": reply(result=0),
     "unsubscribeReceive": reply(result={}),
     "send": reply(result=SENT),
@@ -191,6 +212,7 @@ class Script:
     pushed: list[bytes] = field(default_factory=list)  # Follows the subscription.
     hang_up: bool = False  # Close the socket after the pushed frames.
     pause: float = 0  # Before the pushed frames.
+    after: Callable[[], Awaitable[list[bytes]]] | None = None  # More frames, before hanging up.
 
 
 @asynccontextmanager
@@ -206,6 +228,9 @@ async def daemon(path: Path, script: Script) -> AsyncIterator[None]:
                     await asyncio.sleep(script.pause)
                     for chunk in script.pushed:
                         writer.write(chunk)
+                    if script.after is not None:
+                        for chunk in await script.after():
+                            writer.write(chunk)
                     if script.hang_up:
                         return
         finally:
@@ -239,7 +264,7 @@ async def states(client: httpx2.AsyncClient, watch: Watch) -> None:
         watch.answered(await client.get(route))
 
 
-def message(timestamp: int = 1, /, **fields: object) -> Json:
+def message(timestamp: int = STAMP, /, **fields: object) -> Json:
     attachment = {"contentType": "application/pdf", "filename": CANARY, "caption": CANARY}
     return {"timestamp": timestamp, "message": CANARY, "attachments": [attachment], **fields}
 
@@ -256,16 +281,17 @@ def synced(**sent: object) -> Json:
     return own(syncMessage={"sentMessage": sent})
 
 
-GROUP = {"groupId": "synthetic-group", "groupName": CANARY}
-EDIT = {"targetSentTimestamp": 1, "dataMessage": message(2)}
+GROUP = {"groupId": GROUP_ID, "groupName": CANARY}
+EDIT = {"targetSentTimestamp": STAMP, "dataMessage": message()}
 TO_OTHER = {"destinationUuid": OTHER}
 
 # Passed to ingest, which is where the allowlist applies.
 FORWARDED = [
     inbound(dataMessage=message()),
+    inbound(dataMessage=message(), source=NUMBER, sourceNumber=NUMBER, timestamp=STAMP),
     inbound(dataMessage=message(groupInfo=GROUP)),
     inbound(dataMessage=message(reaction={"emoji": CANARY})),
-    inbound(dataMessage=message(remoteDelete={"timestamp": 1})),
+    inbound(dataMessage=message(remoteDelete={"timestamp": STAMP})),
     inbound(editMessage=EDIT),
     inbound(storyMessage={"textAttachment": {"text": CANARY}}),
     inbound(callMessage={"offerMessage": {"opaque": CANARY}}),
@@ -274,10 +300,13 @@ FORWARDED = [
     synced(**message(**TO_OTHER)),
     synced(**message(groupInfo=GROUP)),
     synced(editMessage=EDIT, **TO_OTHER),
+    own(dataMessage=message(groupInfo=GROUP)),
 ]
 # Note to Self, which only the relay reads. The quoted text is cut off.
 TO_SELF = [
     own(dataMessage=message(quote={"id": 1, "authorUuid": OTHER, "text": CANARY})),
+    own(dataMessage=message(quote={"id": 0, "authorUuid": OTHER, "text": CANARY}), sourceDevice=0),
+    own(dataMessage=message(quote={"id": 1, "authorUuid": CANARY}), sourceDevice=2),
     synced(**message(destinationUuid=str(OWNER))),
 ]
 # None of these is passed on by the subscription or by `classify`.
@@ -286,27 +315,35 @@ DROPPED: list[object] = [
     [CANARY],
     {},
     {"sourceUuid": CANARY, "dataMessage": message()},
+    {"sourceUuid": [CANARY], "dataMessage": message()},
+    {"sourceUuid": OTHER.replace("-", ""), "dataMessage": message()},
     inbound(dataMessage=message(), typingMessage={"groupId": CANARY}),
     inbound(dataMessage=message(), destinationUuid=OTHER),
     inbound(dataMessage=message(), sourceNumber=CANARY),
+    inbound(dataMessage=message(), sourceNumber=[CANARY]),
+    inbound(dataMessage=message(), sourceNumber=OWNER_NUMBER),
     inbound(dataMessage=message(), source=CANARY),
+    inbound(dataMessage=message(), source=[CANARY]),
     inbound(dataMessage=CANARY),
     inbound(syncMessage={"sentMessage": message(**TO_OTHER)}),
     own(syncMessage={"sentMessage": message(**TO_OTHER), "readMessages": CANARY}),
     synced(editMessage=EDIT, message=CANARY, **TO_OTHER),
     synced(editMessage={**EDIT, "targetSentTimestamp": CANARY}, **TO_OTHER),
+    synced(editMessage={**EDIT, "extra": CANARY}, **TO_OTHER),
     synced(editMessage={**EDIT, "dataMessage": message(**TO_OTHER)}, **TO_OTHER),
     synced(**message(groupInfo=GROUP, **TO_OTHER)),
     synced(**message()),
     synced(**message(destinationUuid=CANARY)),
+    synced(**message(destinationNumber=CANARY, **TO_OTHER)),
     inbound(editMessage={**EDIT, "extra": CANARY}),
+    inbound(editMessage={**EDIT, "targetSentTimestamp": CANARY}),
     inbound(dataMessage=message(**TO_OTHER)),
     inbound(dataMessage=message(0)),
     inbound(dataMessage=message(typingMessage=CANARY)),
     inbound(dataMessage=message(groupInfo={"groupName": CANARY})),
     own(storyMessage={"textAttachment": {"text": CANARY}}),
     own(dataMessage=message(viewOnce=True)),
-    own(dataMessage={"timestamp": 1, "attachments": [{"filename": CANARY}]}),
+    own(dataMessage={"timestamp": STAMP, "attachments": [{"filename": CANARY}]}),
     own(editMessage=EDIT),
 ]
 
@@ -335,7 +372,12 @@ def test_every_kind_of_message_passes_through_without_a_trace(tmp_path: Path, wa
         assert len(rows) == len(FORWARDED) and all(CANARY in row for row in rows)
         rows = selves.text.splitlines()
         assert len(rows) == len(TO_SELF) and all(CANARY in row for row in rows)
-        assert CANARY in listed.text
+        assert [(row["type"], row["name"]) for row in listed.json()] == [
+            ("direct", CANARY),
+            ("direct", ""),
+            ("group", CANARY),
+            ("group", ""),
+        ]
 
     watch.run(run())
     assert watch.events == ["signal_stream_ended"]
@@ -386,6 +428,10 @@ BAD_FRAMES: dict[str, tuple[Script, str]] = {
     "not a notification": (pushed(notification(FRAME, method=CANARY)), STRAY),
     "has an id": (pushed(notification(FRAME, id=CANARY)), STRAY),
     "other subscription": (pushed(notification(FRAME, params={"subscription": CANARY})), STRAY),
+    "unknown subscription": (
+        pushed(notification(FRAME, params={"subscription": 7, "result": CANARY})),
+        STRAY,
+    ),
     "params not an object": (pushed(notification(FRAME, params=CANARY)), STRAY),
     "result not an object": (pushed(result(CANARY)), RECEIVE),
     "other account": (pushed(result({"account": CANARY, "envelope": FRAME})), RECEIVE),
@@ -404,8 +450,10 @@ def test_a_bad_frame_ends_the_stream_without_a_trace(
 
     async def run() -> None:
         path = tmp_path / "signal.sock"
-        # A good message first, so that the stream is open and carrying text when it breaks.
-        carrying = replace(script, pushed=[notification(FRAME), *script.pushed])
+        # A good message first, so that the stream is open and carrying text when it breaks, and
+        # one behind the bad frame, which is still unread then.
+        behind = [] if script.hang_up else [notification(FRAME)]
+        carrying = replace(script, pushed=[notification(FRAME), *script.pushed, *behind])
         async with daemon(path, carrying), asyncio.timeout(10):
             adapter = SignalAdapter(path, OWNER)
             with pytest.raises(SignalUnavailable) as error:
@@ -436,11 +484,12 @@ UNEXPECTED = "Unexpected notification from Signal"
 UNCONFIRMED = "Signal did not confirm one self delivery"
 OWNERS = {"aci": str(OWNER)}
 
-# Answers that fail a request: the operation that meets them and what the adapter says.
+# Answers that fail a request: the operation that meets them and what the adapter says. Of two
+# messages, the second is still unread when the first one ends the request.
 BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
     "message before the account": (
         "verify",
-        answering("listAccounts", raw(notification(FRAME))),
+        answering("listAccounts", raw(*[notification(FRAME)] * 2)),
         UNEXPECTED,
     ),
     "broken answer": ("verify", answering("listAccounts", raw(CANARY.encode() + b"\n")), BROKEN),
@@ -448,6 +497,26 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
         "verify",
         answering("listAccounts", raw(line({"jsonrpc": "2.0", "id": CANARY, "result": []}))),
         "Invalid Signal response",
+    ),
+    "other number": (
+        "verify",
+        answering("listAccounts", raw(line({"jsonrpc": "2.0", "id": 7, "result": CANARY}))),
+        "Invalid Signal response",
+    ),
+    "result and error": (
+        "verify",
+        answering("listAccounts", reply(result=CANARY, error=CANARY)),
+        "Invalid Signal response",
+    ),
+    "answer with a method": (
+        "verify",
+        answering("listAccounts", reply(result=CANARY, method=CANARY)),
+        "Invalid Signal response",
+    ),
+    "accounts not a list": (
+        "verify",
+        answering("listAccounts", reply(result=CANARY)),
+        "Expected exactly one account in the Signal daemon",
     ),
     "second account": (
         "verify",
@@ -464,6 +533,11 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
         answering("listAccounts", reply(result=[{**OWNERS, "number": CANARY}])),
         "Signal daemon returned an invalid owner number",
     ),
+    "owner number not text": (
+        "verify",
+        answering("listAccounts", reply(result=[{**OWNERS, "number": [CANARY]}])),
+        "Signal daemon returned an invalid owner number",
+    ),
     "subscription refused": (
         "events",
         answering("subscribeReceive", reply(error={"message": CANARY})),
@@ -473,6 +547,19 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
         "events",
         answering("subscribeReceive", reply(result=CANARY)),
         "Invalid Signal subscription",
+    ),
+    "negative subscription after a message": (
+        "events",
+        answering(
+            "subscribeReceive",
+            lambda request_id: [notification(FRAME), *reply(result=-1)(request_id)],
+        ),
+        "Invalid Signal subscription",
+    ),
+    "early message with an id": (
+        "events",
+        answering("subscribeReceive", raw(notification(FRAME, id=1))),
+        UNEXPECTED,
     ),
     "too many messages early": (
         "events",
@@ -489,9 +576,14 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
         answering("listGroups", reply(result=CANARY)),
         "Invalid Signal conversation listing",
     ),
+    "contacts not a list": (
+        "conversations",
+        answering("listContacts", reply(result=CANARY)),
+        "Invalid Signal conversation listing",
+    ),
     "message during a listing": (
         "conversations",
-        answering("listContacts", raw(notification(FRAME))),
+        answering("listContacts", raw(*[notification(FRAME)] * 2)),
         UNEXPECTED,
     ),
     "send refused": ("send", answering("send", reply(error={"message": CANARY})), REJECTED),
@@ -501,7 +593,34 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
         answering("send", reply(result={"timestamp": 1, "results": [{"type": CANARY}]})),
         "Signal did not confirm self delivery",
     ),
-    "message during a send": ("send", answering("send", raw(notification(FRAME))), UNEXPECTED),
+    "send with odd results": (
+        "send",
+        answering("send", reply(result={"timestamp": 1, "results": CANARY})),
+        UNCONFIRMED,
+    ),
+    "send with two results": (
+        "send",
+        answering("send", reply(result={"timestamp": 1, "results": [CANARY, CANARY]})),
+        UNCONFIRMED,
+    ),
+    "send reached another": (
+        "send",
+        answering(
+            "send",
+            reply(
+                result={
+                    "timestamp": 1,
+                    "results": [{"type": "SUCCESS", "recipientAddress": {"uuid": OTHER}}],
+                }
+            ),
+        ),
+        "Signal did not confirm self delivery",
+    ),
+    "message during a send": (
+        "send",
+        answering("send", raw(*[notification(FRAME)] * 2)),
+        UNEXPECTED,
+    ),
     "account never answered": ("verify", answering("listAccounts", raw()), UNANSWERED),
     # The early message is held in memory when the request gives up.
     "subscription never answered": (
@@ -614,6 +733,31 @@ def test_a_refused_self_message_is_not_repeated(
     watch.run(run())
 
 
+def test_a_sender_that_leaves_halfway_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
+    async def run() -> None:
+        app = create_app(SignalAdapter(tmp_path / "absent", OWNER), TOKENS)
+        parts: list[Message] = [
+            {"type": "http.request", "body": f'{{"text": "{CANARY}'.encode(), "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+
+        async def receive() -> Message:
+            return parts.pop(0)
+
+        async def send(sent: Message) -> None:
+            watch.said.append(repr(sent))
+
+        scope = {**stream_scope("self", TOKENS.send), "method": "POST", "path": "/self-message"}
+        async with serving(app) as client:
+            with pytest.raises(ClientDisconnect) as error:
+                await app(scope, receive, send)
+            watch.raised(error.value)
+            assert parts == []
+            await states(client, watch)
+
+    watch.run(run())
+
+
 # Ways to fail before Signal is asked to send, with the whole text in hand.
 UNREACHED: dict[str, Script | None] = {
     "no socket": None,
@@ -662,19 +806,50 @@ def test_a_request_the_adapter_refuses_to_build_leaves_no_trace(
     watch.run(run())
 
 
-@pytest.mark.parametrize("delivered", [True, False], ids=["ping sent", "ping failed"])
-def test_a_silent_link_alerts_without_a_trace(
-    delivered: bool, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def fake_ntfy(monkeypatch: pytest.MonkeyPatch, watch: Watch, status: int = 200) -> None:
     def ntfy(request: httpx2.Request) -> httpx2.Response:
         watch.pings.append(request.content)
-        return httpx2.Response(200 if delivered else 500)
+        return httpx2.Response(status)
 
     client_class = httpx2.AsyncClient
     fake = SimpleNamespace(
         AsyncClient=lambda **options: client_class(transport=httpx2.MockTransport(ntfy), **options)
     )
     monkeypatch.setattr(link_health, "httpx2", fake)
+
+
+SEND = {"noteToSelf": True, "notifySelf": False, "message": CANARY}
+
+
+@pytest.mark.parametrize(
+    "method,params",
+    [
+        ("send", {**SEND, "extra": CANARY}),
+        ("send", {**SEND, "noteToSelf": CANARY}),
+        ("send", {**SEND, "notifySelf": CANARY}),
+        ("send", {**SEND, "message": [CANARY]}),
+        ("listContacts", SEND),
+        ("unsubscribeReceive", SEND),
+        ("unsubscribeReceive", {"subscription": CANARY}),
+        ("unsubscribeReceive", {"subscription": -1}),
+        (CANARY, SEND),
+    ],
+)
+def test_a_malformed_request_leaves_no_trace(method: str, params: Json, watch: Watch) -> None:
+    # No caller builds these, so they are handed over directly.
+    async def run() -> None:
+        with pytest.raises(ValueError) as error:
+            signal.request_frame(1, method, params)
+        watch.raised(error.value)
+
+    watch.run(run())
+
+
+@pytest.mark.parametrize("delivered", [True, False], ids=["ping sent", "ping failed"])
+def test_a_silent_link_alerts_without_a_trace(
+    delivered: bool, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_ntfy(monkeypatch, watch, 200 if delivered else 500)
 
     async def run() -> None:
         path = tmp_path / "signal.sock"
@@ -724,7 +899,8 @@ def test_a_reader_that_goes_away_leaves_no_trace(
     monkeypatch.setattr(signal, "TIMEOUT", 0.5)
 
     def early(request_id: int) -> list[bytes]:
-        return [notification(FRAME)] * 2 + ANSWERS["subscribeReceive"](request_id)
+        frames = [TO_SELF[0], FRAME, FRAME]  # The self queue is not empty either.
+        return [notification(frame) for frame in frames] + ANSWERS["subscribeReceive"](request_id)
 
     # One early message is still buffered at the end, and another arrives while unsubscribing.
     script = Script(
@@ -788,6 +964,189 @@ def test_a_reader_that_hangs_up_between_messages_leaves_no_trace(
 
     watch.run(run())
     assert len(sent) == 1 and CANARY.encode() in sent[0]
+
+
+@pytest.mark.parametrize("ending", ["the reader leaves", "the link drops", "a message arrives"])
+def test_a_link_that_falls_silent_after_a_message_leaves_no_trace(
+    ending: str, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """How silence usually starts: the last message is in hand when the alert goes out."""
+    fake_ntfy(monkeypatch, watch)
+    sent: list[bytes] = []
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        silent = asyncio.Event()
+
+        async def after() -> list[bytes]:
+            await silent.wait()
+            return [notification(FRAME)] if ending == "a message arrives" else []
+
+        script = Script(
+            pushed=[notification(TO_SELF[0]), notification(FRAME)],
+            after=after,
+            hang_up=ending != "the reader leaves",
+        )
+        async with daemon(path, script), asyncio.timeout(10):
+            health = link_health.LinkHealth(0.1, TOPIC)
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, health)
+
+            async def receive() -> Message:
+                while not (sent and watch.pings):
+                    await asyncio.sleep(0.01)
+                silent.set()
+                if ending != "the reader leaves":
+                    await asyncio.Event().wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message_sent: Message) -> None:
+                if message_sent.get("body"):
+                    if not sent:
+                        watch.pings.clear()  # Only an alert after the message counts.
+                    sent.append(message_sent["body"])
+
+            async with serving(app) as client:
+                await app(stream_scope("ingest", TOKENS.ingest), receive, send)
+                await states(client, watch)
+
+    watch.run(run())
+    assert len(sent) == (2 if ending == "a message arrives" else 1)
+    assert link_health.ALERT.encode() in watch.pings
+
+
+@pytest.mark.parametrize("alerts", [True, False], ids=["link health on", "link health off"])
+def test_a_reader_that_leaves_before_the_stream_opens_leaves_no_trace(
+    alerts: bool, tmp_path: Path, watch: Watch
+) -> None:
+    """Signal sent a message early and never answered the subscription."""
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        early = answering("subscribeReceive", raw(notification(FRAME)))
+        async with daemon(path, early), asyncio.timeout(10):
+            health = link_health.LinkHealth(60, TOPIC) if alerts else None
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, health)
+
+            async def receive() -> Message:
+                await asyncio.sleep(0.2)
+                return {"type": "http.disconnect"}
+
+            async def send(message_sent: Message) -> None:
+                assert not message_sent.get("body")
+
+            async with serving(app) as client:
+                await app(stream_scope("ingest", TOKENS.ingest), receive, send)
+                await states(client, watch)
+
+    watch.run(run())
+
+
+@pytest.mark.parametrize("alerts", [True, False], ids=["link health on", "link health off"])
+def test_a_stream_that_simply_ends_leaves_no_trace(
+    alerts: bool, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The adapter always ends with an error, but the app also handles a plain end."""
+    fake_ntfy(monkeypatch, watch)
+
+    class Ending(SignalAdapter):
+        async def events(self) -> AsyncGenerator[tuple[signal.Stream, Json], None]:
+            yield "self", TO_SELF[0]
+            yield "ingest", FRAME
+
+    async def run() -> None:
+        health = link_health.LinkHealth(60, TOPIC) if alerts else None
+        app = create_app(Ending(tmp_path / "absent", OWNER), TOKENS, health)
+        async with serving(app) as client:
+            response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+            assert CANARY in response.text
+            await states(client, watch)
+
+    watch.run(run())
+    assert watch.pings == ([link_health.ALERT.encode()] if alerts else [])
+
+
+def test_a_message_that_arrives_before_the_subscription_leaves_no_trace(
+    tmp_path: Path, watch: Watch
+) -> None:
+    """It waits unread behind the account answer while each operation starts."""
+
+    def accounts(request_id: int) -> list[bytes]:
+        # An account without a number, which is allowed too.
+        return [*reply(result=[OWNERS])(request_id), notification(FRAME)]
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        script = replace(answering("listAccounts", accounts), hang_up=True)
+        async with daemon(path, script), asyncio.timeout(10):
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, verify_owner_on_startup=True)
+            async with serving(app) as client:
+                ingest = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                assert CANARY in ingest.text
+                for response in (
+                    await client.get("/conversations", headers=bearer(TOKENS.ingest)),
+                    await client.post(
+                        "/self-message", json={"text": CANARY}, headers=bearer(TOKENS.send)
+                    ),
+                ):
+                    assert response.status_code == 503
+                    watch.answered(response)
+                await states(client, watch)
+
+    watch.run(run())
+
+
+def test_held_self_messages_stay_in_memory_whatever_comes_next(
+    tmp_path: Path, watch: Watch
+) -> None:
+    """The relay is away, so the queue is not empty while every route is used."""
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        pushed = [notification(TO_SELF[0]), notification(FRAME)]
+        tokens = replace(TOKENS, discovery="example-discovery-" * 3)
+        app = create_app(SignalAdapter(path, OWNER), tokens)
+        async with serving(app) as client:
+
+            async def use(status: int) -> None:
+                listed = await client.get("/conversations", headers=bearer(str(tokens.discovery)))
+                sent = await client.post(
+                    "/self-message", json={"text": CANARY}, headers=bearer(TOKENS.send)
+                )
+                assert (listed.status_code, sent.status_code) == (status, status)
+                refused = await client.post(
+                    "/self-message", content=CANARY, headers=bearer(TOKENS.send)
+                )
+                assert refused.status_code == 422
+                ping = await client.post("/ping", headers=bearer(TOKENS.send))
+                assert ping.status_code == 204
+                for response in (sent, refused, ping, *([listed] if status != 200 else [])):
+                    watch.answered(response)
+                for method, route in (
+                    ("GET", "/events/ingest"),
+                    ("GET", "/events/self"),
+                    ("GET", "/conversations"),
+                    ("POST", "/self-message"),
+                    ("POST", "/ping"),
+                ):
+                    response = await client.request(method, route, headers=bearer("wrong"))
+                    assert response.status_code == 401
+                    watch.answered(response)
+                await states(client, watch)
+
+            async with daemon(path, Script(pushed=pushed, hang_up=True)), asyncio.timeout(10):
+                for _ in range(2):  # The second time, the queue is not empty from the start.
+                    await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                await use(200)
+            await use(503)  # Now Signal is gone.
+            waiting = asyncio.create_task(
+                client.get("/events/self", headers=bearer(TOKENS.self_stream))
+            )
+            await asyncio.sleep(0.05)
+            await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+            held = await asyncio.wait_for(waiting, 5)
+            assert len(held.text.splitlines()) == 2
+
+    watch.run(run())
 
 
 def test_a_self_reader_that_goes_away_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
