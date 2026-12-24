@@ -591,7 +591,7 @@ setting, and without it the worker has no right to store a draft.
 
 The vault is the only sink; the owner decided against a webhook. The `vault` service runs one job,
 `deliver_vault`, every 5 seconds on the worker's job runner. It is a separate process because it is
-the only one that mounts the vault volume, and its database role can read a note only through
+the only one that mounts the vault volume (`notes`), and its database role can read a note only through
 `knowledge.claim_vault_delivery`, and the IDs of live notes through `knowledge.vault_known_notes`.
 
 - **Files.** One Markdown file per note: `people/` for notes on a contact and `person_fact`

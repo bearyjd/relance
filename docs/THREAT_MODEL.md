@@ -10,7 +10,8 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Message bodies, filenames, correction examples | Postgres | AES-GCM + disk encryption | app processes with the key; host root |
 | Summaries, knowledge, notes, names, numbers | Postgres | disk encryption | anyone with DB access |
 | Suggested replies, simulator only | Postgres, unlogged table | **plain text**, normally for seconds; disk encryption | anyone with DB access |
-| Committed notes | vault directory | disk encryption | whatever syncs or opens the vault |
+| [Activity log](DESIGN.md#audit-log) | Postgres | random IDs, counts, flags and times only, by table constraint; disk encryption | anyone with DB access |
+| Committed notes | `notes` volume | disk encryption | whatever syncs or opens the vault |
 | Claude token, Codex `auth.json` | `llm` container secret and volume | file permissions | host root, `llm` container. **Each can spend your subscription; treat as a password.** |
 | Body key, internal tokens | podman secrets | file permissions | host root |
 | Backups, only if you set them up | backup directory | `age` encryption, 14 days; message bodies also stay encrypted with the body key | holder of the private key; bodies need the body key too |
@@ -36,7 +37,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T3 | Fake command from another person | Commands only from the self stream, set by the gateway from the protocol, never from text | Text you forward to yourself |
 | T4 | Fake highlight ("1. done 12") | Quote-replies resolve only against recorded outbound timestamps | — |
 | T5 | Send to a third party | No recipient field; method and parameter allowlist; only gateway mounts the socket | A compromised gateway or signal-cli can do anything your account can |
-| T6 | Non-enabled conversation persisted | Filter before any write or log; no raw-envelope logging; signal-cli verbosity pinned off; request-body logging off | Ciphertext cache (DESIGN R2) |
+| T6 | Non-enabled conversation persisted | Filter before any write or log; no raw-envelope logging; signal-cli verbosity pinned off; request-body logging off | Ciphertext cache (DESIGN R2). No test yet watches the gateway itself for a leak (#95) |
 | T7 | Work content enters | Default-deny; enabling is explicit per conversation | A colleague writing in an enabled personal chat |
 | T8 | Wrong identity merge leaks notes | No automatic merges across ACI or channel; undoable | Your own mistake, until undone |
 | T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights and drafts already sent; vault copies stripped of their ID or synced elsewhere; labelled segments while the labelling page is off; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
@@ -49,6 +50,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T16 | Account restricted by Signal for unofficial client | Low volume, self-only sends | Unknown; no data found |
 | T18 | Injected text drives the vendor CLI to use a tool and read its own credential | Tools disabled, runtime check, isolated `llm` container, output schema | A CLI update that adds a tool we have not disabled, until the check catches it |
 | T19 | A workflows-only PR weakens CI | `ci/guard.py`, read from the base commit, reports every change to a workflow other than a moved pin; branch protection names the required checks | `guard.yml` itself is the pull request's copy, so a change to it can make `guard` pass. Workflow changes need a human read |
+| T20 | A compromised service uses a database function to act as the database owner | Least-privilege roles; every function looks at temporary objects last, so a planted type or table is not used (since migration 0031), and a test checks each function | What the service may do anyway, such as adding false entries to the activity log |
 | T17 | The autonomous build agent weakens its own gates | `guard` judges with `ci/guard.py` and `ci/no_real_data.py` from the base commit and never executes PR code (`guard.yml` itself runs as the pull request has it, see T19); CI must be green | Two high-severity gaps are open until #13 merges: a pull request can choose the environment its invariant tests run in, or have the smoke test check a stand-in service. On a private free repo nothing server-side stops a direct merge. An admin token can also remove protection. |
 
 ## Purge

@@ -262,7 +262,7 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
 # Run of 22 to 24 December 2026
 
 Reviews in this run were done by fresh Claude agents, not by Codex or another independent model family, with at
-most three rounds per pull request. The owner allowed three more each for #61 and #74. Risks marked **open** are
+most three rounds per pull request. The owner allowed up to three more each for #61, #74 and #80. Risks marked **open** are
 findings that were neither fixed nor accepted by the owner. The rest were accepted by the build agent for the
 reason given.
 
@@ -390,6 +390,15 @@ All of this runs only in the simulator today.
   that is already running.
 - Still open exists only on the web. A withdrawal sent just before you press it but read later is not flagged.
 
+## Item rules (#94)
+
+- Voice notes and reactions collected before this change, or while the CRM was off, are not made up for. A reaction
+  still in place does count when extraction creates its item or adds its message to one.
+- The item keeps the contact's name as it was when it was raised, even if a merge is undone later.
+- After a conversation is enabled again, voice notes the collector has not passed yet still raise items.
+- `check_worker_voice_note.sh` deletes the item it has checked, because the frozen `check_zy_extraction.sh` expects
+  only the corpus items.
+
 ## Drafts and demo (#84, #86)
 
 - A change in the instant between taking a draft and sending it cannot recall the message.
@@ -436,25 +445,39 @@ All of this runs only in the simulator today.
 - Relance cannot tell whether you still have the private key. Only a trial restore shows it.
 - The steps for a new machine were tried by hand and have no automated test.
 
+## Audit log (#80)
+
+- Closed: the finding left after three rounds, a test that failed from 00:00 to 12:00 UTC, and the high finding of
+  the extra rounds, a planted temporary type that ran as the database owner. Migration 0031 fixes the second for
+  every function: `tests/integration/test_audit_db.py`: `test_a_planted_type_does_not_run_with_the_rights_of_the_owner`,
+  `test_every_function_looks_for_temporary_objects_last`.
+- A compromised web process can add false entries and push out at most the 40 oldest failed sign-ins a day. It cannot
+  change or remove anything else.
+- Refused, failed, expired and rate-limited commands, and sign-ins refused by the limit, leave no entry. Neither do
+  sign-out, a dismissed merge suggestion, or decisions on items and candidates, which have their own events.
+- A restore loses the entries made after the backup, and the conversations it disables get none.
+- **Open, low:** some candidate functions count the 30 day review window with `interval '30 days'`, whose length depends
+  on the time zone the caller sets. Seen in the code, not reproduced. A fix needs a migration.
+
+## Notes volume (#97)
+
+- Closed: `podman compose down -v` left the `vault` volume with its plain-text notes. The volume is now `notes`, and
+  `tests/unit/test_compose_hardening.py` refuses a volume name that starts another one.
+- Someone who upgrades without the documented step gets an empty `notes` volume. The old files stay out of reach of
+  later deletions until the old volume is removed, and nothing detects it.
+- The upgrade block was not run with the `docker compose` provider.
+
 ## Tests
 
-- The `test` job took 12.5 of its 15 minutes once, and about 8.5 on `5be3a82`. More database tests may reach the limit,
-  which is in a frozen workflow file.
+- **Open, medium:** the replay behind P1-07 feeds ingest directly and skips the gateway, which holds every message in
+  clear before the allowlist applies. #95 adds that test. It is not merged: after three rounds one high finding was
+  left, that it never let the link fall silent with a message in hand. A later commit, `c97bc80`, is meant to close it,
+  and no review of that commit is recorded. No leak was found in the gateway.
+- **Open, medium:** the `test` job took 14 min 19 s of its 15 minutes on `16f1470`, up from 8 min 32 s on `5be3a82`.
+  The limit is in a frozen workflow file.
 
-## Audit log (#80, not merged)
+## Accepted in the docs pull requests
 
-- **High, changed but not reviewed again:** after three rounds one finding was left, on that branch only:
-  `test_the_callers_time_zone_cannot_escape_the_failure_cap` failed from 00:00 to 12:00 UTC. The review found no fault
-  in the code it tests. The head `9881c9a` searches more time zones, and the test passed there in the GitHub `test` job
-  shortly after 03:00 UTC, inside that window. No review of this head is recorded on GitHub, so the finding is not closed.
-- The same commit moves the migration to revision 0031, after `main`'s 0030, limits the counts and flags each action may
-  hold, and records purge requests. That is new code without a recorded review. The pull request text still describes
-  the older head, with revision 0028 and no purge requests.
-
-## Accepted in the docs pull request
-
-- **Open, medium:** `podman compose down -v` leaves the `vault` volume with its plain-text notes under
-  podman-compose 1.5.0. The fix is in `compose.yaml`, outside a docs change. HUMAN_STEPS.md gives the extra command.
-- P5-10 and P5-11 stay unticked: the documents were checked by hand, and no test keeps them in step with the code.
+- P5-10 and P5-11 stay unticked: no test keeps the documents in step with the code.
 - `ci/protect-main.sh` leaves `eval` out of the required checks. It is a gate file, so HUMAN_STEPS.md tells the
   owner to add it back after running the script.
