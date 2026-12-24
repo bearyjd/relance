@@ -53,13 +53,28 @@ Json = dict[str, Any]
 Reply = Callable[[int], list[bytes]]
 
 
+# Events that put a string on disk without opening a file for writing, or hand one to another
+# program. SQLite opens its file in C, so it raises no "open".
+WRITES = (
+    "syslog.syslog",
+    "sqlite3.connect",
+    "os.mkdir",
+    "os.rename",  # os.replace too.
+    "os.symlink",
+    "os.link",
+    "os.setxattr",
+    "subprocess.Popen",
+    "os.system",
+    "os.exec",
+    "os.posix_spawn",
+)
 # An audit hook cannot be removed, so there is one and it records only while a test watches.
 WRITTEN: list[str] | None = None
 
 
 def writing(event: str, arguments: tuple[object, ...]) -> str | None:
-    """What an audit event writes to, if it can write. Uses nothing outside itself."""
-    if event in ("syslog.syslog", "sqlite3.connect"):  # SQLite opens its file in C: no "open".
+    """What an audit event writes to, if it can write. Uses nothing outside itself but WRITES."""
+    if event in WRITES:
         return f"{event} {arguments}"
     if event == "open":
         path, mode, flags = arguments
@@ -207,6 +222,14 @@ def client_for(app: Any) -> httpx2.AsyncClient:
     return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://gateway")
 
 
+@asynccontextmanager
+async def serving(app: Any) -> AsyncIterator[httpx2.AsyncClient]:
+    """The app as the server runs it: started before the first request and shut down after."""
+    # The transport alone never runs the lifespan.
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        yield client
+
+
 def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
@@ -294,8 +317,8 @@ def test_every_kind_of_message_passes_through_without_a_trace(tmp_path: Path, wa
         frames = [*FORWARDED, *DROPPED, *TO_SELF]
         script = Script(pushed=[notification(frame) for frame in frames], hang_up=True)
         async with daemon(path, script):
-            app = create_app(SignalAdapter(path, OWNER), TOKENS)
-            async with client_for(app) as client:
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, verify_owner_on_startup=True)
+            async with serving(app) as client:
                 # The self stream ends with the ingest stream, so it has to be open first.
                 waiting = asyncio.create_task(
                     client.get("/events/self", headers=bearer(TOKENS.self_stream))
@@ -304,6 +327,8 @@ def test_every_kind_of_message_passes_through_without_a_trace(tmp_path: Path, wa
                 ingest = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
                 selves = await asyncio.wait_for(waiting, 5)
                 listed = await client.get("/conversations", headers=bearer(TOKENS.ingest))
+                ping = await client.post("/ping", content=CANARY, headers=bearer(TOKENS.send))
+                assert ping.status_code == 204  # No topic, so nothing to publish.
                 await states(client, watch)
         # The messages did go through: this is the gateway's job, not a leak.
         rows = ingest.text.splitlines()
@@ -321,10 +346,11 @@ def test_a_full_self_queue_drops_messages_without_a_trace(tmp_path: Path, watch:
         path = tmp_path / "signal.sock"
         pushed = [notification(TO_SELF[0])] * (MAX_HELD + 2)
         async with daemon(path, Script(pushed=pushed, hang_up=True)):
-            app = create_app(SignalAdapter(path, OWNER), TOKENS)
-            async with client_for(app) as client:
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, verify_owner_on_startup=True)
+            async with serving(app) as client:
                 await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
                 await states(client, watch)
+            # Shut down with the queue still full.
 
     watch.run(run())
     assert watch.events.count("self_message_dropped") == 2
@@ -387,7 +413,7 @@ def test_a_bad_frame_ends_the_stream_without_a_trace(
                     pass
             assert str(error.value) == said
             watch.raised(error.value)
-            async with client_for(create_app(adapter, TOKENS)) as client:
+            async with serving(create_app(adapter, TOKENS)) as client:
                 response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
                 assert len(response.text.splitlines()) == 1
                 await states(client, watch)
@@ -517,13 +543,16 @@ def test_a_bad_answer_fails_without_a_trace(
             watch.raised(error.value)
 
             app = create_app(adapter, TOKENS, verify_owner_on_startup=operation == "verify")
-            async with client_for(app) as client:
-                if operation == "verify":
-                    with pytest.raises(SignalUnavailable) as startup:
-                        async with app.router.lifespan_context(app):
-                            pass
-                    watch.raised(startup.value)
-                elif operation == "events":
+            if operation == "verify":
+                with pytest.raises(SignalUnavailable) as startup:
+                    async with app.router.lifespan_context(app):
+                        pass
+                watch.raised(startup.value)
+                async with client_for(app) as client:
+                    await states(client, watch)
+                return
+            async with serving(app) as client:
+                if operation == "events":
                     response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
                     assert response.text == ""
                 else:
@@ -542,6 +571,23 @@ def test_a_bad_answer_fails_without_a_trace(
     assert watch.events == logged.get(operation, [])
 
 
+def test_a_delivered_self_message_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, Script()), asyncio.timeout(10):
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, verify_owner_on_startup=True)
+            async with serving(app) as client:
+                response = await client.post(
+                    "/self-message", json={"text": CANARY}, headers=bearer(TOKENS.send)
+                )
+                assert response.status_code == 200
+                assert response.json() == {"timestamp": 1}
+                watch.answered(response)
+                await states(client, watch)
+
+    watch.run(run())
+
+
 @pytest.mark.parametrize(
     "body,status",
     [
@@ -549,16 +595,18 @@ def test_a_bad_answer_fails_without_a_trace(
         (f'{{"text": {CANARY}'.encode(), 422),
         (b"\xff" + CANARY.encode(), 422),
         (CANARY.encode() * MAX_BODY, 413),
+        (f'{{"text": "{CANARY}"}}'.encode(), 401),
     ],
-    ids=["extra field", "not JSON", "not UTF-8", "too large"],
+    ids=["extra field", "not JSON", "not UTF-8", "too large", "wrong token"],
 )
 def test_a_refused_self_message_is_not_repeated(
     body: bytes, status: int, tmp_path: Path, watch: Watch
 ) -> None:
     async def run() -> None:
         app = create_app(SignalAdapter(tmp_path / "absent", OWNER), TOKENS)
-        async with client_for(app) as client:
-            response = await client.post("/self-message", content=body, headers=bearer(TOKENS.send))
+        token = TOKENS.ingest if status == 401 else TOKENS.send
+        async with serving(app) as client:
+            response = await client.post("/self-message", content=body, headers=bearer(token))
             assert response.status_code == status
             watch.answered(response)
             await states(client, watch)
@@ -582,13 +630,13 @@ def test_a_self_message_that_never_reaches_signal_leaves_no_trace(
 
     async def run() -> None:
         path = tmp_path / "signal.sock"
-        serving = nullcontext() if script is None else daemon(path, script)
-        async with serving, asyncio.timeout(10):
+        listening = nullcontext() if script is None else daemon(path, script)
+        async with listening, asyncio.timeout(10):
             adapter = SignalAdapter(path, OWNER)
             with pytest.raises(SignalNotReached) as error:
                 await adapter.send_self(CANARY)
             watch.raised(error.value)
-            async with client_for(create_app(adapter, TOKENS)) as client:
+            async with serving(create_app(adapter, TOKENS)) as client:
                 response = await client.post(
                     "/self-message", json={"text": CANARY}, headers=bearer(TOKENS.send)
                 )
@@ -634,7 +682,7 @@ def test_a_silent_link_alerts_without_a_trace(
         async with daemon(path, Script(pushed=frames, hang_up=True, pause=0.2)):
             health = link_health.LinkHealth(0.01, TOPIC)
             app = create_app(SignalAdapter(path, OWNER), TOKENS, health, ping_topic=TOPIC)
-            async with client_for(app) as client:
+            async with serving(app) as client:
                 response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
                 assert CANARY in response.text
                 ping = await client.post("/ping", content=CANARY, headers=bearer(TOKENS.send))
@@ -660,6 +708,14 @@ def stream_scope(stream: str, token: str) -> Scope:
         "scheme": "http",
         "root_path": "",
     }
+
+
+async def refused_a_second_reader(
+    client: httpx2.AsyncClient, stream: str, token: str, watch: Watch
+) -> None:
+    response = await client.get(f"/events/{stream}", headers=bearer(token))
+    assert response.status_code == 409
+    watch.answered(response)
 
 
 def test_a_reader_that_goes_away_leaves_no_trace(
@@ -690,12 +746,14 @@ def test_a_reader_that_goes_away_leaves_no_trace(
                     assert CANARY.encode() in sent["body"]
                     # The one moment with a message in hand and the link still up.
                     async with client_for(app) as client:
+                        await refused_a_second_reader(client, "ingest", TOKENS.ingest, watch)
                         await states(client, watch)
                     raise OSError("Synthetic disconnect")
 
-            with pytest.raises(ClientDisconnect) as error:
-                await app(scope, receive, send)
-            watch.raised(error.value)
+            async with app.router.lifespan_context(app):
+                with pytest.raises(ClientDisconnect) as error:
+                    await app(scope, receive, send)
+                watch.raised(error.value)
 
     watch.run(run())
 
@@ -724,8 +782,8 @@ def test_a_reader_that_hangs_up_between_messages_leaves_no_trace(
                     sent.append(message_sent["body"])
                     delivered.set()
 
-            await app(stream_scope("ingest", TOKENS.ingest), receive, send)
-            async with client_for(app) as client:
+            async with serving(app) as client:
+                await app(stream_scope("ingest", TOKENS.ingest), receive, send)
                 await states(client, watch)
 
     watch.run(run())
@@ -738,8 +796,6 @@ def test_a_self_reader_that_goes_away_leaves_no_trace(tmp_path: Path, watch: Wat
         frames = [notification(TO_SELF[0])] * 2  # One in hand, one still queued.
         async with daemon(path, Script(pushed=frames, hang_up=True)), asyncio.timeout(10):
             app = create_app(SignalAdapter(path, OWNER), TOKENS)
-            async with client_for(app) as client:
-                await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
 
             async def receive() -> Message:
                 await asyncio.Event().wait()
@@ -748,11 +804,15 @@ def test_a_self_reader_that_goes_away_leaves_no_trace(tmp_path: Path, watch: Wat
             async def send(message_sent: Message) -> None:
                 if message_sent.get("body"):
                     assert CANARY.encode() in message_sent["body"]
+                    async with client_for(app) as client:
+                        await refused_a_second_reader(client, "self", TOKENS.self_stream, watch)
                     raise OSError("Synthetic disconnect")
 
-            with pytest.raises(ClientDisconnect) as error:
-                await app(stream_scope("self", TOKENS.self_stream), receive, send)
-            watch.raised(error.value)
+            async with serving(app) as client:
+                await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                with pytest.raises(ClientDisconnect) as error:
+                    await app(stream_scope("self", TOKENS.self_stream), receive, send)
+                watch.raised(error.value)
 
     watch.run(run())
 
@@ -763,6 +823,7 @@ def opened_for_writing(code: str, environment: dict[str, str]) -> str:
     program = "\n".join(
         [
             "import sys",
+            f"WRITES = {WRITES!r}",
             inspect.getsource(writing),
             "seen = []",
             "sys.addaudithook(lambda *event: seen.append(writing(*event)))",
@@ -782,9 +843,21 @@ def opened_for_writing(code: str, environment: dict[str, str]) -> str:
     return done.stdout.strip()
 
 
-def test_starting_the_gateway_opens_nothing_for_writing(tmp_path: Path) -> None:
+START = """
+import asyncio
+from relance.relay.gateway.app import from_env
+app = from_env()
+async def run():
+    async with app.router.lifespan_context(app):
+        pass
+asyncio.run(run())
+"""
+
+
+@pytest.mark.parametrize("mode", ["simulator", "live"])  # Only live checks the owner on startup.
+def test_starting_the_gateway_opens_nothing_for_writing(mode: str, tmp_path: Path) -> None:
     environment = {
-        "RELANCE_DEPLOY_MODE": "simulator",
+        "RELANCE_DEPLOY_MODE": mode,
         "RELANCE_SIGNAL_SOCKET": str(tmp_path / "signal.sock"),
         "RELANCE_SIGNAL_OWNER_ACI": str(OWNER),
         "RELANCE_SIGNAL_NOTIFY_SELF": "false",
@@ -799,8 +872,12 @@ def test_starting_the_gateway_opens_nothing_for_writing(tmp_path: Path) -> None:
     ):
         (tmp_path / name).write_text(token)
         environment[f"RELANCE_GATEWAY_{name}_TOKEN_FILE"] = str(tmp_path / name)
-    start = "from relance.relay.gateway.app import from_env\nfrom_env()"
-    assert opened_for_writing(start, environment) == "[]"
+
+    async def start() -> str:
+        async with daemon(tmp_path / "signal.sock", Script()):
+            return await asyncio.to_thread(opened_for_writing, START, environment)
+
+    assert asyncio.run(start()) == "[]"
     # And it would see a handle or a database opened then.
     for code in ("open(PATH, 'a')", "import sqlite3\nsqlite3.connect(PATH)"):
         path = str(tmp_path / "kept")
@@ -827,6 +904,14 @@ def test_the_watch_sees_every_way_out(tmp_path: Path, watch: Watch) -> None:
         task = asyncio.create_task(fail())
         await asyncio.wait({task})
 
+    def failing(call: Callable[..., object], *arguments: object) -> Callable[[], None]:
+        def way() -> None:
+            with suppress(OSError):  # The event is raised before the call is refused.
+                call(*arguments)
+
+        return way
+
+    absent = str(tmp_path / "absent")
     ways: list[Callable[[], object]] = [
         lambda: logging.getLogger("relance.relay.gateway.signal").debug("%s", CANARY.encode()),
         lambda: logging.getLogger("elsewhere").debug("fixed", extra={"frame": CANARY}),
@@ -838,6 +923,16 @@ def test_the_watch_sees_every_way_out(tmp_path: Path, watch: Watch) -> None:
         lambda: watch.pings.append(CANARY.encode()),
         lambda: (tmp_path / "frame").write_bytes(b"anything"),
         database,
+        lambda: (tmp_path / "a directory").mkdir(),
+        failing(os.rename, absent, tmp_path / "renamed"),
+        failing(os.replace, absent, tmp_path / "replaced"),
+        lambda: (tmp_path / "symlink").symlink_to(absent),
+        failing(os.link, absent, tmp_path / "linked"),
+        failing(os.setxattr, absent, "user.note", b"anything"),
+        lambda: subprocess.run(["true"], check=True),
+        lambda: os.system("true"),  # noqa: S605, S607 - a fixed word, to raise the event.
+        failing(os.execv, absent, ["absent"]),
+        failing(os.posix_spawn, absent, ["absent"], {}),
     ]
 
     async def scenario(way: Callable[[], object]) -> None:
