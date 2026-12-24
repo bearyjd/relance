@@ -8,14 +8,18 @@ job is to hand messages or names on may answer with it.
 
 import asyncio
 import gc
+import inspect
 import json
 import logging
+import os
+import sqlite3
+import subprocess
 import sys
 import threading
 import traceback
 import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,12 +31,15 @@ import pytest
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Scope
 
-from relance.relay.gateway import link_health
+from relance.relay.gateway import link_health, signal
 from relance.relay.gateway.app import MAX_BODY, MAX_HELD, GatewayTokens, create_app
 from relance.relay.gateway.signal import (
     BUFFERED_FRAMES,
     MAX_FRAME,
+    MAX_TEXT,
+    NOT_SENT,
     SignalAdapter,
+    SignalNotReached,
     SignalUnavailable,
 )
 
@@ -50,16 +57,21 @@ Reply = Callable[[int], list[bytes]]
 WRITTEN: list[str] | None = None
 
 
-def audit(event: str, arguments: tuple[Any, ...]) -> None:
-    if WRITTEN is None:
-        return
-    if event == "syslog.syslog":
-        WRITTEN.append(f"syslog {arguments}")
-    elif event == "open":
+def writing(event: str, arguments: tuple[object, ...]) -> str | None:
+    """What an audit event writes to, if it can write. Uses nothing outside itself."""
+    if event in ("syslog.syslog", "sqlite3.connect"):  # SQLite opens its file in C: no "open".
+        return f"{event} {arguments}"
+    if event == "open":
         path, mode, flags = arguments
         writes = isinstance(flags, int) and flags & 0o1103  # O_WRONLY, RDWR, CREAT, APPEND.
         if writes or set(str(mode or "")) & set("wax+"):
-            WRITTEN.append(str(path))
+            return str(path)
+    return None
+
+
+def audit(event: str, arguments: tuple[Any, ...]) -> None:
+    if WRITTEN is not None and (target := writing(event, arguments)) is not None:
+        WRITTEN.append(target)
 
 
 sys.addaudithook(audit)
@@ -392,6 +404,7 @@ def raw(*frames: bytes) -> Reply:
     return lambda request_id: list(frames)
 
 
+UNANSWERED = "Signal request did not complete"
 REJECTED = "Signal rejected the configured operation"
 UNEXPECTED = "Unexpected notification from Signal"
 UNCONFIRMED = "Signal did not confirm one self delivery"
@@ -463,12 +476,25 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
         "Signal did not confirm self delivery",
     ),
     "message during a send": ("send", answering("send", raw(notification(FRAME))), UNEXPECTED),
+    "account never answered": ("verify", answering("listAccounts", raw()), UNANSWERED),
+    # The early message is held in memory when the request gives up.
+    "subscription never answered": (
+        "events",
+        answering("subscribeReceive", raw(notification(FRAME))),
+        UNANSWERED,
+    ),
+    "listing never answered": ("conversations", answering("listGroups", raw()), UNANSWERED),
+    "send never answered": ("send", answering("send", raw()), UNANSWERED),
 }
 
 
 @pytest.mark.parametrize("name", list(BAD_ANSWERS))
-def test_a_bad_answer_fails_without_a_trace(name: str, tmp_path: Path, watch: Watch) -> None:
+def test_a_bad_answer_fails_without_a_trace(
+    name: str, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
     operation, script, said = BAD_ANSWERS[name]
+    if said == UNANSWERED:
+        monkeypatch.setattr(signal, "TIMEOUT", 0.5)
 
     async def call(adapter: SignalAdapter) -> None:
         if operation == "verify":
@@ -540,6 +566,54 @@ def test_a_refused_self_message_is_not_repeated(
     watch.run(run())
 
 
+# Ways to fail before Signal is asked to send, with the whole text in hand.
+UNREACHED: dict[str, Script | None] = {
+    "no socket": None,
+    "wrong account": answering("listAccounts", reply(result=[{"aci": CANARY}])),
+    "broken account answer": answering("listAccounts", raw(CANARY.encode() + b"\n")),
+}
+
+
+@pytest.mark.parametrize("name", list(UNREACHED))
+def test_a_self_message_that_never_reaches_signal_leaves_no_trace(
+    name: str, tmp_path: Path, watch: Watch
+) -> None:
+    script = UNREACHED[name]
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        serving = nullcontext() if script is None else daemon(path, script)
+        async with serving, asyncio.timeout(10):
+            adapter = SignalAdapter(path, OWNER)
+            with pytest.raises(SignalNotReached) as error:
+                await adapter.send_self(CANARY)
+            watch.raised(error.value)
+            async with client_for(create_app(adapter, TOKENS)) as client:
+                response = await client.post(
+                    "/self-message", json={"text": CANARY}, headers=bearer(TOKENS.send)
+                )
+                assert response.status_code == 503
+                assert response.headers[NOT_SENT] == "true"
+                watch.answered(response)
+                await states(client, watch)
+
+    watch.run(run())
+
+
+def test_a_request_the_adapter_refuses_to_build_leaves_no_trace(
+    tmp_path: Path, watch: Watch
+) -> None:
+    # The app refuses such a text first, so only the adapter can be asked.
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, Script()), asyncio.timeout(10):
+            with pytest.raises(ValueError) as error:
+                await SignalAdapter(path, OWNER).send_self(CANARY * MAX_TEXT)
+            watch.raised(error.value)
+
+    watch.run(run())
+
+
 @pytest.mark.parametrize("delivered", [True, False], ids=["ping sent", "ping failed"])
 def test_a_silent_link_alerts_without_a_trace(
     delivered: bool, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
@@ -575,21 +649,37 @@ def test_a_silent_link_alerts_without_a_trace(
     assert failed == ([] if delivered else ["link_alert_failed"] * 2 + ["highlight_ping_failed"])
 
 
-def test_a_reader_that_goes_away_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
+def stream_scope(stream: str, token: str) -> Scope:
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "GET",
+        "path": f"/events/{stream}",
+        "headers": [(b"authorization", f"Bearer {token}".encode())],
+        "query_string": b"",
+        "scheme": "http",
+        "root_path": "",
+    }
+
+
+def test_a_reader_that_goes_away_leaves_no_trace(
+    tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(signal, "TIMEOUT", 0.5)
+
+    def early(request_id: int) -> list[bytes]:
+        return [notification(FRAME)] * 2 + ANSWERS["subscribeReceive"](request_id)
+
+    # One early message is still buffered at the end, and another arrives while unsubscribing.
+    script = Script(
+        answers={"subscribeReceive": early, "unsubscribeReceive": raw(notification(FRAME))}
+    )
+
     async def run() -> None:
         path = tmp_path / "signal.sock"
-        async with daemon(path, Script(pushed=[notification(FRAME)])), asyncio.timeout(10):
+        async with daemon(path, script), asyncio.timeout(10):
             app = create_app(SignalAdapter(path, OWNER), TOKENS)
-            scope: Scope = {
-                "type": "http",
-                "asgi": {"version": "3.0", "spec_version": "2.4"},
-                "method": "GET",
-                "path": "/events/ingest",
-                "headers": [(b"authorization", f"Bearer {TOKENS.ingest}".encode())],
-                "query_string": b"",
-                "scheme": "http",
-                "root_path": "",
-            }
+            scope = stream_scope("ingest", TOKENS.ingest)
 
             async def receive() -> Message:
                 await asyncio.Event().wait()
@@ -610,6 +700,113 @@ def test_a_reader_that_goes_away_leaves_no_trace(tmp_path: Path, watch: Watch) -
     watch.run(run())
 
 
+@pytest.mark.parametrize("alerts", [True, False], ids=["link health on", "link health off"])
+def test_a_reader_that_hangs_up_between_messages_leaves_no_trace(
+    alerts: bool, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last message is still in hand while the next one is awaited."""
+    sent: list[bytes] = []
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, Script(pushed=[notification(FRAME)])), asyncio.timeout(10):
+            health = link_health.LinkHealth(60, TOPIC) if alerts else None
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, health)
+            delivered = asyncio.Event()
+
+            async def receive() -> Message:
+                await delivered.wait()
+                await asyncio.sleep(0.05)  # Until the stream is waiting for the next one.
+                return {"type": "http.disconnect"}
+
+            async def send(message_sent: Message) -> None:
+                if message_sent.get("body"):
+                    sent.append(message_sent["body"])
+                    delivered.set()
+
+            await app(stream_scope("ingest", TOKENS.ingest), receive, send)
+            async with client_for(app) as client:
+                await states(client, watch)
+
+    watch.run(run())
+    assert len(sent) == 1 and CANARY.encode() in sent[0]
+
+
+def test_a_self_reader_that_goes_away_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        frames = [notification(TO_SELF[0])] * 2  # One in hand, one still queued.
+        async with daemon(path, Script(pushed=frames, hang_up=True)), asyncio.timeout(10):
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            async with client_for(app) as client:
+                await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+
+            async def receive() -> Message:
+                await asyncio.Event().wait()
+                raise AssertionError("Unexpected wakeup")
+
+            async def send(message_sent: Message) -> None:
+                if message_sent.get("body"):
+                    assert CANARY.encode() in message_sent["body"]
+                    raise OSError("Synthetic disconnect")
+
+            with pytest.raises(ClientDisconnect) as error:
+                await app(stream_scope("self", TOKENS.self_stream), receive, send)
+            watch.raised(error.value)
+
+    watch.run(run())
+
+
+# A handle opened before a scenario starts raises no event during it, so the start is watched
+# in a fresh interpreter, where the import has not happened yet.
+def opened_for_writing(code: str, environment: dict[str, str]) -> str:
+    program = "\n".join(
+        [
+            "import sys",
+            inspect.getsource(writing),
+            "seen = []",
+            "sys.addaudithook(lambda *event: seen.append(writing(*event)))",
+            code,
+            "print([target for target in seen if target is not None])",
+        ]
+    )
+    # -B: a first import would otherwise write its bytecode.
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", program],
+        env={**os.environ, **environment},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def test_starting_the_gateway_opens_nothing_for_writing(tmp_path: Path) -> None:
+    environment = {
+        "RELANCE_DEPLOY_MODE": "simulator",
+        "RELANCE_SIGNAL_SOCKET": str(tmp_path / "signal.sock"),
+        "RELANCE_SIGNAL_OWNER_ACI": str(OWNER),
+        "RELANCE_SIGNAL_NOTIFY_SELF": "false",
+        "RELANCE_NTFY_HIGHLIGHTS": "true",
+        "RELANCE_NTFY_TOPIC_URL": TOPIC,
+    }
+    for name, token in (
+        ("INGEST", TOKENS.ingest),
+        ("SELF", TOKENS.self_stream),
+        ("SEND", TOKENS.send),
+        ("DISCOVERY", "example-discovery-" * 3),
+    ):
+        (tmp_path / name).write_text(token)
+        environment[f"RELANCE_GATEWAY_{name}_TOKEN_FILE"] = str(tmp_path / name)
+    start = "from relance.relay.gateway.app import from_env\nfrom_env()"
+    assert opened_for_writing(start, environment) == "[]"
+    # And it would see a handle or a database opened then.
+    for code in ("open(PATH, 'a')", "import sqlite3\nsqlite3.connect(PATH)"):
+        path = str(tmp_path / "kept")
+        assert path in opened_for_writing(code.replace("PATH", repr(path)), {})
+
+
 def test_the_watch_sees_every_way_out(tmp_path: Path, watch: Watch) -> None:
     """Without this, an empty watch would pass for a clean gateway."""
 
@@ -618,6 +815,10 @@ def test_the_watch_sees_every_way_out(tmp_path: Path, watch: Watch) -> None:
             raise ValueError(CANARY)
         except ValueError:
             logging.getLogger("elsewhere").debug("fixed", exc_info=True)
+
+    def database() -> None:
+        with closing(sqlite3.connect(tmp_path / "frames.db")):
+            pass
 
     async def forgotten() -> None:
         async def fail() -> None:
@@ -636,6 +837,7 @@ def test_the_watch_sees_every_way_out(tmp_path: Path, watch: Watch) -> None:
         lambda: watch.raised(RuntimeError(CANARY)),
         lambda: watch.pings.append(CANARY.encode()),
         lambda: (tmp_path / "frame").write_bytes(b"anything"),
+        database,
     ]
 
     async def scenario(way: Callable[[], object]) -> None:
