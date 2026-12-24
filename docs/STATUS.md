@@ -83,7 +83,7 @@ migrations to it.
 |---|---|---|
 | External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any real model, and so extraction and drafts on a real account |
 | [#13](https://github.com/bearyjd/relance/pull/13), fix for two high-severity gaps in the merge checks | Changes gate files, so only the owner can merge it. Until then both gaps are open on `main` (see [Known defects](#known-defects-on-main)) | No feature, but trust in green checks: merge it before other pull requests |
-| [#95](https://github.com/bearyjd/relance/pull/95), a test that the gateway keeps no trace of messages | Open as a draft after three review rounds, with one high finding: the test never let the link fall silent with a message in hand. A later commit, `c97bc80`, is meant to close it, and no review of that commit is recorded on GitHub. No leak was found in the gateway | A review of the last commit, then the merge. Until then P1-07 is proven for ingest and everything after it. For the gateway, tests check only its log, on some paths, and its metrics |
+| [#95](https://github.com/bearyjd/relance/pull/95), a test that the gateway keeps no trace of messages | Open after three review rounds, with one high finding: the test never let the link fall silent with a message in hand. Later commits, from `c97bc80` on, are meant to close it, and no review of them is recorded on GitHub. No leak was found in the gateway | A review of the later commits, then the merge. Until then P1-07 is proven for ingest and everything after it. For the gateway, tests check only its log, on some paths, and its metrics |
 | Real accounts | Only the owner can link Signal, export a WhatsApp chat or run a bridge: [HUMAN_STEPS](HUMAN_STEPS.md) | Every item under [Untested](#untested-against-real-services) |
 
 Also open: dependency updates [#15](https://github.com/bearyjd/relance/pull/15) and
@@ -98,7 +98,7 @@ None is fixed. The first two are **high**, as #13 rates them; the rest are mediu
 |---|---|
 | **High:** the `invariants` job runs the base branch's tests in an environment built from the pull request's own `pyproject.toml` and `uv.lock` | A pull request can add a package that makes those tests pass. #13 fixes it |
 | **High:** `guard` accepts any change to `Containerfile`, the Compose files or `.env` | A pull request can make the smoke test build and check a stand-in instead of Relance. #13 fixes it |
-| **Medium:** the `test` job took 14 min 19 s on `16f1470`, and its limit is 15 minutes | A slow run fails without a real error and blocks merging. The limit is in a workflow file, so only the owner can raise it: see [Changing a gate](HUMAN_STEPS.md#changing-a-gate) |
+| **Medium:** the `test` job took 14 min 19 s on `16f1470`, and its limit is 15 minutes. Runs on 24 December took about 7 to 14 minutes | A slow run fails without a real error and blocks merging. The limit is in a workflow file, so only the owner can raise it: see [Changing a gate](HUMAN_STEPS.md#changing-a-gate) |
 | With `compose.labelling.yaml`, a link at `data` is followed. Only the documented commands stop it | Message text could land outside the checkout. A link at `data/eval` is refused |
 | `ci/protect-main.sh` does not list the `eval` check | Running it makes `eval` optional. HUMAN_STEPS.md says how to put it back |
 
