@@ -1,0 +1,648 @@
+"""Invariant 2: the gateway holds messages before any allowlist applies, so it keeps none of them.
+
+It cannot know which conversations are enabled: every message passes through it in clear. So the
+real adapter and app are fed canary messages over a Unix socket, well formed and not, and the
+canary must reach no log, exception text, warning, metric, ping or file. Only the routes whose
+job is to hand messages or names on may answer with it.
+"""
+
+import asyncio
+import gc
+import json
+import logging
+import sys
+import threading
+import traceback
+import warnings
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+import httpx2
+import pytest
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Scope
+
+from relance.relay.gateway import link_health
+from relance.relay.gateway.app import MAX_BODY, MAX_HELD, GatewayTokens, create_app
+from relance.relay.gateway.signal import (
+    BUFFERED_FRAMES,
+    MAX_FRAME,
+    SignalAdapter,
+    SignalUnavailable,
+)
+
+CANARY = "Vexillary"  # In every body, name, title, file name and broken frame.
+OWNER = UUID("00000000-0000-4000-8000-000000000001")
+OTHER = "00000000-0000-4000-8000-000000000002"
+TOKENS = GatewayTokens("example-ingest-" * 3, "example-self-" * 3, "example-send-" * 3)
+TOPIC = "https://ntfy.example.test/topic"
+
+Json = dict[str, Any]
+Reply = Callable[[int], list[bytes]]
+
+
+# An audit hook cannot be removed, so there is one and it records only while a test watches.
+WRITTEN: list[str] | None = None
+
+
+def audit(event: str, arguments: tuple[Any, ...]) -> None:
+    if WRITTEN is None:
+        return
+    if event == "syslog.syslog":
+        WRITTEN.append(f"syslog {arguments}")
+    elif event == "open":
+        path, mode, flags = arguments
+        writes = isinstance(flags, int) and flags & 0o1103  # O_WRONLY, RDWR, CREAT, APPEND.
+        if writes or set(str(mode or "")) & set("wax+"):
+            WRITTEN.append(str(path))
+
+
+sys.addaudithook(audit)
+
+
+class Watch:
+    """Everything the process says: every logger at every level, warnings, output and files."""
+
+    def __init__(self, capfd: pytest.CaptureFixture[str]) -> None:
+        self.capfd = capfd
+        self.said: list[str] = []
+        self.events: list[str] = []
+        self.pings: list[bytes] = []
+
+    def log(self, record: logging.LogRecord) -> None:
+        # The whole record, not the formatted line, which would hide what a call passed in.
+        self.said.append(f"{record.__dict__!r}")
+        with suppress(Exception):
+            self.said.append(record.getMessage())
+        if record.exc_info and record.exc_info[0] is not None:
+            self.raised(record.exc_info[1])
+        if "event" in record.__dict__:
+            self.events.append(record.__dict__["event"])
+
+    def raised(self, error: BaseException | None) -> None:
+        """The text a traceback would print, chain included, and the arguments."""
+        assert error is not None
+        self.said.append("".join(traceback.format_exception(error)))
+        self.said.append(repr(error.args))
+
+    def answered(self, response: httpx2.Response) -> None:
+        self.said.append(f"{dict(response.headers)!r} {response.text}")
+
+    def run(self, scenario: Coroutine[Any, Any, None]) -> None:
+        """Run the scenario while watching the files too, then look through everything."""
+        global WRITTEN
+        # Only now: pytest opens its own capture files between a fixture and its test.
+        WRITTEN = []
+        try:
+            with warnings.catch_warnings(record=True) as warned:
+                warnings.simplefilter("always")
+                asyncio.run(scenario)
+                gc.collect()  # Makes a forgotten task or coroutine complain now.
+            self.said.extend(str(warning.message) for warning in warned)
+            self.clean()
+        finally:
+            WRITTEN = None
+
+    def clean(self) -> None:
+        out, err = self.capfd.readouterr()
+        for text in (*self.said, out, err):
+            assert CANARY not in text
+        # The one thing that may leave is the fixed alert or highlight text.
+        assert set(self.pings) <= {link_health.ALERT.encode(), link_health.PING.encode()}
+        assert WRITTEN == []
+
+
+@pytest.fixture
+def watch(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> Watch:
+    seen = Watch(capfd)
+    # A first import inside a scenario would otherwise write its bytecode, which is not a leak.
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setattr(logging.Logger, "isEnabledFor", lambda self, level: True)
+    monkeypatch.setattr(logging.Logger, "handle", lambda self, record: seen.log(record))
+    monkeypatch.setattr(sys, "unraisablehook", lambda args: seen.raised(args.exc_value))
+    monkeypatch.setattr(threading, "excepthook", lambda args: seen.raised(args.exc_value))
+    return seen
+
+
+def line(value: object) -> bytes:
+    return json.dumps(value).encode() + b"\n"
+
+
+def reply(**fields: object) -> Reply:
+    return lambda request_id: [line({"jsonrpc": "2.0", "id": request_id, **fields})]
+
+
+def notification(envelope: object, **changes: object) -> bytes:
+    params = {"subscription": 0, "result": {"account": str(OWNER), "envelope": envelope}}
+    return line({"jsonrpc": "2.0", "method": "receive", "params": params, **changes})
+
+
+SENT = {
+    "timestamp": 1,
+    "results": [{"type": "SUCCESS", "recipientAddress": {"uuid": str(OWNER)}}],
+}
+ANSWERS: dict[str, Reply] = {
+    "listAccounts": reply(result=[{"aci": str(OWNER), "number": None}]),
+    "listContacts": reply(result=[{"uuid": OTHER, "name": CANARY}]),
+    "listGroups": reply(result=[{"id": "synthetic-group", "name": CANARY}]),
+    "subscribeReceive": reply(result=0),
+    "unsubscribeReceive": reply(result={}),
+    "send": reply(result=SENT),
+}
+
+
+@dataclass
+class Script:
+    """What the fake daemon says instead of, or after, a normal answer."""
+
+    answers: dict[str, Reply] = field(default_factory=dict)
+    pushed: list[bytes] = field(default_factory=list)  # Follows the subscription.
+    hang_up: bool = False  # Close the socket after the pushed frames.
+    pause: float = 0  # Before the pushed frames.
+
+
+@asynccontextmanager
+async def daemon(path: Path, script: Script) -> AsyncIterator[None]:
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while request := await reader.readline():
+                frame = json.loads(request)
+                method = frame["method"]
+                for chunk in script.answers.get(method, ANSWERS[method])(frame["id"]):
+                    writer.write(chunk)
+                if method == "subscribeReceive":
+                    await asyncio.sleep(script.pause)
+                    for chunk in script.pushed:
+                        writer.write(chunk)
+                    if script.hang_up:
+                        return
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    server = await asyncio.start_unix_server(handle, path=path)
+    async with server:
+        yield
+
+
+def client_for(app: Any) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://gateway")
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def states(client: httpx2.AsyncClient, watch: Watch) -> None:
+    for route in ("/metrics", "/healthz"):
+        watch.answered(await client.get(route))
+
+
+def message(timestamp: int = 1, /, **fields: object) -> Json:
+    attachment = {"contentType": "application/pdf", "filename": CANARY, "caption": CANARY}
+    return {"timestamp": timestamp, "message": CANARY, "attachments": [attachment], **fields}
+
+
+def inbound(**fields: object) -> Json:
+    return {"sourceUuid": OTHER, "sourceName": CANARY, **fields}
+
+
+def own(**fields: object) -> Json:
+    return {"sourceUuid": str(OWNER), "sourceName": CANARY, **fields}
+
+
+def synced(**sent: object) -> Json:
+    return own(syncMessage={"sentMessage": sent})
+
+
+GROUP = {"groupId": "synthetic-group", "groupName": CANARY}
+EDIT = {"targetSentTimestamp": 1, "dataMessage": message(2)}
+TO_OTHER = {"destinationUuid": OTHER}
+
+# Passed to ingest, which is where the allowlist applies.
+FORWARDED = [
+    inbound(dataMessage=message()),
+    inbound(dataMessage=message(groupInfo=GROUP)),
+    inbound(dataMessage=message(reaction={"emoji": CANARY})),
+    inbound(dataMessage=message(remoteDelete={"timestamp": 1})),
+    inbound(editMessage=EDIT),
+    inbound(storyMessage={"textAttachment": {"text": CANARY}}),
+    inbound(callMessage={"offerMessage": {"opaque": CANARY}}),
+    inbound(typingMessage={"groupId": CANARY}),
+    inbound(receiptMessage={"note": CANARY}),
+    synced(**message(**TO_OTHER)),
+    synced(**message(groupInfo=GROUP)),
+    synced(editMessage=EDIT, **TO_OTHER),
+]
+# Note to Self, which only the relay reads. The quoted text is cut off.
+TO_SELF = [
+    own(dataMessage=message(quote={"id": 1, "authorUuid": OTHER, "text": CANARY})),
+    synced(**message(destinationUuid=str(OWNER))),
+]
+# None of these is passed on by the subscription or by `classify`.
+DROPPED: list[object] = [
+    CANARY,
+    [CANARY],
+    {},
+    {"sourceUuid": CANARY, "dataMessage": message()},
+    inbound(dataMessage=message(), typingMessage={"groupId": CANARY}),
+    inbound(dataMessage=message(), destinationUuid=OTHER),
+    inbound(dataMessage=message(), sourceNumber=CANARY),
+    inbound(dataMessage=message(), source=CANARY),
+    inbound(dataMessage=CANARY),
+    inbound(syncMessage={"sentMessage": message(**TO_OTHER)}),
+    own(syncMessage={"sentMessage": message(**TO_OTHER), "readMessages": CANARY}),
+    synced(editMessage=EDIT, message=CANARY, **TO_OTHER),
+    synced(editMessage={**EDIT, "targetSentTimestamp": CANARY}, **TO_OTHER),
+    synced(editMessage={**EDIT, "dataMessage": message(**TO_OTHER)}, **TO_OTHER),
+    synced(**message(groupInfo=GROUP, **TO_OTHER)),
+    synced(**message()),
+    synced(**message(destinationUuid=CANARY)),
+    inbound(editMessage={**EDIT, "extra": CANARY}),
+    inbound(dataMessage=message(**TO_OTHER)),
+    inbound(dataMessage=message(0)),
+    inbound(dataMessage=message(typingMessage=CANARY)),
+    inbound(dataMessage=message(groupInfo={"groupName": CANARY})),
+    own(storyMessage={"textAttachment": {"text": CANARY}}),
+    own(dataMessage=message(viewOnce=True)),
+    own(dataMessage={"timestamp": 1, "attachments": [{"filename": CANARY}]}),
+    own(editMessage=EDIT),
+]
+
+
+def test_every_kind_of_message_passes_through_without_a_trace(tmp_path: Path, watch: Watch) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        frames = [*FORWARDED, *DROPPED, *TO_SELF]
+        script = Script(pushed=[notification(frame) for frame in frames], hang_up=True)
+        async with daemon(path, script):
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            async with client_for(app) as client:
+                # The self stream ends with the ingest stream, so it has to be open first.
+                waiting = asyncio.create_task(
+                    client.get("/events/self", headers=bearer(TOKENS.self_stream))
+                )
+                await asyncio.sleep(0.05)
+                ingest = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                selves = await asyncio.wait_for(waiting, 5)
+                listed = await client.get("/conversations", headers=bearer(TOKENS.ingest))
+                await states(client, watch)
+        # The messages did go through: this is the gateway's job, not a leak.
+        rows = ingest.text.splitlines()
+        assert len(rows) == len(FORWARDED) and all(CANARY in row for row in rows)
+        rows = selves.text.splitlines()
+        assert len(rows) == len(TO_SELF) and all(CANARY in row for row in rows)
+        assert CANARY in listed.text
+
+    watch.run(run())
+    assert watch.events == ["signal_stream_ended"]
+
+
+def test_a_full_self_queue_drops_messages_without_a_trace(tmp_path: Path, watch: Watch) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        pushed = [notification(TO_SELF[0])] * (MAX_HELD + 2)
+        async with daemon(path, Script(pushed=pushed, hang_up=True)):
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            async with client_for(app) as client:
+                await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                await states(client, watch)
+
+    watch.run(run())
+    assert watch.events.count("self_message_dropped") == 2
+
+
+def pushed(frame: bytes, *, hang_up: bool = False) -> Script:
+    return Script(pushed=[frame], hang_up=hang_up)
+
+
+def result(envelope: object) -> bytes:
+    params = {"subscription": 0, "result": envelope}
+    return line({"jsonrpc": "2.0", "method": "receive", "params": params})
+
+
+FRAME = inbound(dataMessage=message())
+BROKEN = "Signal connection closed or sent an invalid frame"
+STRAY = "Unexpected Signal subscription frame"
+RECEIVE = "Signal receive failed"
+
+# What can arrive once the subscription is open, and what the adapter says about it.
+BAD_FRAMES: dict[str, tuple[Script, str]] = {
+    "not JSON": (pushed(f'{{"text": {CANARY}\n'.encode()), BROKEN),
+    "not UTF-8": (pushed(b"\xff" + CANARY.encode() + b"\n"), BROKEN),
+    "duplicate key": (pushed(f'{{"{CANARY}": 1, "{CANARY}": 2}}\n'.encode()), BROKEN),
+    "not a number": (pushed(f'{{"{CANARY}": NaN}}\n'.encode()), BROKEN),
+    "infinite number": (pushed(f'{{"{CANARY}": 1e999}}\n'.encode()), BROKEN),
+    "endless number": (pushed(f'{{"{CANARY}": {"9" * 5000}}}\n'.encode()), BROKEN),
+    "nested too deep": (pushed(f'["{CANARY}",{"[" * 500_000}\n'.encode()), BROKEN),
+    "cut off": (pushed(notification(FRAME)[:-5], hang_up=True), BROKEN),
+    "too long": (pushed(CANARY.encode() + b"x" * MAX_FRAME), BROKEN),
+    "not an object": (pushed(line([CANARY])), "Invalid Signal frame"),
+    "wrong protocol": (pushed(line({"jsonrpc": CANARY})), "Invalid Signal frame"),
+    "not a notification": (pushed(notification(FRAME, method=CANARY)), STRAY),
+    "has an id": (pushed(notification(FRAME, id=CANARY)), STRAY),
+    "other subscription": (pushed(notification(FRAME, params={"subscription": CANARY})), STRAY),
+    "params not an object": (pushed(notification(FRAME, params=CANARY)), STRAY),
+    "result not an object": (pushed(result(CANARY)), RECEIVE),
+    "other account": (pushed(result({"account": CANARY, "envelope": FRAME})), RECEIVE),
+    "receive exception": (
+        pushed(result({"account": str(OWNER), "exception": {"message": CANARY}})),
+        RECEIVE,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(BAD_FRAMES))
+def test_a_bad_frame_ends_the_stream_without_a_trace(
+    name: str, tmp_path: Path, watch: Watch
+) -> None:
+    script, said = BAD_FRAMES[name]
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        # A good message first, so that the stream is open and carrying text when it breaks.
+        carrying = replace(script, pushed=[notification(FRAME), *script.pushed])
+        async with daemon(path, carrying), asyncio.timeout(10):
+            adapter = SignalAdapter(path, OWNER)
+            with pytest.raises(SignalUnavailable) as error:
+                async for _ in adapter.events():
+                    pass
+            assert str(error.value) == said
+            watch.raised(error.value)
+            async with client_for(create_app(adapter, TOKENS)) as client:
+                response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                assert len(response.text.splitlines()) == 1
+                await states(client, watch)
+
+    watch.run(run())
+    assert watch.events == ["signal_stream_ended"]
+
+
+def answering(method: str, answer: Reply) -> Script:
+    return Script(answers={method: answer})
+
+
+def raw(*frames: bytes) -> Reply:
+    return lambda request_id: list(frames)
+
+
+REJECTED = "Signal rejected the configured operation"
+UNEXPECTED = "Unexpected notification from Signal"
+UNCONFIRMED = "Signal did not confirm one self delivery"
+OWNERS = {"aci": str(OWNER)}
+
+# Answers that fail a request: the operation that meets them and what the adapter says.
+BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
+    "message before the account": (
+        "verify",
+        answering("listAccounts", raw(notification(FRAME))),
+        UNEXPECTED,
+    ),
+    "broken answer": ("verify", answering("listAccounts", raw(CANARY.encode() + b"\n")), BROKEN),
+    "other id": (
+        "verify",
+        answering("listAccounts", raw(line({"jsonrpc": "2.0", "id": CANARY, "result": []}))),
+        "Invalid Signal response",
+    ),
+    "second account": (
+        "verify",
+        answering("listAccounts", reply(result=[OWNERS, {"aci": CANARY}])),
+        "Expected exactly one account in the Signal daemon",
+    ),
+    "wrong account": (
+        "verify",
+        answering("listAccounts", reply(result=[{"aci": CANARY}])),
+        "Signal daemon account does not match the configured owner",
+    ),
+    "bad owner number": (
+        "verify",
+        answering("listAccounts", reply(result=[{**OWNERS, "number": CANARY}])),
+        "Signal daemon returned an invalid owner number",
+    ),
+    "subscription refused": (
+        "events",
+        answering("subscribeReceive", reply(error={"message": CANARY})),
+        REJECTED,
+    ),
+    "subscription not a number": (
+        "events",
+        answering("subscribeReceive", reply(result=CANARY)),
+        "Invalid Signal subscription",
+    ),
+    "too many messages early": (
+        "events",
+        answering("subscribeReceive", raw(*[notification(FRAME)] * (BUFFERED_FRAMES + 1))),
+        UNEXPECTED,
+    ),
+    "listing refused": (
+        "conversations",
+        answering("listContacts", reply(error={"message": CANARY})),
+        REJECTED,
+    ),
+    "listing not a list": (
+        "conversations",
+        answering("listGroups", reply(result=CANARY)),
+        "Invalid Signal conversation listing",
+    ),
+    "message during a listing": (
+        "conversations",
+        answering("listContacts", raw(notification(FRAME))),
+        UNEXPECTED,
+    ),
+    "send refused": ("send", answering("send", reply(error={"message": CANARY})), REJECTED),
+    "send unconfirmed": ("send", answering("send", reply(result=CANARY)), UNCONFIRMED),
+    "send to another": (
+        "send",
+        answering("send", reply(result={"timestamp": 1, "results": [{"type": CANARY}]})),
+        "Signal did not confirm self delivery",
+    ),
+    "message during a send": ("send", answering("send", raw(notification(FRAME))), UNEXPECTED),
+}
+
+
+@pytest.mark.parametrize("name", list(BAD_ANSWERS))
+def test_a_bad_answer_fails_without_a_trace(name: str, tmp_path: Path, watch: Watch) -> None:
+    operation, script, said = BAD_ANSWERS[name]
+
+    async def call(adapter: SignalAdapter) -> None:
+        if operation == "verify":
+            await adapter.verify_owner()
+        elif operation == "conversations":
+            await adapter.list_conversations()
+        elif operation == "send":
+            await adapter.send_self(CANARY)
+        else:
+            async for _ in adapter.events():
+                pass
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, script), asyncio.timeout(10):
+            adapter = SignalAdapter(path, OWNER)
+            with pytest.raises(SignalUnavailable) as error:
+                await call(adapter)
+            assert str(error.value) == said
+            watch.raised(error.value)
+
+            app = create_app(adapter, TOKENS, verify_owner_on_startup=operation == "verify")
+            async with client_for(app) as client:
+                if operation == "verify":
+                    with pytest.raises(SignalUnavailable) as startup:
+                        async with app.router.lifespan_context(app):
+                            pass
+                    watch.raised(startup.value)
+                elif operation == "events":
+                    response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                    assert response.text == ""
+                else:
+                    if operation == "send":
+                        response = await client.post(
+                            "/self-message", json={"text": CANARY}, headers=bearer(TOKENS.send)
+                        )
+                    else:
+                        response = await client.get("/conversations", headers=bearer(TOKENS.ingest))
+                    assert response.status_code == 503
+                    watch.answered(response)
+                await states(client, watch)
+
+    watch.run(run())
+    logged = {"verify": ["signal_owner_unverified"], "events": ["signal_stream_ended"]}
+    assert watch.events == logged.get(operation, [])
+
+
+@pytest.mark.parametrize(
+    "body,status",
+    [
+        (f'{{"text": "{CANARY}", "recipient": "{CANARY}"}}'.encode(), 422),
+        (f'{{"text": {CANARY}'.encode(), 422),
+        (b"\xff" + CANARY.encode(), 422),
+        (CANARY.encode() * MAX_BODY, 413),
+    ],
+    ids=["extra field", "not JSON", "not UTF-8", "too large"],
+)
+def test_a_refused_self_message_is_not_repeated(
+    body: bytes, status: int, tmp_path: Path, watch: Watch
+) -> None:
+    async def run() -> None:
+        app = create_app(SignalAdapter(tmp_path / "absent", OWNER), TOKENS)
+        async with client_for(app) as client:
+            response = await client.post("/self-message", content=body, headers=bearer(TOKENS.send))
+            assert response.status_code == status
+            watch.answered(response)
+            await states(client, watch)
+
+    watch.run(run())
+
+
+@pytest.mark.parametrize("delivered", [True, False], ids=["ping sent", "ping failed"])
+def test_a_silent_link_alerts_without_a_trace(
+    delivered: bool, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def ntfy(request: httpx2.Request) -> httpx2.Response:
+        watch.pings.append(request.content)
+        return httpx2.Response(200 if delivered else 500)
+
+    client_class = httpx2.AsyncClient
+    fake = SimpleNamespace(
+        AsyncClient=lambda **options: client_class(transport=httpx2.MockTransport(ntfy), **options)
+    )
+    monkeypatch.setattr(link_health, "httpx2", fake)
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        frames = [notification(FRAME), notification(TO_SELF[0])]
+        async with daemon(path, Script(pushed=frames, hang_up=True, pause=0.2)):
+            health = link_health.LinkHealth(0.01, TOPIC)
+            app = create_app(SignalAdapter(path, OWNER), TOKENS, health, ping_topic=TOPIC)
+            async with client_for(app) as client:
+                response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                assert CANARY in response.text
+                ping = await client.post("/ping", content=CANARY, headers=bearer(TOKENS.send))
+                assert ping.status_code == 204
+                await states(client, watch)
+
+    watch.run(run())
+    # Silent, then ended, then the highlight ping.
+    alert = link_health.ALERT.encode()
+    assert watch.pings == [alert, alert, link_health.PING.encode()]
+    failed = [event for event in watch.events if event.endswith("_failed")]
+    assert failed == ([] if delivered else ["link_alert_failed"] * 2 + ["highlight_ping_failed"])
+
+
+def test_a_reader_that_goes_away_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, Script(pushed=[notification(FRAME)])), asyncio.timeout(10):
+            app = create_app(SignalAdapter(path, OWNER), TOKENS)
+            scope: Scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.4"},
+                "method": "GET",
+                "path": "/events/ingest",
+                "headers": [(b"authorization", f"Bearer {TOKENS.ingest}".encode())],
+                "query_string": b"",
+                "scheme": "http",
+                "root_path": "",
+            }
+
+            async def receive() -> Message:
+                await asyncio.Event().wait()
+                raise AssertionError("Unexpected wakeup")
+
+            async def send(sent: Message) -> None:
+                if sent["type"] == "http.response.body" and sent.get("body"):
+                    assert CANARY.encode() in sent["body"]
+                    # The one moment with a message in hand and the link still up.
+                    async with client_for(app) as client:
+                        await states(client, watch)
+                    raise OSError("Synthetic disconnect")
+
+            with pytest.raises(ClientDisconnect) as error:
+                await app(scope, receive, send)
+            watch.raised(error.value)
+
+    watch.run(run())
+
+
+def test_the_watch_sees_every_way_out(tmp_path: Path, watch: Watch) -> None:
+    """Without this, an empty watch would pass for a clean gateway."""
+
+    def caught() -> None:
+        try:
+            raise ValueError(CANARY)
+        except ValueError:
+            logging.getLogger("elsewhere").debug("fixed", exc_info=True)
+
+    async def forgotten() -> None:
+        async def fail() -> None:
+            raise RuntimeError(CANARY)
+
+        task = asyncio.create_task(fail())
+        await asyncio.wait({task})
+
+    ways: list[Callable[[], object]] = [
+        lambda: logging.getLogger("relance.relay.gateway.signal").debug("%s", CANARY.encode()),
+        lambda: logging.getLogger("elsewhere").debug("fixed", extra={"frame": CANARY}),
+        caught,
+        lambda: print(CANARY),
+        lambda: print(CANARY, file=sys.stderr),
+        lambda: warnings.warn(CANARY, stacklevel=1),
+        lambda: watch.raised(RuntimeError(CANARY)),
+        lambda: watch.pings.append(CANARY.encode()),
+        lambda: (tmp_path / "frame").write_bytes(b"anything"),
+    ]
+
+    async def scenario(way: Callable[[], object]) -> None:
+        way()
+
+    for scenario_run in (*(scenario(way) for way in ways), forgotten()):
+        with pytest.raises(AssertionError):
+            watch.run(scenario_run)
+        watch.said.clear()
+        watch.pings.clear()
