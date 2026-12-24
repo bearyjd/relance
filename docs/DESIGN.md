@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model, purge and backups. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
 
 ## Accepted readings of the brief
 
@@ -76,17 +76,19 @@ signal-cli acknowledges to Signal's server once it has cached an envelope, not o
 
 ### Splitting consumers
 
-The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes, expiry and purge are events too. Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
+The CRM and knowledge consumers read ingest only through `IngestReader` (HTTP: `GET /v1/events?after=<seq>`, `GET /v1/conversations/{id}/messages`). Events carry IDs, never text. Deletes and expiry are events too. A purge is not: see [Purge](#purge). Each module owns a Postgres schema with no foreign keys across schemas. Co-located, one worker makes **one** LLM pass for both outputs. Split across hosts, each host runs its own extractor for its own output, which costs two passes.
 
 ### Worker
 
 `relance.worker` runs a short list of named jobs (`build_jobs`), each on its own schedule. A failing
-job retries after 5 seconds, doubling up to 5 minutes, and the others carry on. Every job commits or
+job retries after 5 seconds, doubling up to 5 minutes unless the table says otherwise, and the others
+carry on. Every job commits or
 rolls back as a whole, so a restart resumes from the database.
 
 | Job | Every | Runs when |
 |---|---|---|
 | `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `advance_purges`: up to 20 committed steps of the [purges](#purge) that are due | 5 s, also after a failure | always |
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
 | `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
@@ -142,21 +144,43 @@ of that queue.
 ### Audit log
 
 `core.audit_log` records sign-ins and failed ones, enabling and disabling a conversation, its
-knowledge setting, export imports, contact merges and their undo, the VIP setting, and each relay
-command that ran, by verb. Settings links to it. An entry is written in the transaction of its
+knowledge setting, export imports, contact merges and their undo, the VIP setting, each purge
+request, and each relay command that ran, by verb. Settings links to it. An entry is written in the transaction of its
 action, so neither exists without the other. A refused or failed command leaves none;
 `relay.commands` still records that it arrived.
 
-An entry holds an action from a fixed list, a conversation or contact ID, and counts or flags below
-ten million. Table constraints refuse anything else. Entries outlive a purge. No service role can
-write, change or remove a row directly: the web role adds one through `core.append_audit`, which
-purge can call too, and the relay only through `core.relay_audit_command`, which takes a verb.
+An entry holds an action from a fixed list, a conversation or contact ID, and the counts (below ten
+million) or flags that belong to that action. Table constraints name each of these and refuse anything
+else, so a new count needs a migration. Entries outlive a purge. No service role can write, change or
+remove a row directly. The web role adds one through `core.append_audit`, a [purge](#purge) request
+adds its own inside `core.web_request_purge`, and the relay can only call
+`core.relay_audit_command`, which takes a verb.
 
 Anyone who reaches the login page can cause a failed sign-in. So at most 20 a day are recorded for
 browsers that signed in before and 20 for all others, and `core.append_audit` keeps only the newest
 1,000. It removes nothing else. The database allows a failure no other detail than that flag, so a
 compromised web process can push out at most 40 old failures a day. An attempt refused by the login
 limit is not checked, and not recorded.
+
+[Backups](#backups) hold the log. A restore brings back the entries up to the backup and numbers new ones
+after them. Later entries are lost, and the conversations that a restore disables get none.
+
+### Containers
+
+Every Compose service runs as a non-root user on a read-only root, with all capabilities dropped,
+`no-new-privileges`, memory, CPU and process limits and a digest-pinned image or base image.
+`tests/unit/test_compose_hardening.py` checks every compose file (the signal, bridge, extraction,
+labelling and backup overlays laid over `compose.yaml`, any other file on its own) and holds the only exceptions, each
+with its exact mount source and its reason. What stays writable or privileged:
+
+| Service | Kept | Why |
+|---|---|---|
+| `postgres` | writes its data volume, and `/run/postgresql` and `/tmp` in memory | it is the database, and it creates its socket there. It runs as the image's `postgres` user (70), so it needs no root and no capability |
+| `initialize` | root with `CHOWN`, `DAC_OVERRIDE`, `FOWNER`; writes the secret, socket and vault volumes | new volumes belong to root. It hands them to the application user and reads the secrets again on a later start. It has no network |
+| `migrate` | root with the same three; writes the field key volume | it creates the field key in a root-owned volume and reads the 0400 database passwords. It reaches only the database network |
+| `vault`, `fake-signal` | write the vault volume and the simulator socket volume | that is their output |
+| `gateway`, `web`, and `ingest` with the bridge | a network that is not internal | the ntfy ping, the published UI port (loopback only, the only published port), the owner's homeserver |
+| overlays | host paths: the live signal-cli socket, the Matrix token, `data` (writable, for the eval set in `data/eval`), the backup directory (writable for `backup` only) | they live outside Compose |
 
 ## Q1. Signal access
 
@@ -223,7 +247,7 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   from the current cursor and does not replay history skipped while disabled. A remote erasure removes
   pending work without leaving a second message or conversation identifier in the queue. Ingest's
   existing event order and tombstones prevent later edits of a remotely erased message.
-  Any future contact or conversation purge must clear remaining pending jobs and derived rows.
+  A [purge](#purge) clears the pending work and derived rows of what it removes.
   Leases carry only message identifiers and sequence numbers, scoped to the current allowlist
   row version in PostgreSQL. A disabled or re-enabled conversation cannot defer an earlier
   lease. Claimed source sequences describe the consumed feed. Any future dispatch decision must
@@ -252,7 +276,7 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   derivative when any linked source is erased. An open item's summary in the prompt brings that
   item's own sources and dependencies with it.
 - **Code checks, not prompt trust:** every source ID must be in the window and at least one must be new; item refs must be ones supplied; knowledge is dropped if the conversation has it off; at most 10 items per pass.
-- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`), or the requester for a withdrawal. A stranger's message cannot close your own obligations by claiming they are done. Every cited message must also be no older than the latest send or edit of the item's sources and newer than your last reopening. If only some are, it sets "maybe done". If it quotes a message, that must be a source of this item and of no other open item the evidence could settle; a quote of anything else points elsewhere, including one whose target was erased or never stored. If any cited message has no quote, no other item that was open when the evidence was sent may fit, even if you closed it since, and no message sent before that one may still be waiting for its own extraction. The model only suggests who the counterparty is, so stored authorship must back it: a withdrawal needs the counterparty to have written a message the summary came from (`crm.item_sources.origin`), and in a group none of those messages may come from a third person. Weaker evidence from the right party only sets "maybe done".
+- **Auto-close** needs confidence ≥ 0.8 **and** evidence written by the right party: whoever owes it (you, or them for `waiting_on_them`). A withdrawal never closes an item, not even your own of something you asked for: from whoever made the request, it sets "maybe done". You confirm that with Done or clear it with Still open. A stranger's message cannot close your own obligations by claiming they are done. Every cited message must also be no older than the latest send or edit of the item's sources and newer than the last time you reopened the item or kept it open. If only some are, it sets "maybe done". If it quotes a message, that must be a source of this item and of no other open item the evidence could settle; a quote of anything else points elsewhere, including one whose target was erased or never stored. If any cited message has no quote, no other item that was open when the evidence was sent may fit, even if you closed it since, and no message sent before that one may still be waiting for its own extraction. The model only suggests who the counterparty is, so stored authorship must back it: in a group, none of the messages the summary came from (`crm.item_sources.origin`) may come from a third person. Weaker evidence from the right party only sets "maybe done".
 - **Dedupe:** merge into an open item of the same kind and person when the model proposes `same_as`, or when sources overlap and the text matches. Overlap with different text is kept as a separate item, because one message can hold several requests. The exception is a dismissed item: it blocks any proposal of its kind and person that cites only its messages, whatever the wording and even after an edit. It also blocks one that repeats its text and cites any of its messages, and so does an item you marked done. An item the pipeline closed does not, because the repeat may mean that closing it was wrong. A request added by editing a dismissed message is therefore not shown. Evidence an earlier pass already covered, with its text unchanged, adds nothing, so closed and dismissed items are not recreated from the same sources. `crm.item_extracted_sources` records which messages were new input to the passes behind an item, including the pass that settled it. A message that was only context there still gets its own pass. Citing a different covered message with the same text is also a re-run.
 - **Edits:** a proposal replaces an item's text only when it cites an edited message the text came from and names the item with `same_as` or repeats its text. An edit changes only its author's words: if the other side wrote an unchanged message behind the text, the proposal must cite it too, and the owner's unchanged words always keep a commitment's text. In a group, neither the old nor the new text may rest on a third person's message. A message that was only merged into the item later cannot replace its text. Any other proposal becomes a separate item and the old one stays open, because an edit can add a request.
 - **Rebuilding after an erased quote:** erasure removes the item's text, so a new proposal is matched by kind and person among the redacted items from that evidence, or against all of them if none fits. If all those were closed, it adds nothing. If one was still open, it is stored again, which can also bring back a closed sibling of the same kind and person.
@@ -267,7 +291,10 @@ Done, Not-a-task and Wrong record encrypted feedback when reviewable sources are
 Each example keeps a bounded input excerpt, the model's item classification, and the owner's decision.
 A source longer than the excerpt budget is omitted, so clipping never exposes part of an identifier.
 The feedback captures the full set of privacy dependencies and their source revisions. An edit or
-erasure invalidates the saved example, even when it affected an uncited input. Extraction adds up to 6 examples, all from the **same conversation**. They do not follow a contact into another chat: real text never crosses into another conversation's prompt. Everything extracted with an example in the prompt depends on that example's sources, so erasing one redacts it, and a changed one makes the pass start again. Examples die with their source messages.
+erasure invalidates the saved example, even when it affected an uncited input. Retention is narrower: an
+example goes when a message its item cites expires, but not when one that was only behind the prompt does.
+That one stays recorded, so a later delete-for-everyone still removes the example. An example is used only
+while its item shows the same owner decision, so undoing it takes the example out of later prompts. Extraction adds up to 6 examples, all from the **same conversation**. They do not follow a contact into another chat: real text never crosses into another conversation's prompt. Everything extracted with an example in the prompt depends on that example's sources, so erasing one redacts it, and a changed one makes the pass start again. Examples die with their source messages.
 **Trade-off:** slower learning than a global pool, in exchange for no cross-conversation leakage.
 
 ## Q5. Identity
@@ -366,6 +393,78 @@ disabled ones refuse. The web role has no write access to messages: two database
   late edit or a new import cannot bring the text back. It publishes `message.expired`, which redacts nothing.
   A delete-for-everyone that arrives after a body expired is still applied to the items and notes.
 
+### Purge
+
+The owner opens `/purge/contact/<id>` or `/purge/conversation/<id>` from Contacts or Settings.
+`/purge/contact` lists the name of everyone who can be purged, including people who only reacted and people
+whose conversations are all disabled. The page of a purge shows what goes, lists messages elsewhere that match the name (reading R4), and needs a confirmation of
+exactly the scope it showed. A scope that changed meanwhile is refused.
+
+The name search uses each part of the person's names and of the titles of their one-to-one
+conversations, and the page lists the parts it searched for and those it skipped. Counts and lists that
+take too long are replaced by a note, so a large history never blocks the purge.
+
+- **A contact** includes the contacts merged into it. Its one-to-one conversations go whole, with your
+  own messages, unless someone else wrote there too. In groups only its messages and reactions go. A
+  WhatsApp chat is its one-to-one conversation if it wrote or reacted there: a bridged room's ID names
+  nobody, so one in which only you wrote is not linked to anyone, and the page says so.
+- **A conversation** goes whole, with the people who appear nowhere else. Someone you have a one-to-one
+  Signal chat with appears there, even if only you wrote in it. When a reaction is lost to a
+  delete, to retention or to the purge of the contact it answered, `ingest.former_reactors` keeps the IDs
+  of the conversation and of the person who had reacted, so that they still count as someone of that
+  conversation. Both IDs go with either of the two. The page names the contacts that go by these rules.
+- **Derived rows** go with any message that was used to make them, even as context: items, candidates,
+  their notes, events and corrections. This is the rule remote erasure follows. Other people's replies
+  stay and lose the reference to the message they quoted; `quote_lost` still says that they quoted one.
+  A suggested reply that waits to be sent goes with its item.
+
+`core.web_request_purge` records the purge, adds the ID and the counts of contacts and conversations to the
+[audit log](#audit-log), and detaches its target in one commit, after waiting for writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
+being purged. The request gives up after 4 seconds in all, and a step does too, because Signal ingest
+waits 5 seconds for a conversation and then loses the message. The worker's `advance_purges` job calls `core.advance_purge`, which commits up to 100 messages at a
+time with everything derived from them, and picks its rows by what is left. An interrupted purge therefore
+resumes at the next run. A purge whose step fails waits 5 seconds, then longer each time up to 5 minutes,
+while the others go on, and Settings says so. Each step also invalidates a page of events the collector has already read.
+When the database is clean the purge forgets its IDs. Its row goes once the vault has removed every file.
+Neither role can delete a message itself: both only execute these functions.
+
+The bridge reads events again when one room's read fails, so a purged message could come back that way.
+For events linked since the bridge last saved its position, the step therefore keeps the row in
+`ingest.bridge_events`: the conversation, the random event ID and the mark `purged`. The bridge skips
+them, and the worker deletes them once the position has moved on. After a complete read nothing is kept.
+A message the bridge had not stored before the purge is a new one, like a Signal message still on its way.
+
+`tests/integration/test_purge_db.py` reads tables and columns from the catalogue. A new column that is
+neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge. The
+audit log may keep the IDs of purged conversations and contacts, and the test checks that it keeps nothing else.
+
+### Backups
+
+`compose.backup.yaml` adds two one-shot commands, `backup` and `recovery`. Steps: [HUMAN_STEPS.md](HUMAN_STEPS.md#backups).
+
+- **Content.** One age file with the rows of every table at one moment and the position of every sequence. It
+  leaves out sign-ins and unlogged tables, which hold unsent drafts. It holds no schema and no SQL: anyone with
+  the public key can write a file that decrypts, so a restore builds the schema from the migrations and only
+  loads rows into it. The tables and columns in the file must be exactly those of its revision.
+- **Keys.** The `backup` service has the public age key and a database role that can only read. It cannot open
+  a body or an earlier backup. The field key is never in the file, which holds only the digest that binds the
+  database to it. The age identity reaches `recovery` on standard input and is not stored.
+- **Rotation.** A file gets its final name once it is complete and synced. The name holds the time, the start of
+  the database's ID and the start of the file's own digest. After a successful backup, files of the same database
+  that are older than 14 days go, but only if they are also older than the newest one that still matches its digest.
+  The ID is random and made when the database is first provisioned. The field key would not do: its volume outlives a
+  lost database, and the empty one started after it would rotate away the only useful backups. A restore keeps the ID.
+- **Restore.** Everything happens in one transaction under the migration lock, so a wrong key, a damaged file or a
+  database in use changes nothing. An older backup is then upgraded.
+- **Isolation.** Deletions made after the backup are not known to it. A restored database therefore carries
+  a mark in its deployment binding, and every conversation is disabled. Ingest, the relay, the vault and
+  backups refuse the mark at start; web and the worker accept it, so that the owner can repeat purges.
+  Only `recovery release --deletions-reapplied` removes it.
+- **Vault.** The vault volume can be newer than the restored database, which then has no row that a purge could
+  use to find those files. The restore therefore queues a `sweep` delivery: the vault removes every note file
+  whose ID is not one of the database's live notes. Like a removal without a note, it holds every purge open until
+  it has succeeded.
+
 ## LLM providers and redaction
 
 **Owner's choice:** the Claude and ChatGPT (Codex) subscriptions already paid for, no API keys. `LLMProvider` has `claude_cli`, `codex_cli`, `ollama`, `openai_compatible` and `fake`. The default is `claude_cli`, with `codex_cli` as fallback when Claude is at its limit or failing. **With the fallback on, message text reaches both vendors.**
@@ -461,7 +560,7 @@ setting, and without it the worker has no right to store a draft.
   unlogged, so the text stays out of the write-ahead log. `prune_drafts` runs every 30 seconds, even when the
   relay is down. It clears text whose request no longer stands, then writes the table to a new file with only
   the rows that are left, because PostgreSQL keeps deleted text in the old one. While something else is using
-  the table, such as a backup, the new file waits for a later run. The disk may keep the blocks of the old file
+  the table, such as a `pg_dump`, the new file waits for a later run. The disk may keep the blocks of the old file
   until they are reused.
 - **Residual:** a change in the moment between that transaction and the send cannot recall the message, and
   a draft already in Note to Self stays there.
@@ -471,7 +570,7 @@ setting, and without it the worker has no right to store a draft.
 The vault is the only sink; the owner decided against a webhook. The `vault` service runs one job,
 `deliver_vault`, every 5 seconds on the worker's job runner. It is a separate process because it is
 the only one that mounts the vault volume, and its database role can read a note only through
-`knowledge.claim_vault_delivery`.
+`knowledge.claim_vault_delivery`, and the IDs of live notes through `knowledge.vault_known_notes`.
 
 - **Files.** One Markdown file per note: `people/` for notes on a contact and `person_fact`
   candidates, `topics/` for the rest. The name is an ASCII slug of the title plus the note's ID, and
@@ -490,6 +589,7 @@ the only one that mounts the vault volume, and its database role can read a note
   its name or its `relance_id` line in the first 1 MiB. That covers files you renamed, moved or
   edited. A copy stripped of both cannot be found. The search runs again if a file could not be read
   or was moved meanwhile. A removal always wins over a write of the same note, and runs even when
-  `RELANCE_KNOWLEDGE_ENABLED` is `false`.
+  `RELANCE_KNOWLEDGE_ENABLED` is `false`. A `sweep`, queued only by a [restore](#backups), does the same for
+  every note that the database does not know. By name it takes only files called exactly as Relance calls them.
 - **Retries.** A failed delivery waits 5 seconds, doubling up to an hour, and is never abandoned.
   Only the error class is recorded. `/healthz` is `degraded` while any delivery is being retried.

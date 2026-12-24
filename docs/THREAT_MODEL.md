@@ -12,7 +12,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Committed notes | vault directory | disk encryption | whatever syncs or opens the vault |
 | Claude token, Codex `auth.json` | `llm` container secret and volume | file permissions | host root, `llm` container. **Each can spend your subscription; treat as a password.** |
 | Body key, internal tokens | podman secrets | file permissions | host root |
-| Backups (planned) | backup directory | `age` encryption, 14 days | holder of the private key |
+| Backups, only if you set them up | backup directory | `age` encryption, 14 days; message bodies also stay encrypted with the body key | holder of the private key; bodies need the body key too |
 | Highlights | your phone's Signal | Signal | anyone who sees your lock screen |
 | Logs | journal | no bodies, names or numbers | host users with journal access |
 | Labelled message text, only if you use the labelling page | `data/eval/labelled.jsonl` in the checkout | **none from Relance: plain text**; file mode 0600, disk encryption, gitignored | the file's owner and host root; the web service while the page is on; whatever syncs or backs up the checkout |
@@ -52,9 +52,13 @@ One user, one homelab. The assets are other people's messages, your account, and
 
 ## Purge
 
-**Not built yet,** and neither are encrypted backups. Until they are, a copy you make yourself is not encrypted. Retention erases message bodies after 90 days by default. What follows is the design.
+Encrypted [backups](DESIGN.md#backups) are off until you set them up. A copy you make yourself is not encrypted, and deleting it is up to you.
 
-`purge contact` and `purge conversation` publish an event; each module deletes its rows and acknowledges; the purge is complete only when all have. Sinks retract. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. New tables are covered without editing the test. Backups expire within 14 days; the purge screen says so.
+The web role records a purge and the worker removes the rows in committed steps, both through database functions ([design](DESIGN.md#purge)). The purge is complete only when the vault has removed its files. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. A new table fails the test until it is seeded or excused. The [audit log](DESIGN.md#audit-log) keeps the random IDs of purged conversations and contacts, with counts and times, and no name, number or text.
+
+While the WhatsApp bridge has to repeat a read, the random event IDs of the purged messages it could store again are kept, without text, name or number. They go after its next complete read. If you turn the bridge off in the middle of one, they stay until it runs again.
+
+Out of reach: Signal on your phone, signal-cli's own contact store, highlights already sent, and copies you made. Backups expire 14 days after they were made, at the next successful backup; a restored one stays isolated until you say that you repeated the deletions. Deleted rows stay in PostgreSQL's files until vacuum and log recycling, protected by disk encryption alone. Notes sent with the `note` command name nobody by ID, so they stay.
 
 ## Not defended
 

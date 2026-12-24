@@ -1,5 +1,6 @@
 """The audit log under the deployed grants of every service. All data is fictional."""
 
+import itertools
 import os
 import re
 import secrets
@@ -33,12 +34,13 @@ from relance.web.auth import Sessions
 from relance.web.browser import create_app
 from relance.web.contacts import Contacts
 from relance.web.merges import Merges
+from relance.web.purges import PurgeChanged, Purges
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
 HOST = "relance.example.test"
 PASSWORD = "example fixture"  # noqa: S105
 VERIFIER = PasswordHasher().hash(PASSWORD)
-SERVICES = ("web", "ingest", "worker", "relay", "vault")
+SERVICES = ("web", "ingest", "worker", "relay", "vault", "backup")
 ROOM = "!canaryroom:matrix.example"
 NAME, TITLE, BODY = "Canaryname", "Canarytitle", "Canarybody"
 EXPORT = f"20/12/2025, 09:15 - {NAME}: {BODY}\n20/12/2025, 09:16 - Robin: {BODY} two\n"
@@ -71,6 +73,7 @@ class World:
                 contacts=Contacts(),
                 merges=Merges(ContactBook(web)),
                 bridge=True,
+                purges=Purges(protector),
             ),
             base_url=f"https://{HOST}",
             follow_redirects=False,
@@ -153,7 +156,7 @@ def world() -> Iterator[World]:
             connection.execute("CREATE VIEW core.compose_deployment AS SELECT '{}'::jsonb AS value")
             for grant in GRANTS:
                 changed = re.sub(
-                    r"\brelance_(web|ingest|worker|relay|vault)\b",
+                    r"\brelance_(web|ingest|worker|relay|vault|backup)\b",
                     lambda found: roles[found[1]],
                     grant,
                 )
@@ -233,6 +236,22 @@ def test_every_web_action_leaves_one_entry_without_content(world: World) -> None
         ("owner", "contact.merge_undone", "contact", contact, {"merge": merge})
     ]
 
+    def purge(kind: str, target: UUID) -> None:
+        path = f"/purge/{kind}/{target}"
+        seen = value(world.client.get(path).text, "seen")
+        world.post(path, seen=seen, confirm="purge")
+
+    # The WhatsApp contact only: its chat goes too, as nobody else wrote there. Then the empty room.
+    assert world.new(lambda: purge("contact", other))[0][:4] == (
+        "owner",
+        "contact.purge_requested",
+        "contact",
+        other,
+    )
+    assert world.new(lambda: purge("conversation", room)) == conversation(
+        "purge_requested", room, contacts=0, conversations=1
+    )
+
     page = world.client.get("/audit").text
     stored = "\n".join(row[0] for row in world.db("SELECT t::text FROM core.audit_log t"))
     assert page.count("<li>") == len(world.log()) and str(contact) in page
@@ -255,6 +274,10 @@ def test_an_action_that_rolls_back_leaves_no_entry(world: World) -> None:
     )
     merge = book.merge(OWNER, contact)
     off = world.store
+    with psycopg.connect(world.admin, row_factory=dict_row) as connection:
+        bridged = off.enable_bridged(
+            "!other:matrix.example", "group", TITLE, knowledge=False, transaction=connection
+        )
     before = world.log()
 
     def whatsapp(connection: psycopg.Connection[DictRow]) -> None:
@@ -265,7 +288,14 @@ def test_an_action_that_rolls_back_leaves_no_entry(world: World) -> None:
         assert isinstance(export, Export)
         import_export(connection, world.protector, created, export, digest="0" * 64, owner=None)
 
+    purges = Purges(world.protector)
+
+    def purge(connection: psycopg.Connection[DictRow]) -> None:
+        for kind, target in (("contact", contact), ("conversation", bridged)):
+            purges.record(connection, kind, target, purges.page(connection, kind, target).seen)
+
     actions: list[tuple[int, Callable[[psycopg.Connection[DictRow]], object]]] = [
+        (2, purge),
         (1, lambda tx: off.enable(world.signal, "direct", TITLE, transaction=tx)),
         (1, lambda tx: off.set_knowledge(scope, True, transaction=tx)),
         (1, lambda tx: off.disable(scope, transaction=tx)),
@@ -292,6 +322,40 @@ def test_an_action_that_rolls_back_leaves_no_entry(world: World) -> None:
         assert world.log() == before
 
 
+def request_purge(world: World, kind: str, target: UUID, seen: str | None = None) -> None:
+    purges = Purges(world.protector)
+    with psycopg.connect(world.urls["web"], row_factory=dict_row) as connection:
+        shown = seen or purges.page(connection, kind, target).seen
+        purges.record(connection, kind, target, shown)
+
+
+def test_a_purge_request_is_recorded_with_its_scope_and_a_refused_one_is_not(world: World) -> None:
+    scope = world.ingest.enable(world.signal, "direct", TITLE)
+    contact = world.receive()
+    before = world.log()
+    with pytest.raises(PurgeChanged):
+        request_purge(world, "contact", contact, "stale")
+    assert world.log() == before
+    # Asked for without the application, the database still records it.
+    with psycopg.connect(world.urls["web"]) as connection:
+        row = connection.execute(
+            "SELECT core.web_request_purge('contact', %s, seen) "
+            "FROM core.web_purge_scope('contact', %s)",
+            (contact, contact),
+        ).fetchone()
+        assert row == ("accepted",)
+    assert world.log()[len(before) :] == [
+        (
+            "owner",
+            "contact.purge_requested",
+            "contact",
+            contact,
+            {"contacts": 1, "conversations": 1},
+        )
+    ]
+    assert world.db("SELECT purging FROM ingest.conversations WHERE id = %s", scope) == [(True,)]
+
+
 def test_an_action_that_fails_at_commit_leaves_no_entry(world: World) -> None:
     """The entry is already written by then, so one on a connection of its own would stay."""
     world.db(
@@ -308,6 +372,7 @@ def test_an_action_that_fails_at_commit_leaves_no_entry(world: World) -> None:
         "ingest.conversations": lambda: world.store.enable(str(uuid4()), "direct", TITLE),
         "ingest.merge_log": lambda: book.merge(contact, OWNER),
         "knowledge.notes": lambda: runner.run(Command(Verb.NOTE, text=BODY), ()),
+        "core.purges": lambda: request_purge(world, "contact", contact),
     }
     before = world.log()
     for table, action in actions.items():
@@ -321,16 +386,20 @@ def test_an_action_that_fails_at_commit_leaves_no_entry(world: World) -> None:
 
 
 def test_an_action_whose_entry_fails_does_not_happen(world: World) -> None:
+    scope = world.ingest.enable("group", "group", TITLE)
     world.db("ALTER TABLE core.audit_log ADD CONSTRAINT broken CHECK (false) NOT VALID")
     with pytest.raises(psycopg.errors.CheckViolation):
         world.sessions.create()
+    with pytest.raises(psycopg.errors.CheckViolation):
+        request_purge(world, "conversation", scope)
     with pytest.raises(psycopg.errors.CheckViolation):
         world.store.enable(world.signal, "direct", TITLE)
     runner = CommandRunner(world.urls["relay"], "https://relance.example")
     with pytest.raises(psycopg.errors.CheckViolation):
         runner.run(Command(Verb.NOTE, text=BODY), ())
-    for table in ("core.web_sessions", "ingest.conversations", "knowledge.notes"):
+    for table in ("core.web_sessions", "core.purges", "knowledge.notes"):
         assert world.db(f"SELECT count(*) FROM {table}") == [(0,)]  # noqa: S608
+    assert world.db("SELECT id, purging FROM ingest.conversations") == [(scope, False)]
 
 
 def seed(world: World) -> tuple[int, int, int, int]:
@@ -434,8 +503,9 @@ def test_no_service_can_write_or_change_the_log_directly(world: World) -> None:
             "TRUNCATE core.audit_log",
         )
     ]
-    for service in ("ingest", "worker", "relay", "vault"):
-        refused.append((service, "SELECT * FROM core.audit_log"))
+    for service in SERVICES[1:]:
+        if service != "backup":
+            refused.append((service, "SELECT * FROM core.audit_log"))
         refused.append((service, "SELECT core.append_audit('login.succeeded', NULL, '{}')"))
         if service != "relay":
             refused.append((service, "SELECT core.relay_audit_command('done')"))
@@ -464,6 +534,21 @@ def test_an_entry_cannot_hold_content(world: World) -> None:
         ("conversation.disabled", OWNER, '{"added": {"Dana": 1}}'),
         ("conversation.disabled", OWNER, '{"Dana Fictive": 1}'),
         ("conversation.disabled", OWNER, "[1]"),
+        # A free key could be a name, and an entry outlives a purge.
+        ("conversation.disabled", OWNER, '{"dana_fictive": 1, "meet_at_noon": 5550101}'),
+        ("conversation.enabled", OWNER, '{"knowledge": true, "dana_fictive": 1}'),
+        ("conversation.enabled", OWNER, '{"knowledge": 1}'),
+        ("conversation.enabled", OWNER, "{}"),
+        ("contact.vip_set", OWNER, '{"knowledge": true}'),
+        ("contact.merged", OWNER, '{"merge": 10000000}'),
+        ("contact.merged", OWNER, '{"merge": 1.000}'),
+        ("contact.merged", OWNER, '{"merge": "1"}'),
+        ("contact.merged", OWNER, '{"merge": null}'),
+        ("contact.merged", OWNER, '{"merge": -1}'),
+        ("contact.purge_requested", OWNER, '{"contacts": 1}'),
+        ("contact.purge_requested", OWNER, '{"contacts": 1, "conversations": 1, "dana": 1}'),
+        ("command.note", None, '{"dana_fictive": 1}'),
+        ("login.succeeded", None, '{"dana_fictive": true}'),
     ):
         with (
             psycopg.connect(world.urls["web"]) as connection,
@@ -570,10 +655,10 @@ def test_the_callers_time_zone_cannot_escape_the_failure_cap(world: World) -> No
         world.sessions.record_failure(known_device=False)
     genuine = world.log()
     with psycopg.connect(world.urls["web"]) as connection:
-        # A zone whose clock jumped 48 hours within the last day puts "a day ago" after now.
-        today = datetime.now(UTC).timetuple().tm_yday - 1
-        for start in range(today - 2, today + 2):
-            zone = f"<AAA>+12<BBB>-36,{start % 365}/0,{(start + 180) % 365}/0"
+        # A zone whose clock jumped 48 hours puts "a day ago" after now for the next 12 hours. The
+        # jumps at 12:00 and 00:00 UTC cover every time of day, and all days the turn of a year.
+        for start, hour in itertools.product(range(366), (0, 12)):
+            zone = f"<AAA>+12<BBB>-36,{start}/{hour},{(start + 180) % 365}/0"
             connection.execute("SELECT set_config('TimeZone', %s, false)", (zone,))
             row = connection.execute(
                 "SELECT clock_timestamp() - interval '1 day' > clock_timestamp()"

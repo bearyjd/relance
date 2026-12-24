@@ -30,3 +30,5 @@ class ScopedExample:
     conversation_id: UUID
     example: CorrectionExample = field(repr=False)
     sources: tuple[SourceRevision, ...] = field(repr=False)
+    # Those whose text had already expired. The example does not quote them.
+    expired: frozenset[UUID] = field(default=frozenset(), repr=False)

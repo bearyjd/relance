@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -172,10 +173,15 @@ def test_examples_come_from_this_conversation_and_carry_their_sources() -> None:
 def test_a_full_request_drops_the_oldest_examples_before_its_context() -> None:
     context, fresh = message(1), message(2, text="x" * (127 * 1024))
     newest, oldest = example("n" * 100), example("o" * 600)
+    newest, oldest = (
+        replace(row, expired=frozenset(source.id for source in row.sources))
+        for row in (newest, oldest)
+    )
     window = build_window(
         snapshot([context, fresh]), {fresh.id}, [], timezone="UTC", examples=[newest, oldest]
     )
     assert window.prompt["examples"] == [newest.example.model_dump()]
     # Only the examples the model sees tie its output to their sources.
     assert window.example_sources == set(newest.sources)
+    assert window.expired_sources == newest.expired
     assert len(window.prompt["context"]) == 1

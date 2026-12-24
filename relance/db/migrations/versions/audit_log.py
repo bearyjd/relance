@@ -1,27 +1,32 @@
 """Let the audit log take entries through checked functions, and nothing else from a service."""
 
 from alembic import op
+from sqlalchemy import text
 
-revision = "0028"
-down_revision = "0027"
+revision = "0031"
+down_revision = "0030"
 
 SIGNATURES = (
     "core.append_audit(text, uuid, jsonb)",
     "core.relay_audit_command(text)",
 )
+REQUEST = "core.web_request_purge(text, uuid, text)"
 
 
 def upgrade() -> None:
-    # Whoever writes an entry, it can hold only a known action, an ID, and small counts or flags.
-    # Ten million is below every full phone number. Purge is listed for when it is built.
-    op.execute("""
+    # Whoever writes an entry, it can hold only a known action, an ID, and the counts or flags of
+    # that action, each under its fixed name: a free name could hold a person's. The text form of
+    # jsonb is canonical, so one pattern covers names, types and size. Seven digits are fewer than
+    # any full phone number has. Failed sign-ins are capped for each detail, so only two may exist.
+    op.execute(r"""
         ALTER TABLE core.audit_log
             ADD CONSTRAINT audit_log_actor CHECK (actor IN ('owner', 'unknown')),
             ADD CONSTRAINT audit_log_action CHECK (action IN (
                 'login.succeeded', 'login.failed',
                 'conversation.enabled', 'conversation.disabled', 'conversation.knowledge_set',
-                'conversation.imported', 'conversation.purged',
-                'contact.merged', 'contact.merge_undone', 'contact.vip_set', 'contact.purged',
+                'conversation.imported', 'conversation.purge_requested',
+                'contact.merged', 'contact.merge_undone', 'contact.vip_set',
+                'contact.purge_requested',
                 'command.done', 'command.snooze', 'command.why', 'command.who', 'command.open',
                 'command.digest', 'command.approve', 'command.reject', 'command.note',
                 'command.find', 'command.ignore', 'command.draft')),
@@ -31,17 +36,21 @@ def upgrade() -> None:
                           AND object_type IS NOT DISTINCT FROM split_part(action, '.', 1)
                      ELSE object_id IS NULL AND object_type IS NULL
                 END),
-            ADD CONSTRAINT audit_log_detail CHECK (
-                jsonb_typeof(detail) = 'object' AND NOT jsonb_path_exists(detail,
-                    'strict $.keyvalue() ? (
-                        !(@.key like_regex "^[a-z_]{1,24}$") ||
-                        !(@.value.type() == "boolean" || (
-                            @.value.type() == "number" && @.value >= 0 &&
-                            @.value < 10000000 && @.value.floor() == @.value))
-                    )')),
-            -- Failures are capped for each detail, so only these two may exist.
-            ADD CONSTRAINT audit_log_login_failure CHECK (action <> 'login.failed' OR detail IN (
-                '{"known_browser": true}', '{"known_browser": false}'))
+            ADD CONSTRAINT audit_log_detail CHECK (detail::text ~ ('^\{' || CASE
+                WHEN action IN ('login.succeeded', 'login.failed')
+                    THEN '"known_browser": (true|false)'
+                WHEN action IN ('conversation.enabled', 'conversation.knowledge_set')
+                    THEN '"knowledge": (true|false)'
+                WHEN action = 'conversation.imported'
+                    THEN '"added": [0-9]{1,7}, "erased": [0-9]{1,7}, "skipped": [0-9]{1,7}'
+                WHEN action IN ('contact.merged', 'contact.merge_undone')
+                    THEN '"merge": [0-9]{1,7}'
+                WHEN action = 'contact.vip_set'
+                    THEN '"vip": (true|false)'
+                WHEN action IN ('contact.purge_requested', 'conversation.purge_requested')
+                    THEN '"contacts": [0-9]{1,7}, "conversations": [0-9]{1,7}'
+                ELSE ''
+            END || '\}$'))
     """)
     op.execute(
         "CREATE INDEX audit_log_login_failures ON core.audit_log (id) WHERE action = 'login.failed'"
@@ -90,9 +99,25 @@ def upgrade() -> None:
             SELECT core.append_audit('command.' || verb, NULL, '{}')
         $$
     """)
+    # A purge records its own request, so no caller can ask for one without an entry. The function
+    # is changed in place, which keeps its owner and grants.
+    query = text("SELECT pg_get_functiondef(CAST(:signature AS regprocedure))")
+    definition = op.get_bind().execute(query, {"signature": REQUEST}).scalar_one()
+    accepted = "RETURN 'accepted';"
+    if definition.count(accepted) != 1:
+        raise RuntimeError(f"Unexpected definition of {REQUEST}")
+    op.execute(
+        definition.replace(
+            accepted,
+            """PERFORM core.append_audit(target_kind || '.purge_requested', target,
+                jsonb_build_object('contacts', cardinality(scope.contact_ids),
+                                   'conversations', cardinality(scope.conversation_ids)));
+            RETURN 'accepted';""",
+        )
+    )
     for signature in SIGNATURES:
         op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
 
 
 def downgrade() -> None:
-    raise RuntimeError("Revision 0028 needs a forward fix to preserve the audit log")
+    raise RuntimeError("Revision 0031 needs a forward fix to preserve the audit log")

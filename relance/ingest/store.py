@@ -214,7 +214,8 @@ class IngestStore:
         row = transaction.execute(
             "UPDATE ingest.conversations SET enabled = true, knowledge_enabled = %s, "
             "enabled_at = now(), disabled_at = NULL "
-            "WHERE channel = 'whatsapp' AND id = %s AND NOT enabled RETURNING id",
+            "WHERE channel = 'whatsapp' AND id = %s AND NOT enabled AND NOT purging "
+            "RETURNING id",
             (knowledge, conversation),
         ).fetchone()
         if row is None:
@@ -649,7 +650,7 @@ class IngestStore:
         with self._connect() as connection:
             return connection.execute(
                 "SELECT id, channel, external_id, type, title, enabled, knowledge_enabled "
-                "FROM ingest.conversations ORDER BY title, id"
+                "FROM ingest.conversations WHERE NOT purging ORDER BY title, id"
             ).fetchall()
 
     def conversation_policy(self, conversation: UUID) -> dict[str, Any] | None:

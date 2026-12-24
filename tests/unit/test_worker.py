@@ -15,7 +15,16 @@ from relance.crm.items import Action, InvalidTransition, ItemStore
 from relance.extraction.queue import ExtractionQueue
 from relance.extraction.reader import IngestReader
 from relance.knowledge.candidates import CandidateStore
-from relance.worker import MAX_RETRY, Job, Worker, build_jobs, create_app, enabled, from_env
+from relance.worker import (
+    MAX_RETRY,
+    PURGE_STEPS,
+    Job,
+    Worker,
+    build_jobs,
+    create_app,
+    enabled,
+    from_env,
+)
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 
@@ -85,10 +94,29 @@ def test_registry_rejects_duplicates_and_follows_the_consumer_settings() -> None
         return [job.name for job in jobs]
 
     crm, knowledge = ["wake_items", "age_out_items"], ["expire_candidates"]
-    assert names(True, True) == ["collect", "expire_bodies", "prune_drafts", *crm, *knowledge]
-    assert names(False, True) == ["collect", "expire_bodies", "prune_drafts", *knowledge]
-    assert names(True, False) == ["collect", "expire_bodies", "prune_drafts", *crm]
-    assert names(False, False) == ["collect", "expire_bodies", "prune_drafts"]
+    assert names(True, True) == [
+        "collect",
+        "advance_purges",
+        "expire_bodies",
+        "prune_drafts",
+        *crm,
+        *knowledge,
+    ]
+    assert names(False, True) == [
+        "collect",
+        "advance_purges",
+        "expire_bodies",
+        "prune_drafts",
+        *knowledge,
+    ]
+    assert names(True, False) == [
+        "collect",
+        "advance_purges",
+        "expire_bodies",
+        "prune_drafts",
+        *crm,
+    ]
+    assert names(False, False) == ["collect", "advance_purges", "expire_bodies", "prune_drafts"]
 
 
 def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,6 +127,7 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     monkeypatch.setattr("relance.worker.prune_drafts", prune)
     items.return_value.apply_due.return_value = 1
     candidates.return_value.expire.return_value = 2
+    queue.return_value.advance_purge.return_value = False
     monkeypatch.setattr("relance.worker.ItemStore", items)
     monkeypatch.setattr("relance.worker.CandidateStore", candidates)
     monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
@@ -109,13 +138,59 @@ def test_jobs_pass_the_worker_clock_to_each_transition(monkeypatch: pytest.Monke
     async def run() -> list[int]:
         return [await job.run(NOW) for job in jobs]
 
-    assert asyncio.run(run()) == [3, 4, 5, 1, 1, 2]
+    assert asyncio.run(run()) == [3, 0, 4, 5, 1, 1, 2]
     calls = items.return_value.apply_due.call_args_list
     assert [call.args[0] for call in calls] == [Action.WAKE, Action.AGED_OUT]
     assert all(call.kwargs == {"now": NOW, "limit": 100} for call in calls)
     candidates.return_value.expire.assert_called_once_with(now=NOW, limit=100)
     expire.assert_called_once_with("unused", days=7, now=NOW, limit=100)
     prune.assert_called_once_with("unused")
+
+
+def test_a_failing_purge_leaves_the_others_and_collection_their_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue, collected = MagicMock(), AsyncMock(return_value=3)
+    monkeypatch.setattr("relance.worker.ExtractionQueue", queue)
+    monkeypatch.setattr("relance.worker.collect_events", collected)
+    step = queue.return_value.advance_purge
+    ingest = cast(IngestReader, MagicMock())
+    jobs = build_jobs("unused", ingest, crm=False, knowledge=False, keep_days=90)
+    collect, job = jobs[:2]
+    assert (collect.name, job.name, job.section) == ("collect", "advance_purges", "purge")
+
+    async def run() -> int:
+        return await job.run(NOW)
+
+    step.side_effect = [True, True, False]
+    assert asyncio.run(run()) == 0
+    assert step.call_count == 3
+    # More steps are waiting than one run takes, so the job runs again at once.
+    step.reset_mock(side_effect=True)
+    step.return_value = True
+    assert asyncio.run(run()) == job.batch
+    assert step.call_count == PURGE_STEPS
+    # However often it fails, the next run is no later, and collection does not notice.
+    step.side_effect = psycopg.OperationalError("synthetic")
+    worker = Worker(jobs, clock=lambda: NOW)
+
+    async def alternate() -> list[tuple[float, float]]:
+        return [(await worker.step(job), await worker.step(collect)) for _ in range(8)]
+
+    assert asyncio.run(alternate()) == [(5, 5)] * 8
+    assert worker.states["advance_purges"].failures == 8
+    assert worker.states["collect"].failures == 0
+    assert collected.await_count == 8
+    # One failure leaves the other purges their turn. A second one ends the steps.
+    for answers, calls in (
+        ([psycopg.OperationalError("synthetic"), True, False], 3),
+        ([psycopg.OperationalError("synthetic")] * 3, 2),
+    ):
+        step.reset_mock()
+        step.side_effect = answers
+        with pytest.raises(psycopg.OperationalError):
+            asyncio.run(run())
+        assert step.call_count == calls
 
 
 @pytest.mark.parametrize("mode", ["simulator", "live"])

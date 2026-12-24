@@ -81,6 +81,8 @@ from .labelling import (
     SegmentChanged,
 )
 from .merges import Merges
+from .purges import KINDS as PURGE_KINDS
+from .purges import PurgeBusy, PurgeChanged, Purges, PurgeUnavailable
 from .search import Matches, SearchStore, SearchTimedOut, SearchUnavailable, normalize
 from .uploads import Upload, Uploads, multipart
 
@@ -185,6 +187,7 @@ def create_app(
     protector: FieldProtector | None = None,
     labelling: Labelling | None = None,
     merges: Merges | None = None,
+    purges: Purges | None = None,
     bridge: bool = False,
     queue: ExtractionQueue | None = None,
 ) -> FastAPI:
@@ -253,6 +256,7 @@ def create_app(
                 "merges_enabled": merges is not None,
                 "knowledge_enabled": knowledge_views is not None,
                 "labelling_enabled": labelling is not None,
+                "purges_enabled": purges is not None,
                 **context,
             },
             status_code=status,
@@ -453,7 +457,7 @@ def create_app(
             )
         }
         action = owner_actions.get(values["action"])
-        if action is None:
+        if action is None and values["action"] != "still_open":
             raise HTTPException(status_code=422, detail="Unknown item action")
         try:
             shown_at = datetime.fromisoformat(values["version"])
@@ -467,6 +471,15 @@ def create_app(
         until = datetime.now(UTC) + timedelta(hours=24) if action == Action.SNOOZE else None
 
         def apply(transaction: psycopg.Connection[DictRow]) -> bool:
+            if action is None:
+                items.keep_open(
+                    conversation,
+                    ref,
+                    transaction=transaction,
+                    expected_updated_at=shown_at,
+                    expected_sources=values["evidence"],
+                )
+                return True
             items.apply_owner_action(
                 conversation,
                 ref,
@@ -931,6 +944,11 @@ def create_app(
             available = await discovery.list_conversations()
         except (httpx2.HTTPError, ValueError):
             unavailable = True
+        running = (
+            []
+            if purges is None
+            else await asyncio.to_thread(sessions.authorized_read, token, purges.running)
+        )
         enabled = {row["external_id"] for row in configured if row["enabled"]}
         waiting: list[Json] | None = None
         if queue is not None:
@@ -949,6 +967,10 @@ def create_app(
             whatsapp_off=[
                 row for row in configured if not row["enabled"] and row["channel"] == "whatsapp"
             ],
+            signal_off=[
+                row for row in configured if not row["enabled"] and row["channel"] != "whatsapp"
+            ],
+            running=running,
             available=[row for row in available if row["id"] not in enabled],
             discovery_unavailable=unavailable,
             bridge_enabled=bridge,
@@ -1092,6 +1114,81 @@ def create_app(
             )
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid bridged room") from None
+        return RedirectResponse("/settings", 303)
+
+    def require_purges(kind: str) -> Purges:
+        if purges is None or kind not in PURGE_KINDS:
+            raise HTTPException(status_code=404, detail="Purge unavailable")
+        return purges
+
+    @app.get("/purge/contact")
+    async def purge_contacts(
+        request: Request, page: Annotated[int, Query(ge=1, le=10_000)] = 1
+    ) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        views = require_purges("contact")
+        people, more = await asyncio.to_thread(
+            sessions.authorized_read, token, lambda tx: views.contacts(tx, page)
+        )
+        return display(
+            request,
+            "purge_contacts.html",
+            title="Purge a contact",
+            csrf=sessions.csrf(token),
+            people=people,
+            page=page,
+            more=more,
+        )
+
+    @app.get("/purge/{kind}/{target}")
+    async def purge_page(request: Request, kind: str, target: UUID) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        views = require_purges(kind)
+        try:
+            return await asyncio.to_thread(
+                sessions.authorized_read,
+                token,
+                lambda tx: display(
+                    request,
+                    "purge.html",
+                    title=f"Purge a {kind}",
+                    csrf=sessions.csrf(token),
+                    page=views.page(tx, kind, target),
+                    target=target,
+                ),
+            )
+        except PurgeUnavailable:
+            raise HTTPException(status_code=404, detail="Nothing here to purge") from None
+
+    @app.post("/purge/{kind}/{target}")
+    async def purge_submit(request: Request, kind: str, target: UUID) -> Response:
+        token, values = await authorized_form(request, {"seen", "confirm"})
+        views = require_purges(kind)
+        if values["confirm"] != "purge":
+            raise HTTPException(status_code=422, detail="Confirm the purge first")
+        # A held export could belong to the purged conversation.
+        uploads.clear()
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda tx: views.record(tx, kind, target, values["seen"]),
+            )
+        except PurgeUnavailable:
+            raise HTTPException(status_code=404, detail="Nothing here to purge") from None
+        except PurgeChanged:
+            raise HTTPException(
+                status_code=409,
+                detail="What this purge covers changed since you opened the page. Reload it.",
+            ) from None
+        except PurgeBusy:
+            raise HTTPException(
+                status_code=503, detail="Relance is busy. Nothing was purged, so try again."
+            ) from None
         return RedirectResponse("/settings", 303)
 
     async def import_scope(conversation: UUID) -> Json:
@@ -1265,6 +1362,7 @@ def from_env() -> FastAPI:
         search=SearchStore(database, protector),
         contacts=Contacts(),
         merges=Merges(ContactBook(database)),
+        purges=Purges(protector),
         corrections=CorrectionStore(database, protector),
         knowledge_views=KnowledgeViews(),
         candidates=CandidateStore(database),

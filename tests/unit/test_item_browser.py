@@ -120,6 +120,25 @@ def test_item_navigation_escapes_text_and_mutations_require_live_owner_session()
         corrections.record.assert_called_once_with(
             txn, conversation, 1, "done", "Completed by the owner"
         )
+        views.list_rows.return_value[0]["maybe_done"] = False
+        assert 'value="still_open"' not in client.get("/items").text
+        views.list_rows.return_value[0]["maybe_done"] = True
+        page = client.get("/items").text
+        assert "Maybe done" in page and 'value="still_open"' in page
+        keep = {"version": version, "evidence": evidence, "action": "still_open", "csrf": csrf}
+        assert client.post(action_url, data=keep).status_code == 303
+        items.keep_open.assert_called_once_with(
+            conversation,
+            1,
+            transaction=txn,
+            expected_updated_at=shown_at,
+            expected_sources=evidence,
+        )
+        # It is not a correction, and no other action was taken.
+        items.apply_owner_action.assert_called_once()
+        corrections.record.assert_called_once()
+        items.keep_open.side_effect = InvalidTransition
+        assert client.post(action_url, data=keep).status_code == 409
         items.apply_owner_action.side_effect = ItemNotFound
         assert (
             client.post(

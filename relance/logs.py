@@ -16,7 +16,18 @@ from types import TracebackType
 
 PACKAGE = Path(__file__).parent
 SERVICES = frozenset(
-    {"web", "ingest", "gateway", "worker", "relay", "vault", "initialize", "migrate"}
+    {
+        "web",
+        "ingest",
+        "gateway",
+        "worker",
+        "relay",
+        "vault",
+        "initialize",
+        "migrate",
+        "backup",
+        "restore",
+    }
 )
 SOURCES = frozenset({"relance", "uvicorn", "asyncio", "httpx2", "psycopg", "alembic", "py"})
 JOBS = frozenset(
@@ -28,6 +39,7 @@ JOBS = frozenset(
         "expire_candidates",
         "expire_bodies",
         "deliver_vault",
+        "advance_purges",
         "prune_drafts",
         "write_drafts",
     }

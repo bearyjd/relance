@@ -55,8 +55,11 @@ class MatrixStore(IngestStore):
             return None if row is None else row["since"]
 
     def save_cursor(self, since: str) -> None:
+        # Counting the reads tells a purge which events can no longer be read again.
         with self._connect() as connection:
-            connection.execute("UPDATE ingest.bridge_cursor SET since = %s", (since,))
+            connection.execute(
+                "UPDATE ingest.bridge_cursor SET since = %s, reads = reads + 1", (since,)
+            )
 
     def rooms(self) -> dict[str, Room]:
         """The rooms the owner configured, including disabled ones, which still take deletes."""
@@ -142,8 +145,8 @@ class MatrixStore(IngestStore):
         message: UUID | None,
     ) -> None:
         connection.execute(
-            "INSERT INTO ingest.bridge_events (conversation_id, event_id, message_id) "
-            "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            "INSERT INTO ingest.bridge_events (conversation_id, event_id, message_id, reads) "
+            "SELECT %s, %s, %s, reads FROM ingest.bridge_cursor ON CONFLICT DO NOTHING",
             (conversation, event_id, message),
         )
 

@@ -14,7 +14,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from relance.knowledge import vault as module
-from relance.knowledge.vault import Note, VaultSink, clear_partial, open_vault, remove_note
+from relance.knowledge.vault import (
+    Note,
+    VaultSink,
+    clear_partial,
+    open_vault,
+    remove_note,
+    remove_unknown,
+)
 from relance.worker import MAX_RETRY
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
@@ -88,8 +95,28 @@ def test_removal_finds_renamed_moved_and_edited_copies(root: Path, vault: int) -
     remove_note(vault, gone.id)
 
 
+def test_a_sweep_removes_only_notes_that_are_not_known(root: Path, vault: int) -> None:
+    known, late, moved = note("Known"), note("Late", person=True), note("Moved")
+    for entry in (known, late, moved):
+        module.write_note(vault, entry)
+    (root / "topics" / moved.filename).rename(root / "Renamed.md")
+    (root / "topics" / known.filename).rename(root / "Mine.md")
+    stripped = root / f"a-late-title-{uuid4()}.md"
+    stripped.write_text("Marker removed by the owner")
+    both = root / "both.md"
+    both.write_text(f"relance_id: {known.id}\nrelance_id: {late.id}\n")
+    owned = ["Page about a note.md", f"Export {uuid4()}.md", f"{uuid4()}.md", "image.png"]
+    for name in owned:
+        (root / name).write_text(f"See relance_id: {late.id}\n")
+    remove_unknown(vault, {known.id})
+    assert files(root) == sorted(["Mine.md", *owned])
+    remove_unknown(vault, set())
+    assert files(root) == sorted(owned)
+
+
+@pytest.mark.parametrize("sweep", [False, True])
 def test_removal_is_unfinished_while_anything_is_unreadable(
-    root: Path, vault: int, monkeypatch: pytest.MonkeyPatch
+    root: Path, vault: int, monkeypatch: pytest.MonkeyPatch, sweep: bool
 ) -> None:
     gone = note()
     module.write_note(vault, gone)
@@ -103,7 +130,10 @@ def test_removal_is_unfinished_while_anything_is_unreadable(
 
     monkeypatch.setattr(os, "open", refuse)
     with pytest.raises(PermissionError):
-        remove_note(vault, gone.id)
+        if sweep:
+            remove_unknown(vault, set())
+        else:
+            remove_note(vault, gone.id)
     # The note itself is still removed at the first attempt.
     assert files(root) == ["a-private.md"]
 
@@ -239,6 +269,18 @@ def test_a_failed_delivery_records_only_the_error_class_and_the_rest_continue(
     assert finished == [(1, NOW, None), (2, NOW, "OSError"), (3, NOW, None)]
     assert "OSError" in caplog.text and "private-title" not in caplog.text
     assert files(root) == [f"topics/{good.filename}"]
+
+
+def test_a_sweep_asks_which_notes_are_known(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    known, late = note("Known"), note("Late")
+    with open_vault(root) as vault:
+        module.write_note(vault, known)
+        module.write_note(vault, late)
+    execute = connected(monkeypatch, {"delivery": 1, "op": "sweep", "note": UUID(int=0)}, None)
+    execute.return_value.fetchall.return_value = [{"note": known.id}]
+    # A sweep removes, so it also runs while notes are not written.
+    assert VaultSink("unused", root, writes=False).deliver(now=NOW) == 1
+    assert files(root) == [f"topics/{known.filename}"]
 
 
 def test_a_full_batch_is_reported_and_partials_are_cleared_once(

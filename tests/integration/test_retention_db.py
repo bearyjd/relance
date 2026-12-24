@@ -44,7 +44,7 @@ TICK = timedelta(microseconds=1)
 SENT = 1760000000000
 ROOM = "!enabled:example.test"
 DANA = "@dana:example.test"
-SERVICES = ("web", "ingest", "worker", "relay", "vault")
+SERVICES = ("web", "ingest", "worker", "relay", "vault", "backup")
 
 
 @dataclass

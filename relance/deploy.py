@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
@@ -16,6 +17,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
+from relance.db import backup
 from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
 from relance.extraction.mode import simulated_extraction
@@ -89,6 +91,7 @@ def initialize() -> None:
         "worker-db",
         "relay-db",
         "vault-db",
+        "backup-db",
     ):
         install_secret(name, secrets.token_hex(32).encode())
     if not secret("web-password").exists() or web_hash:
@@ -120,8 +123,8 @@ GRANTS = (
     # Settings counts the waiting extraction work of each conversation, and reads nothing else.
     "GRANT SELECT (conversation_id, attempts) ON core.extraction_pending TO relance_web",
     "GRANT SELECT ON crm.items, crm.item_sources, crm.item_source_privacy TO relance_web",
-    "GRANT UPDATE (status, snoozed_until, resolution, dismiss_reason, closed_at, updated_at) "
-    "ON crm.items TO relance_web",
+    "GRANT UPDATE (status, snoozed_until, resolution, dismiss_reason, closed_at, updated_at, "
+    "maybe_done) ON crm.items TO relance_web",
     "GRANT INSERT ON crm.item_events TO relance_web",
     "GRANT INSERT ON crm.corrections, crm.correction_sources TO relance_web",
     "GRANT USAGE ON SEQUENCE crm.item_events_id_seq TO relance_web",
@@ -155,6 +158,12 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION ingest.web_import_senders(uuid, text, text[]) TO relance_web",
     "GRANT EXECUTE ON FUNCTION ingest.web_import_messages(uuid, text, text, text, integer, "
     "uuid[], uuid[], bigint[], integer[], text[], bytea[], integer, uuid[]) TO relance_web",
+    # The owner confirms a purge through one function. The page shows only that one is running.
+    "GRANT EXECUTE ON FUNCTION core.web_purge_scope(text, uuid), "
+    "core.web_request_purge(text, uuid, text), "
+    "core.web_purge_contacts(integer, integer), "
+    "core.web_purge_people(uuid, integer) TO relance_web",
+    "GRANT SELECT (id, kind, requested_at, cleared_at, failures) ON core.purges TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",
@@ -166,7 +175,7 @@ GRANTS = (
     # Read and written only while the Matrix bridge adapter is on. The cursor row comes from the
     # migration.
     "GRANT SELECT, INSERT ON ingest.bridge_events TO relance_ingest",
-    "GRANT SELECT, UPDATE (since) ON ingest.bridge_cursor TO relance_ingest",
+    "GRANT SELECT, UPDATE (since, reads) ON ingest.bridge_cursor TO relance_ingest",
     # The worker writes queue state, system transitions and redactions. Without EXTRACTION_GRANTS
     # it cannot create items or candidates, and it can never create notes. It reads message
     # revisions to drop stale corrections. A body counts only as present or erased there: this
@@ -187,7 +196,8 @@ GRANTS = (
     "source_redacted, created_at, updated_at, closed_at), "
     "UPDATE (summary, due_at, due_hint, source_redacted, status, snoozed_until, resolution, "
     "dismiss_reason, closed_at, updated_at) ON crm.items TO relance_worker",
-    "GRANT SELECT ON crm.item_source_privacy, crm.correction_sources TO relance_worker",
+    "GRANT SELECT ON crm.item_source_privacy, crm.item_sources, crm.correction_sources "
+    "TO relance_worker",
     "GRANT INSERT ON crm.item_events TO relance_worker",
     "GRANT SELECT (id, conversation_id, item_id, source_message_ids), DELETE "
     "ON crm.corrections TO relance_worker",
@@ -200,6 +210,9 @@ GRANTS = (
     "GRANT SELECT (id, candidate_id, conversation_id, origin, source_redacted), "
     "UPDATE (subject, body, source_redacted, updated_at) ON knowledge.notes TO relance_worker",
     "GRANT SELECT, INSERT, DELETE ON knowledge.sink_deliveries TO relance_worker",
+    # Works through purges the owner has confirmed. The worker cannot start one or choose rows.
+    "GRANT EXECUTE ON FUNCTION core.advance_purge(integer), core.postpone_purge() "
+    "TO relance_worker",
     # The relay reads and writes only its own tables. Commands go through functions that check
     # consent, return names and summaries, and can finish, snooze, decide, note and ignore.
     # Highlights are written from two more, which return names and summaries only.
@@ -227,7 +240,15 @@ GRANTS = (
     "GRANT SELECT ON core.compose_deployment TO relance_vault",
     "GRANT SELECT (sink, status, attempts) ON knowledge.sink_deliveries TO relance_vault",
     "GRANT EXECUTE ON FUNCTION knowledge.claim_vault_delivery(timestamptz, boolean), "
-    "knowledge.finish_vault_delivery(bigint, timestamptz, text) TO relance_vault",
+    "knowledge.finish_vault_delivery(bigint, timestamptz, text), "
+    "knowledge.vault_known_notes() TO relance_vault",
+    # A backup reads every table, later ones too, except the sign-ins and unsent drafts, and can
+    # change nothing. Bodies stay encrypted: this role's service holds no field key.
+    "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge, relay TO relance_backup",
+    "GRANT SELECT ON ALL TABLES IN SCHEMA core, ingest, crm, knowledge, relay TO relance_backup",
+    "GRANT SELECT ON ALL SEQUENCES IN SCHEMA core, ingest, crm, knowledge, relay TO relance_backup",
+    "REVOKE ALL ON core.web_sessions, relay.drafts FROM relance_backup",
+    "GRANT SELECT ON public.alembic_version TO relance_backup",
 )
 
 # What the worker also needs to extract, as (privileges, object). Granted only while the simulator
@@ -294,8 +315,11 @@ def deployment_binding() -> dict[str, str]:
     return {"mode": mode, "owner": owner, "field_key_sha256": hashlib.sha256(key).hexdigest()}
 
 
-def check_binding(url: str, *, keyed: bool = True) -> None:
-    """Refuse another deployment's database. A service without the field key skips only the key."""
+def check_binding(url: str, *, keyed: bool = True, isolated: bool = False) -> None:
+    """Refuse another deployment's database. A service without the field key skips only the key.
+
+    A restored copy counts as another one until it is released, unless `isolated` allows it.
+    """
     if keyed:
         expected = deployment_binding()
     else:
@@ -313,8 +337,11 @@ def check_binding(url: str, *, keyed: bool = True) -> None:
         raise RuntimeError("PostgreSQL deployment binding is unavailable") from None
     finally:
         engine.dispose()
-    if not keyed and isinstance(saved, dict):
-        saved = {name: value for name, value in saved.items() if name != "field_key_sha256"}
+    if isinstance(saved, dict):
+        if not isolated and "isolated" in saved:
+            raise ValueError("This restored database has not been released")
+        ignored = {"isolated"} if keyed else {"isolated", "field_key_sha256"}
+        saved = {name: value for name, value in saved.items() if name not in ignored}
     if saved != expected:
         raise ValueError("Database mode, owner or field key does not match its deployment")
 
@@ -333,6 +360,8 @@ def provision(url: str) -> None:
             saved = connection.exec_driver_sql(
                 "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
             ).scalar()
+            if isinstance(saved, dict):
+                saved.pop("isolated", None)  # A restored copy gets its roles and upgrades too.
             if saved != binding:
                 raise ValueError("Database mode, owner or field key does not match its deployment")
 
@@ -345,11 +374,12 @@ def provision(url: str) -> None:
             ),
             {"value": json.dumps(binding)},
         )
+        connection.exec_driver_sql(backup.IDENTIFY)
         connection.exec_driver_sql(
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
         )
-        for service in ("web", "ingest", "worker", "relay", "vault"):
+        for service in ("web", "ingest", "worker", "relay", "vault", "backup"):
             role = f"relance_{service}"
             elevated = connection.execute(
                 text(
@@ -389,9 +419,48 @@ def database_url(service: str) -> str:
     return f"postgresql://{role}:{quote(password, safe='')}@postgres/relance"
 
 
-def main(service: str) -> None:
+def recovery(command: str, *arguments: str) -> None:
+    """The owner's one-shot commands. A failure prints one fixed sentence."""
+    try:
+        if "RELANCE_DEPLOY_MODE" not in os.environ:
+            # The owner decides it: deployment() accepts no other pairing.
+            simulated = UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]) == UUID(SIMULATOR_OWNER)
+            os.environ["RELANCE_DEPLOY_MODE"] = "simulator" if simulated else "live"
+        if command == "field-key":
+            key = sys.stdin.buffer.read(33)
+            if len(key) != 32 or not install_secret("field", key):
+                raise backup.BackupError("Give the 32-byte field key, and only to an empty volume")
+        elif command == "backup":
+            url = database_url("backup")
+            check_binding(url, keyed=False)
+            name, removed = backup.create(
+                url, ROOT / "backups", os.environ["RELANCE_BACKUP_RECIPIENT"], datetime.now(UTC)
+            )
+            print(f"Backup complete: {name}. Expired backups removed: {removed}")
+        elif command == "restore" and len(arguments) == 1:
+            keys = backup.identities(sys.stdin.read(4096))
+            with (ROOT / "backups" / Path(arguments[0]).name).open("rb") as file:
+                backup.restore(database_url("migrate"), file, keys, deployment_binding())
+            print("Restore complete. The copy stays isolated until you release it")
+        elif command == "release" and arguments == ("--deletions-reapplied",):
+            backup.release(database_url("migrate"))
+            print("Released. Start every service, then enable your conversations again")
+        else:
+            raise backup.BackupError(
+                "Usage: backup | restore FILE | release --deletions-reapplied | field-key"
+            )
+    except (backup.BackupError, ValueError, RuntimeError) as error:
+        raise SystemExit(str(error)) from None
+    except OSError:
+        raise SystemExit("A file could not be read or written") from None
+
+
+def main(service: str, *arguments: str) -> None:
     if service == "initialize":
         initialize()
+        return
+    if service in {"backup", "restore", "release", "field-key"}:
+        recovery(service, *arguments)
         return
     if service in {"web", "ingest", "worker", "relay", "vault", "migrate"}:
         os.environ["DATABASE_URL"] = database_url(service)
@@ -401,7 +470,9 @@ def main(service: str) -> None:
     if service in {"web", "ingest", "worker", "relay", "vault"}:
         # Only a worker that extracts holds the field key.
         keyed = service in {"web", "ingest"} or (service == "worker" and simulated_extraction())
-        check_binding(os.environ["DATABASE_URL"], keyed=keyed)
+        # Enough to repeat deletions in a restored copy, and nothing that takes in or sends.
+        isolated = service in {"web", "worker"}
+        check_binding(os.environ["DATABASE_URL"], keyed=keyed, isolated=isolated)
     os.execv(  # noqa: S606 - fixed application entrypoint; no shell
         sys.executable,
         [
@@ -417,4 +488,4 @@ def main(service: str) -> None:
 
 if __name__ == "__main__":
     configure(sys.argv[1])
-    main(sys.argv[1])
+    main(*sys.argv[1:])

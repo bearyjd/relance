@@ -122,6 +122,11 @@ def test_the_relay_words_a_draft_on_one_line_without_links() -> None:
     assert "private" not in repr(TakenDraft(ITEM, "signal", "private fixture"))
 
 
+def test_a_draft_of_several_sentences_without_spaces_is_not_taken_for_a_link() -> None:
+    drafted = TakenDraft(ITEM, None, "了解しました。明日送ります。")
+    assert wording(drafted) == "Draft for item 12: 了解しました。 明日送ります。"
+
+
 @pytest.mark.parametrize(
     "error",
     [

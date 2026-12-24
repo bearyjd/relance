@@ -1,7 +1,8 @@
 {% extends "base.html" %}
 {% block content %}
 <p>What was done here and through Note to Self, newest first. Entries hold IDs and counts, never
-names or text. A link works only while its conversation is enabled.</p>
+names or text, and stay after a purge. A link works only while its conversation is enabled and not
+purged.</p>
 <p>Failed sign-ins are listed up to 20 times a day for browsers that signed in before and 20 for all
 others. Only the newest 1,000 are kept.</p>
 {% if entries %}

@@ -15,11 +15,11 @@ LABELS = {
     "conversation.disabled": "Conversation disabled",
     "conversation.knowledge_set": "Knowledge setting saved",
     "conversation.imported": "Export imported",
-    "conversation.purged": "Conversation purged",
+    "conversation.purge_requested": "Conversation purge requested",
     "contact.merged": "Contact merged",
     "contact.merge_undone": "Contact merge undone",
     "contact.vip_set": "VIP setting saved",
-    "contact.purged": "Contact purged",
+    "contact.purge_requested": "Contact purge requested",
 }
 
 
@@ -31,7 +31,7 @@ def append(
 ) -> None:
     """Add one entry in the transaction of the action it records, so both commit or neither.
 
-    The database refuses an unknown action and any detail that is not a small count or a flag.
+    The database refuses an unknown action, and any detail but the counts or flags of that action.
     """
     connection.execute("SELECT core.append_audit(%s, %s, %s)", (action, object_id, Jsonb(counts)))
 

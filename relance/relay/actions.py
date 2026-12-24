@@ -5,8 +5,6 @@ command refers to, plans item transitions with the shared state machine, and wor
 """
 
 import asyncio
-import re
-import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import datetime
 
@@ -17,6 +15,7 @@ from relance.channels import channel_tag
 from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
 
 from .commands import Command, Quoted, Verb
+from .highlights import plain
 from .highlights import web_origin as web_origin
 from .service import MAX_MESSAGE, TAG, ZONE, Message, utc_now
 from .store import Kind, Ref, connect
@@ -29,11 +28,6 @@ MAX_NAME = 60
 MAX_SUMMARY = 120
 MAX_TITLE = 80
 MIN_TERM = 2
-URL = re.compile(r"(?:[a-z][a-z0-9+.-]{0,23}://|www\.)\S+", re.IGNORECASE)
-# A whole run of name characters with what follows it, so punctuation in front cannot hide a
-# domain. The part after the @ of an email address stays.
-HOST = re.compile(r"(?<![\w.-])(?<!@(?=\w))([\w.-]++)(?::\d+)?(?:[/?#]\S*)?")
-DOMAIN = re.compile(r"[\w-]\.[^\W\d_]{2,63}(?!\w)")
 REFUSALS = {
     "not_found": "There is no candidate {ref} to review.",
     "deleted": "A source of candidate {ref} was deleted, so it can no longer be changed.",
@@ -49,17 +43,8 @@ class Refused(Exception):
 
 
 def clean(text: str, limit: int) -> str:
-    """Flatten someone else's text to one short line that carries no link."""
-    flat = "".join(
-        " " if unicodedata.category(char) in {"Cc", "Zl", "Zp", "Zs"} else char
-        for char in text[:4000]
-        if unicodedata.category(char) not in {"Cf", "Cs"}
-    )
-    bare = HOST.sub(
-        lambda found: "[link]" if DOMAIN.search(found[1]) else found[0], URL.sub("[link]", flat)
-    )
-    line = " ".join(bare.split())
-    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+    """Flatten someone else's text to one short line, by the same link rule as highlights."""
+    return plain(text, limit)
 
 
 def resolve(command: Command, kind: Kind, refs: tuple[Ref, ...]) -> Ref:
