@@ -11,7 +11,7 @@ import os
 import secrets
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
+from psycopg.rows import DictRow
 from test_observability_db import (
     BODY,
     NAME,
@@ -99,6 +100,21 @@ def opened() -> Iterator[Opened]:
     hook = Opened()
     yield hook
     hook.on = False
+
+
+@contextmanager
+def one_connection(store: IngestStore) -> Iterator[None]:
+    """Let the store write many messages, each in its own transaction, without reconnecting."""
+    with store._connect() as connection, pytest.MonkeyPatch.context() as patch:
+
+        @contextmanager
+        def connect() -> Iterator[psycopg.Connection[DictRow]]:
+            with connection.transaction():
+                yield connection
+
+        connection.commit()
+        patch.setattr(store, "_connect", connect)
+        yield
 
 
 def dump(stack: Stack) -> str:
@@ -258,7 +274,8 @@ def test_a_partial_allowlist_leaves_no_trace_of_the_other_conversations(
         return b"".join(json.dumps(record).encode() + b"\n" for record in records)
 
     opened.on = True
-    asyncio.run(pull(stack, feed(*replayed)))
+    with one_connection(stack.store):
+        asyncio.run(pull(stack, feed(*replayed)))
     # A record that fails, and a stream that breaks in the middle of one.
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(stack.store, "ingest", raising(InvalidProtectedField(DENIED)))
