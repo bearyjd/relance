@@ -276,8 +276,9 @@ def network_problems(
         if service["network_mode"] != "none" or "networks" in service:
             yield "network_mode is not none"
         return
-    # Without either, Compose joins the default network, which reaches the internet.
-    for network in service.get("networks", ["default"]):
+    # Without either, or with an empty list or mapping, Compose joins the default network, which
+    # reaches the internet.
+    for network in service.get("networks") or ["default"]:
         internal = (networks.get(network) or {}).get("internal") is True
         if not internal and not allowed(OUTBOUND, (name, network), layers):
             yield f"joins {network}, which is not internal"
@@ -469,6 +470,8 @@ def test_weakening_a_service_is_caught(added: Document) -> None:
     [
         {"image": "docker.io/library/alpine"},
         {"networks": None},
+        {"networks": []},
+        {"networks": {}},
     ],
 )
 def test_a_service_added_later_is_checked(added: Document) -> None:

@@ -19,9 +19,9 @@
   <ul>{% for chat in page.shared %}<li>{{ chat.channel | channel_tag }}<bdi class="name">{{ chat.title }}</bdi>: {{ chat.messages }} {{ "message" if chat.messages == 1 else "messages" }}</li>{% endfor %}</ul>{% endif %}
   <p>An item or suggestion goes if any of this person's messages was used to make it, even if it is about somebody else.</p>
 {% endif %}
-{% if page.people is none %}<p>Contacts who wrote only here go too, unless one of your notes is about them. Listing them took too long.</p>{% endif %}
+{% if page.people is none %}<p>Contacts who appear only here go too, unless one of your notes is about them. Listing them took too long.</p>{% endif %}
 {% if page.people %}
-  <p>Contacts who wrote only here, unless one of your notes is about them:</p>
+  <p>Contacts who appear only here, unless one of your notes is about them:</p>
   <ul>{% for name in page.people %}<li><bdi class="name">{{ name }}</bdi></li>{% endfor %}</ul>
 {% endif %}
 <h2>What stays</h2>

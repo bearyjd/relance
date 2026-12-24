@@ -69,16 +69,7 @@ SHARED = """
 """
 # Only people nobody would miss elsewhere go with a conversation.
 PEOPLE = """
-    SELECT contact.display_name FROM ingest.contacts contact
-     WHERE contact.id IN (
-         SELECT identity.contact_id FROM ingest.identities identity
-           JOIN ingest.messages message ON message.author_identity_id = identity.id
-          WHERE message.conversation_id = ANY(%(chats)s)
-     ) AND NOT EXISTS (
-         SELECT 1 FROM ingest.identities identity
-           JOIN ingest.messages message ON message.author_identity_id = identity.id
-          WHERE identity.contact_id = contact.id AND message.conversation_id <> ALL(%(chats)s))
-     ORDER BY contact.display_name, contact.id LIMIT %(limit)s
+    SELECT contact.display_name FROM core.web_purge_people(%(target)s, %(limit)s) contact
 """
 # Parts of a name that are also common words. As a first name they are looked for all the same.
 PARTICLES = frozenset({"al", "da", "de", "di", "do", "du", "el", "la", "le"})
@@ -214,7 +205,7 @@ class Purges:
         people: list[str] | None = []
         if kind == "conversation":
             title = whole[0]["title"]
-            found = attempt(connection, PEOPLE, {**parameters, "limit": MAX_NAMES + 1})
+            found = attempt(connection, PEOPLE, {"target": target, "limit": MAX_NAMES + 1})
             people = None if found is None else [row["display_name"] for row in found]
             names = [*titles, *(people or [])[:MAX_NAMES]]
         else:

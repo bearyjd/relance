@@ -428,6 +428,20 @@ class World:
                     "isRemove": False,
                 },
             )
+        # Reactions lost with the text they belonged to leave a trace of who reacted where.
+        dana, robin = self.identity(self.dana)[0], self.identity(self.robin)[0]
+        for message, person in ((first, dana), (plain, robin)):
+            self.rows(
+                "INSERT INTO ingest.reactions (message_id, author_key, emoji, reacted_at) "
+                "VALUES (%s, %s, 'x', now())",
+                message,
+                str(person),
+            )
+            self.rows(
+                "DELETE FROM ingest.reactions WHERE message_id = %s AND author_key = %s",
+                message,
+                str(person),
+            )
         # A deletion whose message never came.
         for sender in (self.dana, self.robin):
             self.say(sender, "", remoteDelete={"targetTimestamp": self.sent})
@@ -852,6 +866,117 @@ def test_purging_a_conversation_leaves_no_trace_of_it(world: World) -> None:
     assert world.identity(world.robin) == (world.robin_identity, world.robin_contact)
     assert world.rows("SELECT id FROM ingest.conversations") == [(world.other,)]
     assert world.rows("SELECT * FROM ingest.merge_log") == []
+
+
+def react(world: World, sender: str, name: str, author: str, target: UUID, group: str) -> None:
+    """React to one of the author's messages in a group. The sender has written nothing."""
+    world.sent += 1
+    reaction = {
+        "emoji": "\U0001f44d",
+        "targetAuthorUuid": author,
+        "targetSentTimestamp": world.value(
+            "SELECT sent_ts_ms FROM ingest.messages WHERE id = %s", target
+        ),
+        "isRemove": False,
+    }
+    assert world.ingest.ingest(
+        {
+            "sourceUuid": sender,
+            "sourceName": name,
+            "dataMessage": {
+                "timestamp": world.sent,
+                "groupInfo": {"groupId": group, "type": "DELIVER"},
+                "reaction": reaction,
+            },
+        }
+    )
+
+
+def leaving(page: str) -> list[str]:
+    """The contacts that a confirmation page says will go with the conversation."""
+    listed = re.search(r"Contacts who appear only here, unless.*?</ul>", page, re.DOTALL)
+    return re.findall(r'<bdi class="name">(.*?)</bdi>', listed[0]) if listed else []
+
+
+@pytest.mark.parametrize("then", ["contact", "conversation"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_group_purge_keeps_someone_only_the_owner_writes_to_directly(
+    world: World, then: str, enabled: bool
+) -> None:
+    kim = str(uuid4())
+    chat = world.ingest.enable(kim, "direct", "Kim Example")
+    mine = world.say(kim, "My words to Kim", group=None, mine=True)
+    assert mine and world.say(kim, "Kim in the group")
+    identity, contact = world.identity(kim)
+    world.rows("INSERT INTO crm.contact_prefs VALUES (%s, true)", contact)
+    if not enabled:
+        assert world.ingest.disable(chat)
+    world.rows("UPDATE ingest.contacts SET display_name = 'Kim Contact' WHERE id = %s", contact)
+    assert leaving(world.page("conversation", world.team)) == []
+    assert leaving(world.page("conversation", chat)) == []
+
+    assert world.purge("conversation", world.team) == 303
+    world.finish()
+    assert world.identity(kim) == (identity, contact)
+    assert world.rows("SELECT vip FROM crm.contact_prefs WHERE contact_id = %s", contact) == [
+        (True,)
+    ]
+    assert world.rows("SELECT id FROM ingest.messages WHERE conversation_id = %s", chat) == [
+        (mine,)
+    ]
+
+    # The chat is still Kim's, so either purge takes both.
+    assert leaving(world.page("conversation", chat)) == ["Kim Contact"]
+    assert world.purge(then, contact if then == "contact" else chat) == 303
+    world.finish()
+    world.traces = {kim, "Kim Example", "Kim Contact", *map(str, (identity, contact, chat, mine))}
+    assert world.left() == []
+
+
+@pytest.mark.parametrize("lost", ["deleted", "expired", "purged"])
+def test_someone_whose_reaction_was_lost_goes_with_the_conversation(
+    world: World, lost: str
+) -> None:
+    """Lee reacted in the purged group only. Max also did in another, and stays until it goes."""
+    lee, max_ = str(uuid4()), str(uuid4())
+    second = world.ingest.enable("second", "group", "Second group")
+    author = str(uuid4()) if lost == "purged" else world.robin
+    here = world.say(author, "Soon gone")
+    here_at = world.sent
+    there = world.say(author, "Soon gone too", group="second")
+    there_at = world.sent
+    assert here and there
+    react(world, lee, "Lee Reactor", author, here, "team")
+    react(world, max_, "Max Reactor", author, here, "team")
+    react(world, max_, "Max Reactor", author, there, "second")
+    assert "Lee Reactor" in leaving(world.page("conversation", world.team))
+    assert "Max Reactor" not in leaving(world.page("conversation", world.team))
+    if lost == "deleted":
+        world.say(world.robin, "", remoteDelete={"targetTimestamp": here_at})
+        world.say(world.robin, "", group="second", remoteDelete={"targetTimestamp": there_at})
+    elif lost == "purged":
+        assert world.purge("contact", world.identity(author)[1]) == 303
+        world.finish()
+    else:
+        while world.value("SELECT ingest.expire_bodies(now() + interval '100 days', 90, 100)"):
+            pass
+    people = [str(entry) for person in (lee, max_) for entry in world.identity(person)]
+    assert world.rows("SELECT 1 FROM ingest.reactions WHERE author_key = ANY(%s)", people) == []
+
+    assert "Lee Reactor" in leaving(world.page("conversation", world.team))
+    assert "Max Reactor" not in leaving(world.page("conversation", world.team))
+    assert world.purge("conversation", world.team) == 303
+    world.finish()
+    world.traces = {lee, *people[:2]}
+    assert world.left() == []
+    assert [str(entry) for entry in world.identity(max_)] == people[2:]
+
+    assert leaving(world.page("conversation", second)) == ["Max Reactor"]
+    assert world.purge("conversation", second) == 303
+    world.finish()
+    world.traces |= {max_, "Lee Reactor", "Max Reactor", str(second), *people}
+    assert world.left() == []
+    assert world.identity(world.robin) == (world.robin_identity, world.robin_contact)
 
 
 def test_a_disabled_conversation_can_be_purged(world: World) -> None:
