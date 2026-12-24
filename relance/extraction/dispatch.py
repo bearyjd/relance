@@ -118,6 +118,12 @@ class Extractor:
                 """
                 SELECT item.ref, item.kind, item.identity_id, item.summary FROM crm.items item
                  WHERE item.conversation_id = %s AND item.status IN ('open', 'snoozed')
+                   -- A voice note's item holds the name its sender chose. Prompts name nobody,
+                   -- and must not take instructions from a name.
+                   AND NOT EXISTS (
+                       SELECT 1 FROM crm.item_events raised
+                        WHERE raised.item_id = item.id AND raised.event = 'voice_note'
+                   )
                    AND NOT item.source_redacted AND NOT EXISTS (
                        SELECT 1 FROM crm.item_source_privacy link
                        LEFT JOIN ingest.messages source ON source.id = link.message_id

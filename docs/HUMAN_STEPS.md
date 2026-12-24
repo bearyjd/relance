@@ -350,7 +350,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0031:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0032:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -359,6 +359,8 @@ From a version before 22 December 2026 (database revision 0015 or earlier) to re
 - Set `RELANCE_WEB_ORIGIN`, or the links in highlights do not open on your phone.
 - Notes you saved earlier are written to the vault volume as Markdown files.
 - A command typed before the upgrade about an existing item is refused. Send it again.
+- A new voice note in an enabled direct chat adds a "Voice note from" item, and your 👍 or ✅ on a message
+  behind an open ask marks it "maybe done". `RELANCE_CRM_ENABLED=false` turns both off.
 - Message text is erased for good 90 days after Relance stored it, counted from before the upgrade too.
   To keep it longer, set `RELANCE_RETENTION_DAYS` in `.env` **before** you start the new version.
 - Wrong passwords are now counted in the database, so restarting the web service does not reset the limit.

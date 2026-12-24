@@ -109,6 +109,7 @@ class Database:
         ]
         self.behind: list[dict[str, object]] = []
         self.writes: list[tuple[str, Any]] = []
+        self.reacted: list[Any] = []
 
     def execute(self, statement: str, values: Any = ()) -> MagicMock:
         text = " ".join(statement.split())
@@ -124,6 +125,8 @@ class Database:
             result.fetchall.return_value = self.behind
         elif text.startswith("WITH evidence"):
             result.fetchone.return_value = self.order
+        elif text.startswith("SELECT crm.flag_done_reactions"):
+            self.reacted.append(values)
         else:
             raise AssertionError(text)
         return result
@@ -169,6 +172,15 @@ def item(**changes: object) -> dict[str, object]:
 
 def output(*items: object, resolutions: tuple[object, ...] = ()) -> dict[str, object]:
     return {"items": list(items), "resolutions": list(resolutions), "knowledge": []}
+
+
+@pytest.mark.parametrize("crm", [True, False])
+def test_reactions_from_before_the_items_are_applied_for_the_crm_only(
+    settle: Any, crm: bool
+) -> None:
+    database = Database([])
+    settle(database).commit(LEASE, window(), output(), crm_enabled=crm)
+    assert database.reacted == ([(SCOPE, [ASK, REPLY])] if crm else [])
 
 
 def test_new_item_records_citations_dependencies_and_an_event(settle: Any) -> None:

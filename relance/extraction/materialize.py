@@ -11,6 +11,7 @@ from psycopg.rows import DictRow
 from relance.crm.dedupe import Existing, Proposal, choose
 from relance.crm.items import Action, ItemState, Status, record_transition
 from relance.crm.resolution import Obligation, ResolutionEvidence, recommend
+from relance.crm.rules import flag_done_reactions
 from relance.ingest.versions import SourceRevision, StaleSources, verify_sources
 from relance.knowledge.proposals import stage_proposals
 
@@ -129,6 +130,10 @@ class ProposalWriter:
             batch = _Batch(connection, window, scope["channel"], versions, known, lineage)
             items = batch.items(proposals.items)
             resolutions = sum(batch.resolve(entry) for entry in proposals.resolutions)
+            if crm_enabled:
+                # The owner may have reacted before the item, or its link to the message, existed.
+                visible = [source.id for source in versions.values()]
+                flag_done_reactions(connection, window.conversation_id, visible)
             candidates = stage_proposals(
                 connection,
                 window.conversation_id,
