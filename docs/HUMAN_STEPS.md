@@ -10,7 +10,6 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 |---|---|
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction and drafts stay off on a real account until you decide. No setting turns them on there |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
-| [PR #80](https://github.com/bearyjd/relance/pull/80), the audit log: a draft that merges cleanly with `main`. Its last commit, `9881c9a`, changes the test behind the one high finding, but no review of that commit is recorded | Have that commit reviewed before you merge it. Until it merges, sign-ins, settings changes and purge requests leave no entry in an audit log |
 | Does "90 days" count from when Relance stored a message, as built, or from when it was sent? | An imported old chat is kept 90 days from the import |
 
 **Before you enable real conversations,** set up [backups](#backups), or there are none. Delete-for-everyone and
@@ -351,7 +350,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0030:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0031:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -556,7 +555,7 @@ vault has finished too. Encrypted [backups](#backups) keep the data until they e
 of it now, make a new backup and delete the older files. A WhatsApp chat in which only you wrote is not linked to anyone: purge it
 from Settings. Messages from a purged person that reach Relance later, for example because the WhatsApp
 bridge was behind, are stored as a new contact. If a purge stays in Settings, check the `worker` and `vault` services
-as described above. If you made a labelled evaluation set and the labelling page is off, delete
+as described above. The activity log keeps the ID and time of each purge, without a name. If you made a labelled evaluation set and the labelling page is off, delete
 `data/eval/labelled.jsonl` or turn the page on until the segments are gone.
 
 ## Logs, health and metrics

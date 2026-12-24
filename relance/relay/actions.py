@@ -143,7 +143,9 @@ class CommandRunner:
         try:
             with connect(self._database_url, row_factory=dict_row) as connection:
                 connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
-                return self._run(connection, command, refs)
+                reply = self._run(connection, command, refs)
+                connection.execute("SELECT core.relay_audit_command(%s)", (command.verb.value,))
+                return reply
         except Refused as refusal:  # Raised inside the block, so the transaction rolled back.
             return Message("ack", str(refusal))
 

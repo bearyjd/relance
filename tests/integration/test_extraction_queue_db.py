@@ -191,10 +191,14 @@ def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: 
     owner = UUID("00000000-0000-4000-8000-000000000001")
     ingest = IngestStore(empty_database, FieldProtector(secrets.token_bytes(32)), owner)
     sender = str(uuid4())
-    conversation = ingest.enable(sender, "direct", "Synthetic existing conversation")
-    # Written as that schema stored them: the current writer needs columns added since.
-    removed, surviving = uuid4(), uuid4()
+    # Written as that schema stored them: the current writers need a newer one.
+    conversation, removed, surviving = uuid4(), uuid4(), uuid4()
     with psycopg.connect(empty_database, row_factory=dict_row) as connection:
+        connection.execute(
+            "INSERT INTO ingest.conversations (id, channel, external_id, type, title, enabled, "
+            "enabled_at) VALUES (%s, 'signal', %s, 'direct', 'Synthetic', true, now())",
+            (conversation, sender),
+        )
         for stamp, message in enumerate((removed, surviving), start=1760000000000):
             connection.execute(
                 "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, author_key, "

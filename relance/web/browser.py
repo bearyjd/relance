@@ -28,6 +28,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from relance.channels import channel_tag
 from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
+from relance.db import audit
 from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
@@ -320,12 +321,13 @@ def create_app(
             if not await asyncio.to_thread(sessions.take_attempt, known_device=known):
                 raise HTTPException(status_code=429, detail="Try again shortly")
             if not await to_thread.run_sync(sessions.password_matches, values["password"]):
+                await asyncio.to_thread(sessions.record_failure, known_device=known)
                 return login_page(request, denied=True)
             await asyncio.to_thread(sessions.clear_attempts, known_device=known)
             previous = await session(request)
             if previous:
                 await asyncio.to_thread(sessions.revoke, previous)
-            token = await asyncio.to_thread(sessions.create)
+            token = await asyncio.to_thread(sessions.create, known_device=known)
         response = RedirectResponse("/", 303)
         response.delete_cookie(LOGIN_CSRF, secure=True, httponly=True, samesite="lax")
         response.set_cookie(
@@ -973,6 +975,25 @@ def create_app(
             discovery_unavailable=unavailable,
             bridge_enabled=bridge,
             waiting=waiting,
+        )
+
+    @app.get("/audit")
+    async def audit_page(
+        request: Request, before: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None
+    ) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        entries, older = await asyncio.to_thread(
+            sessions.authorized_read, token, lambda tx: audit.page(tx, before)
+        )
+        return display(
+            request,
+            "audit.html",
+            title="Activity log",
+            csrf=sessions.csrf(token),
+            entries=entries,
+            older=older,
         )
 
     @app.post("/settings/enable")
