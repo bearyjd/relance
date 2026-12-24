@@ -28,7 +28,7 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [x] P1-08 A quote in an enabled chat of a message from a non-enabled group stores no quoted text.
   - Test: `tests/integration/test_ingest_store.py`: `test_allowlist_controls_storage_and_worker_api`.
 - [ ] P1-09 Each row of the DESIGN Q2 table has a test.
-  - Open: Two parts of the table are not built: the `fyi` item for a voice note, and "maybe done" from your reaction. Both create or change items, so they wait for PR #61. `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle` and `tests/unit/test_signal_message_types.py` cover most of the storage rows.
+  - Open: Two parts of the table are not built: the `fyi` item for a voice note, and "maybe done" from your reaction. `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle` and `tests/unit/test_signal_message_types.py` cover most of the storage rows.
 - [x] P1-10 Remote delete and admin delete erase the body, including delete-before-message. A disappearing message is still stored after its timer.
   - Test: `tests/integration/test_signal_message_storage.py`: `test_message_lifecycle`; `tests/invariants/test_signal_retraction.py`: `test_admin_delete_must_be_a_group_event`.
 - [x] P1-11 Bodies and filenames are unreadable in a raw database dump.
@@ -36,13 +36,13 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [x] P1-12 A new number on a known ACI updates one contact; a known number on a new ACI does not merge; merge then undo restores the start state.
   - Test: `tests/integration/test_signal_identity.py`: `test_acl_aci_observations_and_reversible_merge`.
 - [ ] P1-13 Web: every state change needs a session and CSRF token; unknown Host is rejected; non-enabled names are listed but not stored.
-  - Open: Built, partly tested. Every form goes through one check, but no test sends a wrong token to the knowledge edit, bridged room, or import date and import confirmation forms. `tests/unit/test_web_browser.py`: `test_host_sessions_and_csrf_on_every_browser_mutation` covers the Phase 1 forms, the Host check and the unstored names.
+  - Open: Built, partly tested. Every form goes through one check, but no test sends a wrong token to the knowledge edit, or import date and import confirmation forms. `tests/unit/test_web_browser.py`: `test_host_sessions_and_csrf_on_every_browser_mutation` covers the Phase 1 forms, the Host check and the unstored names.
 - [x] P1-14 Silence or an authorisation error from fake-signal raises one contentless ntfy alert.
   - Test: `tests/integration/test_signal_contract.py`: `test_simulated_link_incident_sends_one_content_free_alert`.
 - [x] P1-15 When ingest or Postgres is down the gateway unsubscribes, and resumes afterwards.
   - Test: `tests/unit/test_ingest_pull.py`: `test_database_loss_closes_an_idle_gateway_stream`; `tests/unit/test_signal_gateway.py`: `test_http_disconnect_closes_real_unix_connection`; `tests/smoke/check_signal.sh` stops PostgreSQL and `tests/smoke/check_relay.sh` stops ingest.
-- [ ] P1-16 `podman compose up` brings the stack up against fake-signal with only the UI published, on loopback.
-  - Open: Partly tested. `make smoke` brings the stack up. `compose.yaml` publishes only the UI, on loopback, but no test asserts that; it belongs to P5-08.
+- [x] P1-16 `podman compose up` brings the stack up against fake-signal with only the UI published, on loopback.
+  - Test: `tests/unit/test_compose_hardening.py`: `test_every_service_is_hardened` allows one published port, the UI on loopback. `make smoke` brings the stack up against fake-signal and asks the UI for its health.
 
 ## PRs
 1. `ci-and-guards`: skeleton, Makefile, `ci.yml`, `security.yml`, `eval.yml` (reports "no baseline"), `guard.yml`, `release.yml`, Dependabot, no-real-data check, `.env.example`, AGPL licence, repo settings via `gh`.

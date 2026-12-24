@@ -2,7 +2,7 @@
 
 A self-hosted follow-up CRM and knowledge tool. It reads the Signal conversations and WhatsApp exports you choose, and is meant to work out who asked you for what and what you have not done. It sends summaries only to yourself.
 
-**Status: not ready for daily use.** Storage, search, notes, commands and highlights work on fictional data. Extraction is off, so it does not find open loops by itself yet, and it has never run against a real account. See [what is done and untested](docs/STATUS.md).
+**Status: not ready for daily use.** Storage, search, notes, commands, highlights, purge and backups work on fictional data. It finds open loops only in the simulator, with a rule-based stand-in for a model, and it has never run against a real account. See [what is done and untested](docs/STATUS.md).
 
 - [Design](docs/DESIGN.md), [threat model](docs/THREAT_MODEL.md), [phase plans](docs/prp/)
 - [Status](docs/STATUS.md), [decisions](docs/DECISIONS.md), [steps only you can do](docs/HUMAN_STEPS.md)
