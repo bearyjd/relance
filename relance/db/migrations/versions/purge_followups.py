@@ -30,9 +30,9 @@ def upgrade() -> None:
         )
     """)
     op.execute("CREATE INDEX former_reactors_identity ON ingest.former_reactors (identity_id)")
-    # A delete for everyone, retention and an import each drop reactions. When the message itself
-    # goes, as in a purge, it is no longer there to join and nothing is kept. Identities are
-    # locked in the order a purge locks them.
+    # A delete for everyone, retention, an import and the purge of a contact each drop reactions.
+    # Those that go by cascade, with their message, are not seen: it is no longer there to join.
+    # Identities are locked in the order a purge locks them.
     op.execute("""
         CREATE FUNCTION ingest.keep_former_reactors() RETURNS trigger
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
@@ -84,6 +84,77 @@ def upgrade() -> None:
                    AND chat.external_id = identity.value
                  WHERE identity.id = ANY(purge.member_ids) AND chat.type = 'direct');""",
     )
+    # Others reacted to the messages a contact leaves in a group. Their reactions go first, for
+    # the trigger to see which conversation that was.
+    _revise(
+        ADVANCE,
+        "DELETE FROM ingest.messages WHERE id = ANY(message_keys);",
+        """DELETE FROM ingest.reactions reaction USING ingest.messages message
+                 WHERE message.id = reaction.message_id AND message.id = ANY(message_keys)
+                   AND message.conversation_id <> ALL(purge.conversation_ids);
+                DELETE FROM ingest.messages WHERE id = ANY(message_keys);""",
+    )
+    # The names that go with a conversation, for the page on which the owner confirms: contacts
+    # of whom every identity is a member that `advance_purge` would find unused. A note about one
+    # keeps it too, which the page says. Web cannot read identity values or reactions itself.
+    op.execute("""
+        CREATE FUNCTION core.web_purge_people(target uuid, size integer)
+        RETURNS TABLE (display_name text)
+        LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+        DECLARE
+            members uuid[];
+            used uuid[];
+        BEGIN
+            members := ARRAY(
+                SELECT message.author_identity_id FROM ingest.messages message
+                 WHERE message.conversation_id = target
+                   AND message.author_identity_id IS NOT NULL
+                UNION
+                SELECT reaction.author_key::uuid FROM ingest.reactions reaction
+                  JOIN ingest.messages message ON message.id = reaction.message_id
+                 WHERE message.conversation_id = target AND reaction.author_key <> 'me'
+                UNION
+                SELECT identity_id FROM ingest.former_reactors WHERE conversation_id = target
+                UNION
+                SELECT identity.id FROM ingest.identities identity
+                  JOIN ingest.conversations chat ON chat.channel = identity.channel
+                   AND chat.external_id = identity.value
+                 WHERE chat.id = target AND chat.type = 'direct');
+            used := ARRAY(
+                SELECT author_identity_id FROM ingest.messages
+                 WHERE author_identity_id = ANY(members) AND conversation_id <> target
+                UNION
+                SELECT reaction.author_key::uuid FROM ingest.reactions reaction
+                  JOIN ingest.messages message ON message.id = reaction.message_id
+                 WHERE reaction.author_key = ANY(members::text[])
+                   AND message.conversation_id <> target
+                UNION
+                SELECT identity_id FROM ingest.former_reactors
+                 WHERE identity_id = ANY(members) AND conversation_id <> target
+                UNION
+                SELECT identity_id FROM crm.items
+                 WHERE identity_id = ANY(members) AND conversation_id IS DISTINCT FROM target
+                UNION
+                SELECT identity_id FROM knowledge.candidates
+                 WHERE identity_id = ANY(members) AND conversation_id IS DISTINCT FROM target
+                UNION
+                SELECT identity.id FROM ingest.identities identity
+                  JOIN ingest.conversations chat ON chat.channel = identity.channel
+                   AND chat.external_id = identity.value
+                 WHERE identity.id = ANY(members) AND chat.type = 'direct'
+                   AND chat.id <> target);
+            RETURN QUERY
+                SELECT contact.display_name FROM ingest.contacts contact
+                 WHERE contact.id IN (
+                     SELECT contact_id FROM ingest.identities WHERE id = ANY(members)
+                     EXCEPT
+                     SELECT contact_id FROM ingest.identities
+                      WHERE id <> ALL(members) OR id = ANY(used))
+                 ORDER BY contact.display_name, contact.id LIMIT size;
+        END;
+        $$
+    """)
+    op.execute("REVOKE ALL ON FUNCTION core.web_purge_people(uuid, integer) FROM PUBLIC")
 
 
 def downgrade() -> None:

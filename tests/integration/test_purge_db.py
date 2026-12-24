@@ -868,12 +868,12 @@ def test_purging_a_conversation_leaves_no_trace_of_it(world: World) -> None:
     assert world.rows("SELECT * FROM ingest.merge_log") == []
 
 
-def react(world: World, sender: str, target: UUID, group: str) -> None:
-    """React to one of Robin's messages in a group. The sender has written nothing."""
+def react(world: World, sender: str, name: str, author: str, target: UUID, group: str) -> None:
+    """React to one of the author's messages in a group. The sender has written nothing."""
     world.sent += 1
     reaction = {
         "emoji": "\U0001f44d",
-        "targetAuthorUuid": world.robin,
+        "targetAuthorUuid": author,
         "targetSentTimestamp": world.value(
             "SELECT sent_ts_ms FROM ingest.messages WHERE id = %s", target
         ),
@@ -882,7 +882,7 @@ def react(world: World, sender: str, target: UUID, group: str) -> None:
     assert world.ingest.ingest(
         {
             "sourceUuid": sender,
-            "sourceName": "Lee Reactor",
+            "sourceName": name,
             "dataMessage": {
                 "timestamp": world.sent,
                 "groupInfo": {"groupId": group, "type": "DELIVER"},
@@ -890,6 +890,12 @@ def react(world: World, sender: str, target: UUID, group: str) -> None:
             },
         }
     )
+
+
+def leaving(page: str) -> list[str]:
+    """The contacts that a confirmation page says will go with the conversation."""
+    listed = re.search(r"Contacts who appear only here, unless.*?</ul>", page, re.DOTALL)
+    return re.findall(r'<bdi class="name">(.*?)</bdi>', listed[0]) if listed else []
 
 
 @pytest.mark.parametrize("then", ["contact", "conversation"])
@@ -905,6 +911,9 @@ def test_a_group_purge_keeps_someone_only_the_owner_writes_to_directly(
     world.rows("INSERT INTO crm.contact_prefs VALUES (%s, true)", contact)
     if not enabled:
         assert world.ingest.disable(chat)
+    world.rows("UPDATE ingest.contacts SET display_name = 'Kim Contact' WHERE id = %s", contact)
+    assert leaving(world.page("conversation", world.team)) == []
+    assert leaving(world.page("conversation", chat)) == []
 
     assert world.purge("conversation", world.team) == 303
     world.finish()
@@ -917,45 +926,55 @@ def test_a_group_purge_keeps_someone_only_the_owner_writes_to_directly(
     ]
 
     # The chat is still Kim's, so either purge takes both.
+    assert leaving(world.page("conversation", chat)) == ["Kim Contact"]
     assert world.purge(then, contact if then == "contact" else chat) == 303
     world.finish()
-    world.traces = {kim, "Kim Example", *map(str, (identity, contact, chat, mine))}
+    world.traces = {kim, "Kim Example", "Kim Contact", *map(str, (identity, contact, chat, mine))}
     assert world.left() == []
 
 
-@pytest.mark.parametrize("lost", ["deleted", "expired"])
+@pytest.mark.parametrize("lost", ["deleted", "expired", "purged"])
 def test_someone_whose_reaction_was_lost_goes_with_the_conversation(
     world: World, lost: str
 ) -> None:
     """Lee reacted in the purged group only. Max also did in another, and stays until it goes."""
     lee, max_ = str(uuid4()), str(uuid4())
     second = world.ingest.enable("second", "group", "Second group")
-    here = world.say(world.robin, "Soon gone")
+    author = str(uuid4()) if lost == "purged" else world.robin
+    here = world.say(author, "Soon gone")
     here_at = world.sent
-    there = world.say(world.robin, "Soon gone too", group="second")
+    there = world.say(author, "Soon gone too", group="second")
     there_at = world.sent
     assert here and there
-    react(world, lee, here, "team")
-    react(world, max_, here, "team")
-    react(world, max_, there, "second")
+    react(world, lee, "Lee Reactor", author, here, "team")
+    react(world, max_, "Max Reactor", author, here, "team")
+    react(world, max_, "Max Reactor", author, there, "second")
+    assert "Lee Reactor" in leaving(world.page("conversation", world.team))
+    assert "Max Reactor" not in leaving(world.page("conversation", world.team))
     if lost == "deleted":
         world.say(world.robin, "", remoteDelete={"targetTimestamp": here_at})
         world.say(world.robin, "", group="second", remoteDelete={"targetTimestamp": there_at})
+    elif lost == "purged":
+        assert world.purge("contact", world.identity(author)[1]) == 303
+        world.finish()
     else:
         while world.value("SELECT ingest.expire_bodies(now() + interval '100 days', 90, 100)"):
             pass
     people = [str(entry) for person in (lee, max_) for entry in world.identity(person)]
     assert world.rows("SELECT 1 FROM ingest.reactions WHERE author_key = ANY(%s)", people) == []
 
+    assert "Lee Reactor" in leaving(world.page("conversation", world.team))
+    assert "Max Reactor" not in leaving(world.page("conversation", world.team))
     assert world.purge("conversation", world.team) == 303
     world.finish()
     world.traces = {lee, *people[:2]}
     assert world.left() == []
     assert [str(entry) for entry in world.identity(max_)] == people[2:]
 
+    assert leaving(world.page("conversation", second)) == ["Max Reactor"]
     assert world.purge("conversation", second) == 303
     world.finish()
-    world.traces |= {max_, "Lee Reactor", str(second), *people}
+    world.traces |= {max_, "Lee Reactor", "Max Reactor", str(second), *people}
     assert world.left() == []
     assert world.identity(world.robin) == (world.robin_identity, world.robin_contact)
 

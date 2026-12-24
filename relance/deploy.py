@@ -158,7 +158,8 @@ GRANTS = (
     # The owner confirms a purge through one function. The page shows only that one is running.
     "GRANT EXECUTE ON FUNCTION core.web_purge_scope(text, uuid), "
     "core.web_request_purge(text, uuid, text), "
-    "core.web_purge_contacts(integer, integer) TO relance_web",
+    "core.web_purge_contacts(integer, integer), "
+    "core.web_purge_people(uuid, integer) TO relance_web",
     "GRANT SELECT (id, kind, requested_at, cleared_at, failures) ON core.purges TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
