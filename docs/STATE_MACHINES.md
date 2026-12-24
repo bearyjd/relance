@@ -6,7 +6,7 @@ Transitions not listed here are rejected in code. Every transition writes an eve
 
 ```mermaid
 stateDiagram-v2
-  [*] --> open: extracted, confidence >= 0.4
+  [*] --> open: extracted, confidence >= 0.4, or a voice note (system)
   open --> snoozed: snooze (user)
   snoozed --> open: wake time reached (system)
   snoozed --> open: unsnooze (user)
@@ -29,6 +29,8 @@ stateDiagram-v2
   `maybe_done`, and the owner decides.
 - Pipeline events that keep the status: `merge_sources`, `refresh` (an edited source replaced the
   text), `maybe_done` and `maybe_withdrawn` (both set the `maybe_done` flag).
+- Your 👍 or ✅ on a message that an `ask` cites also sets the flag, as a `maybe_done` event by `system`.
+  It never changes the status, and removing the reaction does not clear the flag.
 - The owner confirms the flag with `done`, or clears it with `still_open`, a user event that keeps
   the status of an open or snoozed item. The same evidence does not set it again.
 - `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.

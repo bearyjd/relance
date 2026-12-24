@@ -177,10 +177,10 @@ GRANTS = (
     "GRANT SELECT, INSERT ON ingest.bridge_events TO relance_ingest",
     "GRANT SELECT, UPDATE (since, reads) ON ingest.bridge_cursor TO relance_ingest",
     # The worker writes queue state, system transitions and redactions. Without EXTRACTION_GRANTS
-    # it cannot create items or candidates, and it can never create notes. It reads message
-    # revisions to drop stale corrections. A body counts only as present or erased there: this
-    # role never needs to decrypt one. Candidate text is readable because expiry looks for text
-    # left to trim.
+    # it cannot create candidates, nor items except through the voice note rule below. It can never
+    # create notes. It reads message revisions to drop stale corrections. A body counts only as
+    # present or erased there: this role never needs to decrypt one. Candidate text is readable
+    # because expiry looks for text left to trim.
     "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge, relay TO relance_worker",
     # Its only write to messages: erase bodies that are old enough.
     "GRANT EXECUTE ON FUNCTION ingest.expire_bodies(timestamptz, integer, integer) "
@@ -199,6 +199,10 @@ GRANTS = (
     "GRANT SELECT ON crm.item_source_privacy, crm.item_sources, crm.correction_sources "
     "TO relance_worker",
     "GRANT INSERT ON crm.item_events TO relance_worker",
+    # The item rules without a model. The worker names messages, and the functions check consent
+    # and decide from what is stored.
+    "GRANT EXECUTE ON FUNCTION crm.raise_voice_note(uuid), "
+    "crm.flag_done_reactions(uuid, uuid[]) TO relance_worker",
     "GRANT SELECT (id, conversation_id, item_id, source_message_ids), DELETE "
     "ON crm.corrections TO relance_worker",
     "GRANT SELECT (id, conversation_id, status, subject, body, original_subject, original_body, "

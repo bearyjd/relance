@@ -127,7 +127,7 @@ def build_jobs(
 
     Purges and retention cover all stored data, so they run whichever consumers are on.
     """
-    queue, items, candidates = ExtractionQueue(url), ItemStore(url), CandidateStore(url)
+    queue, items, candidates = ExtractionQueue(url, crm=crm), ItemStore(url), CandidateStore(url)
 
     async def collect(_: datetime) -> int:
         return await collect_events(queue, ingest, limit=BATCH)
