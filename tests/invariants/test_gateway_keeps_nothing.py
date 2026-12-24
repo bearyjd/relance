@@ -18,7 +18,7 @@ import sys
 import threading
 import traceback
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager, closing, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -175,6 +175,11 @@ def notification(envelope: object, **changes: object) -> bytes:
     return line({"jsonrpc": "2.0", "method": "receive", "params": params, **changes})
 
 
+def around(answer: Reply, *after: bytes, before: Sequence[bytes] = ()) -> Reply:
+    """The answer with more frames in front of it and behind it."""
+    return lambda request_id: [*before, *answer(request_id), *after]
+
+
 SENT = {
     "timestamp": 1,
     "results": [{"type": "SUCCESS", "recipientAddress": {"uuid": str(OWNER)}}],
@@ -213,12 +218,15 @@ class Script:
     hang_up: bool = False  # Close the socket after the pushed frames.
     pause: float = 0  # Before the pushed frames.
     after: Callable[[], Awaitable[list[bytes]]] | None = None  # More frames, before hanging up.
+    greeting: list[bytes] = field(default_factory=list)  # Sent before any request.
 
 
 @asynccontextmanager
 async def daemon(path: Path, script: Script) -> AsyncIterator[None]:
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
+            for chunk in script.greeting:
+                writer.write(chunk)
             while request := await reader.readline():
                 frame = json.loads(request)
                 method = frame["method"]
@@ -253,6 +261,18 @@ async def serving(app: Any) -> AsyncIterator[httpx2.AsyncClient]:
     # The transport alone never runs the lifespan.
     async with app.router.lifespan_context(app), client_for(app) as client:
         yield client
+
+
+async def leave_one_waiting(client: httpx2.AsyncClient, adapter: SignalAdapter) -> None:
+    """The relay is away, so from here on a message for it waits in the gateway's memory."""
+    path = adapter._socket_path
+    adapter._socket_path = path.with_name("earlier.sock")
+    async with daemon(
+        adapter._socket_path, Script(pushed=[notification(TO_SELF[0])], hang_up=True)
+    ):
+        response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+        assert response.text == ""
+    adapter._socket_path = path
 
 
 def bearer(token: str) -> dict[str, str]:
@@ -348,11 +368,19 @@ DROPPED: list[object] = [
 ]
 
 
+# A message of which only the first part has arrived: it stays unread, whatever is awaited.
+ARRIVING = notification(FORWARDED[0])[:-5]
+
+
 def test_every_kind_of_message_passes_through_without_a_trace(tmp_path: Path, watch: Watch) -> None:
     async def run() -> None:
         path = tmp_path / "signal.sock"
         frames = [*FORWARDED, *DROPPED, *TO_SELF]
-        script = Script(pushed=[notification(frame) for frame in frames], hang_up=True)
+        script = Script(
+            answers={"listGroups": around(ANSWERS["listGroups"], ARRIVING)},
+            pushed=[notification(frame) for frame in frames],
+            hang_up=True,
+        )
         async with daemon(path, script):
             app = create_app(SignalAdapter(path, OWNER), TOKENS, verify_owner_on_startup=True)
             async with serving(app) as client:
@@ -442,9 +470,16 @@ BAD_FRAMES: dict[str, tuple[Script, str]] = {
 }
 
 
-@pytest.mark.parametrize("name", list(BAD_FRAMES))
+# Frames that are well formed enough to be held until the subscription is answered.
+HELD = ["other subscription", "unknown subscription", "params not an object"]
+HELD += [name for name, (_, said) in BAD_FRAMES.items() if said == RECEIVE]
+
+
+@pytest.mark.parametrize(
+    "name,early", [*((name, False) for name in BAD_FRAMES), *((name, True) for name in HELD)]
+)
 def test_a_bad_frame_ends_the_stream_without_a_trace(
-    name: str, tmp_path: Path, watch: Watch
+    name: str, early: bool, tmp_path: Path, watch: Watch
 ) -> None:
     script, said = BAD_FRAMES[name]
 
@@ -453,7 +488,11 @@ def test_a_bad_frame_ends_the_stream_without_a_trace(
         # A good message first, so that the stream is open and carrying text when it breaks, and
         # one behind the bad frame, which is still unread then.
         behind = [] if script.hang_up else [notification(FRAME)]
-        carrying = replace(script, pushed=[notification(FRAME), *script.pushed, *behind])
+        frames = [notification(FRAME), *script.pushed, *behind]
+        carrying = replace(script, pushed=frames)
+        if early:  # Then the one behind is held too, and part of another is unread.
+            opened = around(ANSWERS["subscribeReceive"], ARRIVING, before=frames)
+            carrying = answering("subscribeReceive", opened)
         async with daemon(path, carrying), asyncio.timeout(10):
             adapter = SignalAdapter(path, OWNER)
             with pytest.raises(SignalUnavailable) as error:
@@ -484,12 +523,12 @@ UNEXPECTED = "Unexpected notification from Signal"
 UNCONFIRMED = "Signal did not confirm one self delivery"
 OWNERS = {"aci": str(OWNER)}
 
-# Answers that fail a request: the operation that meets them and what the adapter says. Of two
-# messages, the second is still unread when the first one ends the request.
+# Answers that fail a request: the operation that meets them and what the adapter says. The test
+# adds the messages that surround the answer, so that every place that can hold one does.
 BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
     "message before the account": (
         "verify",
-        answering("listAccounts", raw(*[notification(FRAME)] * 2)),
+        answering("listAccounts", raw(notification(FRAME))),
         UNEXPECTED,
     ),
     "broken answer": ("verify", answering("listAccounts", raw(CANARY.encode() + b"\n")), BROKEN),
@@ -548,14 +587,41 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
         answering("subscribeReceive", reply(result=CANARY)),
         "Invalid Signal subscription",
     ),
-    "negative subscription after a message": (
+    "negative subscription": (
         "events",
-        answering(
-            "subscribeReceive",
-            lambda request_id: [notification(FRAME), *reply(result=-1)(request_id)],
-        ),
+        answering("subscribeReceive", reply(result=-1)),
         "Invalid Signal subscription",
     ),
+    "subscription answered with another id": (
+        "events",
+        answering("subscribeReceive", raw(line({"jsonrpc": "2.0", "id": 7, "result": 0}))),
+        "Invalid Signal response",
+    ),
+    "subscription answered without a numeric id": (
+        "events",
+        answering("subscribeReceive", raw(line({"jsonrpc": "2.0", "id": CANARY, "result": 0}))),
+        "Invalid Signal response",
+    ),
+    "subscription result and error": (
+        "events",
+        answering("subscribeReceive", reply(result=0, error=CANARY)),
+        "Invalid Signal response",
+    ),
+    "subscription answer with a method": (
+        "events",
+        answering("subscribeReceive", reply(result=0, method=CANARY)),
+        "Invalid Signal response",
+    ),
+    # The broken frames above, now instead of the answer.
+    **{
+        f"subscription answer {name}": (
+            "events",
+            Script(answers={"subscribeReceive": raw(*script.pushed)}, hang_up=script.hang_up),
+            said,
+        )
+        for name, (script, said) in BAD_FRAMES.items()
+        if said in (BROKEN, "Invalid Signal frame")
+    },
     "early message with an id": (
         "events",
         answering("subscribeReceive", raw(notification(FRAME, id=1))),
@@ -578,12 +644,22 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
     ),
     "contacts not a list": (
         "conversations",
-        answering("listContacts", reply(result=CANARY)),
+        Script(
+            answers={
+                "listContacts": reply(result=CANARY),
+                "listGroups": ANSWERS["listGroups"],  # Asked before either is looked at.
+            }
+        ),
         "Invalid Signal conversation listing",
+    ),
+    "message between the listings": (
+        "conversations",
+        answering("listContacts", around(ANSWERS["listContacts"], notification(FRAME))),
+        UNEXPECTED,
     ),
     "message during a listing": (
         "conversations",
-        answering("listContacts", raw(*[notification(FRAME)] * 2)),
+        answering("listContacts", raw(notification(FRAME))),
         UNEXPECTED,
     ),
     "send refused": ("send", answering("send", reply(error={"message": CANARY})), REJECTED),
@@ -618,19 +694,21 @@ BAD_ANSWERS: dict[str, tuple[str, Script, str]] = {
     ),
     "message during a send": (
         "send",
-        answering("send", raw(*[notification(FRAME)] * 2)),
+        answering("send", raw(notification(FRAME))),
         UNEXPECTED,
     ),
     "account never answered": ("verify", answering("listAccounts", raw()), UNANSWERED),
-    # The early message is held in memory when the request gives up.
-    "subscription never answered": (
-        "events",
-        answering("subscribeReceive", raw(notification(FRAME))),
-        UNANSWERED,
-    ),
+    "subscription never answered": ("events", answering("subscribeReceive", raw()), UNANSWERED),
     "listing never answered": ("conversations", answering("listGroups", raw()), UNANSWERED),
     "send never answered": ("send", answering("send", raw()), UNANSWERED),
 }
+
+
+def surrounded(script: Script, method: str) -> Script:
+    """Whole messages come first, where Signal may send them, and one is still arriving behind."""
+    before = [notification(FRAME)] if method.endswith("subscribeReceive") else []
+    answer = around(script.answers[method], ARRIVING, before=before)
+    return replace(script, answers={**script.answers, method: answer})
 
 
 @pytest.mark.parametrize("name", list(BAD_ANSWERS))
@@ -638,6 +716,7 @@ def test_a_bad_answer_fails_without_a_trace(
     name: str, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     operation, script, said = BAD_ANSWERS[name]
+    script = surrounded(script, list(script.answers)[-1])
     if said == UNANSWERED:
         monkeypatch.setattr(signal, "TIMEOUT", 0.5)
 
@@ -671,6 +750,8 @@ def test_a_bad_answer_fails_without_a_trace(
                     await states(client, watch)
                 return
             async with serving(app) as client:
+                watch.events.clear()
+                await leave_one_waiting(client, adapter)
                 if operation == "events":
                     response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
                     assert response.text == ""
@@ -686,14 +767,77 @@ def test_a_bad_answer_fails_without_a_trace(
                 await states(client, watch)
 
     watch.run(run())
-    logged = {"verify": ["signal_owner_unverified"], "events": ["signal_stream_ended"]}
-    assert watch.events == logged.get(operation, [])
+    ended = "signal_stream_ended"  # Once for the message that is left waiting.
+    logged = {"verify": ["signal_owner_unverified"], "events": [ended, ended]}
+    assert watch.events == logged.get(operation, [ended])
+
+
+CLOSING = {
+    name: script.answers["subscribeReceive"]
+    for name, (operation, script, _) in BAD_ANSWERS.items()
+    if operation == "events"
+}
+
+
+@pytest.mark.parametrize("name", [*CLOSING, "hang up"])
+def test_a_subscription_that_closes_badly_leaves_no_trace(
+    name: str, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad message ends the stream while others are held and Signal then fails to unsubscribe."""
+    monkeypatch.setattr(signal, "TIMEOUT", 0.5)
+    frames = [*BAD_FRAMES["other account"][0].pushed, notification(FRAME)]
+    opened = around(ANSWERS["subscribeReceive"], before=frames)
+    script = answering("subscribeReceive", opened)
+    if name == "hang up":  # Closing the connection fails too.
+        script = replace(script, pushed=[ARRIVING], hang_up=True)
+    else:
+        script.answers["unsubscribeReceive"] = CLOSING[name]
+        script = surrounded(script, "unsubscribeReceive")
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, script), asyncio.timeout(10):
+            adapter = SignalAdapter(path, OWNER)
+            with pytest.raises(SignalUnavailable) as error:
+                async for _ in adapter.events():
+                    pass
+            assert str(error.value) == RECEIVE
+            watch.raised(error.value)
+            async with serving(create_app(adapter, TOKENS)) as client:
+                response = await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
+                assert response.text == ""
+                await states(client, watch)
+
+    watch.run(run())
+
+
+def test_a_message_that_arrives_before_any_request_leaves_no_trace(
+    tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect = asyncio.open_unix_connection
+
+    async def busy(*arguments: Any, **options: Any) -> Any:
+        connected = await connect(*arguments, **options)
+        await asyncio.sleep(0.05)  # Other work goes first, so the message is already there.
+        return connected
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", busy)
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, Script(greeting=[notification(FRAME)] * 2)), asyncio.timeout(10):
+            with pytest.raises(SignalNotReached, match=UNEXPECTED) as error:
+                await SignalAdapter(path, OWNER).verify_owner()
+            watch.raised(error.value)
+
+    watch.run(run())
 
 
 def test_a_delivered_self_message_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
     async def run() -> None:
         path = tmp_path / "signal.sock"
-        async with daemon(path, Script()), asyncio.timeout(10):
+        script = answering("send", around(ANSWERS["send"], ARRIVING))
+        async with daemon(path, script), asyncio.timeout(10):
             app = create_app(SignalAdapter(path, OWNER), TOKENS, verify_owner_on_startup=True)
             async with serving(app) as client:
                 response = await client.post(
@@ -735,7 +879,8 @@ def test_a_refused_self_message_is_not_repeated(
 
 def test_a_sender_that_leaves_halfway_leaves_no_trace(tmp_path: Path, watch: Watch) -> None:
     async def run() -> None:
-        app = create_app(SignalAdapter(tmp_path / "absent", OWNER), TOKENS)
+        adapter = SignalAdapter(tmp_path / "absent", OWNER)
+        app = create_app(adapter, TOKENS)
         parts: list[Message] = [
             {"type": "http.request", "body": f'{{"text": "{CANARY}'.encode(), "more_body": True},
             {"type": "http.disconnect"},
@@ -749,6 +894,7 @@ def test_a_sender_that_leaves_halfway_leaves_no_trace(tmp_path: Path, watch: Wat
 
         scope = {**stream_scope("self", TOKENS.send), "method": "POST", "path": "/self-message"}
         async with serving(app) as client:
+            await leave_one_waiting(client, adapter)
             with pytest.raises(ClientDisconnect) as error:
                 await app(scope, receive, send)
             watch.raised(error.value)
@@ -798,7 +944,8 @@ def test_a_request_the_adapter_refuses_to_build_leaves_no_trace(
     # The app refuses such a text first, so only the adapter can be asked.
     async def run() -> None:
         path = tmp_path / "signal.sock"
-        async with daemon(path, Script()), asyncio.timeout(10):
+        script = answering("listAccounts", around(ANSWERS["listAccounts"], ARRIVING))
+        async with daemon(path, script), asyncio.timeout(10):
             with pytest.raises(ValueError) as error:
                 await SignalAdapter(path, OWNER).send_self(CANARY * MAX_TEXT)
             watch.raised(error.value)
@@ -899,12 +1046,16 @@ def test_a_reader_that_goes_away_leaves_no_trace(
     monkeypatch.setattr(signal, "TIMEOUT", 0.5)
 
     def early(request_id: int) -> list[bytes]:
-        frames = [TO_SELF[0], FRAME, FRAME]  # The self queue is not empty either.
+        # Two that are dropped, and one for the self queue, so that it is not empty either.
+        frames = [{}, DROPPED[-1], TO_SELF[0], FRAME, FRAME]
         return [notification(frame) for frame in frames] + ANSWERS["subscribeReceive"](request_id)
 
-    # One early message is still buffered at the end, and another arrives while unsubscribing.
+    # One early message is still buffered at the end, and others arrive while unsubscribing.
     script = Script(
-        answers={"subscribeReceive": early, "unsubscribeReceive": raw(notification(FRAME))}
+        answers={
+            "subscribeReceive": early,
+            "unsubscribeReceive": raw(notification(FRAME), ARRIVING),
+        }
     )
 
     async def run() -> None:
@@ -943,7 +1094,9 @@ def test_a_reader_that_hangs_up_between_messages_leaves_no_trace(
 
     async def run() -> None:
         path = tmp_path / "signal.sock"
-        async with daemon(path, Script(pushed=[notification(FRAME)])), asyncio.timeout(10):
+        # One for the self queue, the last whole one, and one that is still arriving.
+        frames = [notification(TO_SELF[0]), notification(FRAME), ARRIVING]
+        async with daemon(path, Script(pushed=frames)), asyncio.timeout(10):
             health = link_health.LinkHealth(60, TOPIC) if alerts else None
             app = create_app(SignalAdapter(path, OWNER), TOKENS, health)
             delivered = asyncio.Event()
@@ -1022,7 +1175,7 @@ def test_a_reader_that_leaves_before_the_stream_opens_leaves_no_trace(
 
     async def run() -> None:
         path = tmp_path / "signal.sock"
-        early = answering("subscribeReceive", raw(notification(FRAME)))
+        early = answering("subscribeReceive", raw(notification(FRAME), ARRIVING))
         async with daemon(path, early), asyncio.timeout(10):
             health = link_health.LinkHealth(60, TOPIC) if alerts else None
             app = create_app(SignalAdapter(path, OWNER), TOKENS, health)
@@ -1065,14 +1218,14 @@ def test_a_stream_that_simply_ends_leaves_no_trace(
     assert watch.pings == ([link_health.ALERT.encode()] if alerts else [])
 
 
+# An account without a number is allowed too.
+@pytest.mark.parametrize("account", [OWNERS, {**OWNERS, "number": OWNER_NUMBER}])
 def test_a_message_that_arrives_before_the_subscription_leaves_no_trace(
-    tmp_path: Path, watch: Watch
+    account: Json, tmp_path: Path, watch: Watch
 ) -> None:
     """It waits unread behind the account answer while each operation starts."""
 
-    def accounts(request_id: int) -> list[bytes]:
-        # An account without a number, which is allowed too.
-        return [*reply(result=[OWNERS])(request_id), notification(FRAME)]
+    accounts = around(reply(result=[account]), notification(FRAME))
 
     async def run() -> None:
         path = tmp_path / "signal.sock"
@@ -1138,6 +1291,7 @@ def test_held_self_messages_stay_in_memory_whatever_comes_next(
                     await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
                 await use(200)
             await use(503)  # Now Signal is gone.
+            await client.get("/events/ingest", headers=bearer(TOKENS.ingest))
             waiting = asyncio.create_task(
                 client.get("/events/self", headers=bearer(TOKENS.self_stream))
             )
