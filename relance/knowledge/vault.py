@@ -7,7 +7,7 @@ import os
 import re
 import stat
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,6 +27,10 @@ from relance.worker import BATCH, Job, Worker, enabled, job_app
 logger = logging.getLogger(__name__)
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 PARTIAL = re.compile(r"\.[0-9a-f-]{36}\.tmp")
+ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+# A name that write_note gives. The owner's own files may hold an ID in some other form.
+WRITTEN = re.compile(rf"[a-z0-9]+(?:-[a-z0-9]+)*?-({ID})\.md")
+MARKER = re.compile(rf"^relance_id:[ \t]*[\"']?({ID})[\"']?[ \t]*\r?$".encode(), re.MULTILINE)
 # Only this much of a file is searched for the ID that marks it as a note.
 MARKER_BYTES = 1 << 20
 # Entities, not backslashes: some plugins match the raw text of a file, where `\<%` is still `<%`.
@@ -124,21 +128,20 @@ def write_note(vault: int, note: Note) -> None:
         os.close(folder)
 
 
-def _holds(folder: int, name: str, marker: re.Pattern[bytes]) -> bool:
+def _marked(folder: int, name: str) -> set[str]:
+    """The IDs on the marker lines of a file."""
     if not stat.S_ISREG(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
-        return False
+        return set()
     file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     with os.fdopen(file, "rb") as content:
-        return marker.search(content.read(MARKER_BYTES)) is not None
+        return {found.decode() for found in MARKER.findall(content.read(MARKER_BYTES))}
 
 
-def remove_note(vault: int, note: UUID) -> None:
-    """Remove every copy of a note, found by its ID in the name or, once renamed, in the text."""
-    marker = re.compile(rf"^relance_id:[ \t]*[\"']?{note}[\"']?[ \t]*\r?$".encode(), re.MULTILINE)
+def _remove(vault: int, unwanted: Callable[[int, str], bool]) -> None:
     problems: list[OSError] = []
     for folder, name in _files(vault, problems):
         try:
-            if str(note) in name or _holds(folder, name, marker):
+            if unwanted(folder, name):
                 os.unlink(name, dir_fd=folder)
                 os.fsync(folder)
         except OSError as error:
@@ -147,6 +150,23 @@ def remove_note(vault: int, note: UUID) -> None:
     # place already searched. Report it, so that the whole search runs again.
     if problems:
         raise problems[0]
+
+
+def remove_note(vault: int, note: UUID) -> None:
+    """Remove every copy of a note, found by its ID in the name or, once renamed, in the text."""
+    key = str(note)
+    _remove(vault, lambda folder, name: key in name or key in _marked(folder, name))
+
+
+def remove_unknown(vault: int, known: set[UUID]) -> None:
+    """Remove every note that is not one of these, such as one written after a restored backup."""
+    keys = set(map(str, known))
+
+    def unknown(folder: int, name: str) -> bool:
+        written = WRITTEN.fullmatch(name)
+        return (written is not None and written[1] not in keys) or not _marked(folder, name) <= keys
+
+    _remove(vault, unknown)
 
 
 class VaultSink:
@@ -181,6 +201,9 @@ class VaultSink:
             try:
                 if row["op"] == "retract":
                     remove_note(vault, row["note"])
+                elif row["op"] == "sweep":
+                    known = cursor.execute("SELECT knowledge.vault_known_notes() AS note")
+                    remove_unknown(vault, {entry["note"] for entry in known.fetchall()})
                 else:
                     write_note(vault, Note(row["note"], row["person"], row["subject"], row["body"]))
             except Exception as error:

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Back up the running stack, restore it into a second, empty project, and check that the copy
-# answers, opens a message body, and stays isolated until it is released.
+# answers, opens a message body, and stays isolated until it is released. The vault then removes a
+# note file that the restored database does not know.
 set -euo pipefail
 read -r -a engine <<<"${COMPOSE:-docker compose}"
 files=(-f compose.yaml -f compose.backup.yaml)
@@ -68,5 +69,27 @@ relay() {
     </dev/null
 }
 if relay 2>/dev/null; then fail "the relay accepted an isolated copy"; fi
+"${copy[@]}" run --rm -T --no-deps vault python - <<'PY'
+from pathlib import Path
+
+folder = Path("/run/relance/vault/people")
+folder.mkdir(exist_ok=True)
+key = "00000000-0000-4000-8000-0000000000bb"
+(folder / f"late-note-{key}.md").write_text(f"---\nrelance_id: {key}\n---\n")
+(folder / "My own page.md").write_text("Not a note")
+PY
 "${copy[@]}" run --rm -T recovery release --deletions-reapplied </dev/null
 relay
+"${copy[@]}" up -d --no-deps vault
+"${copy[@]}" exec -T vault python - <<'PY'
+import time
+from pathlib import Path
+
+folder = Path("/run/relance/vault/people")
+for _ in range(60):
+    if [path.name for path in folder.iterdir()] == ["My own page.md"]:
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("The vault kept a note that the restored database does not know")
+PY

@@ -7,7 +7,7 @@ import re
 import secrets
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -131,6 +131,7 @@ def bind(url: str, binding: dict[str, str]) -> None:
             "INSERT INTO core.settings (key, value) VALUES ('compose_deployment', %s)",
             (json.dumps(binding),),
         )
+        connection.execute(backup.IDENTIFY)
         connection.execute(
             "CREATE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"
@@ -164,14 +165,22 @@ def test_a_restore_brings_back_every_row_and_body(setup: Setup) -> None:
     after = contents(copy)  # Opens every encrypted column with the field key.
     assert before.pop("core.web_sessions") and after.pop("core.web_sessions")
     assert before.pop("relay.drafts") and after.pop("relay.drafts") == []
-    # The two deliberate changes: the copy is marked, and takes in no conversation.
+    # The deliberate changes: the copy is marked, takes in no conversation, and sweeps the vault.
     assert before.pop("core.settings") != after.pop("core.settings")
     old, new = before.pop("ingest.conversations"), after.pop("ingest.conversations")
     assert len(old) == len(new) and any('"enabled": true' in row for row in old)
     assert all('"enabled": false' in row for row in new)
+    name = "knowledge.sink_deliveries"
+    (sweep,) = [row for row in after[name] if row not in before[name]]
+    assert '"op": "sweep"' in sweep
+    after[name].remove(sweep)
     assert after == before
 
-    assert copy.rows("SELECT value FROM core.settings") == [({**setup.binding, "isolated": True},)]
+    setting = "SELECT value FROM core.settings WHERE key = %s"
+    assert copy.value(setting, "compose_deployment") == {**setup.binding, "isolated": True}
+    # The same database for rotation. The next start does not rename it.
+    copy.rows(backup.IDENTIFY)
+    assert copy.value(setting, "database_id") == world.value(setting, "database_id")
     body = "SELECT id, body_enc, key_version FROM ingest.messages WHERE id = %s"
     key, blob, version = copy.rows(body, copy.shared)[0]
     assert copy.protector.reveal("message", key, blob, key_version=version) == (
@@ -275,6 +284,53 @@ def test_a_restored_copy_stays_isolated_until_deletions_are_repeated(setup: Setu
     assert copy.left() == []
     with pytest.raises(BackupError, match="not an isolated restore"):
         backup.release(setup.target)
+
+
+def test_a_repeated_purge_reaches_notes_written_after_the_backup(setup: Setup) -> None:
+    world = setup.world
+    world.deliver()
+    (kept,) = world.root.rglob(f"*{world.kept_note}*")
+    kept = kept.rename(world.root / "Renamed by the owner.md")
+    mine = world.root / "My own page.md"
+    mine.write_text("Not a note")
+    data = setup.back_up().read_bytes()
+    late = f"Late {CANARY}"
+    added = "SELECT knowledge.web_add_contact_note(%s, %s, %s, %s)"
+    assert world.value(added, world.dana_contact, world.team, late, late) is True
+    world.deliver()
+    assert any(late in path.read_text() for path in world.root.rglob("late-*.md"))
+
+    # The database is lost, and the vault volume is kept.
+    setup.restore(data)
+    copy = setup.restored()
+    assert copy.purge("contact", copy.dana_contact) == 303
+    copy.collect()
+    backup.release(setup.target)
+    # The worker does not report the purge as done before the vault has run.
+    copy.collect()
+    assert copy.value("SELECT count(*) FROM core.purges") == 1
+    copy.finish()
+    assert copy.left() == []
+    assert kept.exists() and mine.exists()
+
+
+def test_an_empty_database_never_rotates_away_the_backups_of_a_lost_one(setup: Setup) -> None:
+    lost = setup.back_up()
+    upgraded = create_engine(make_url(setup.target).set(drivername="postgresql+psycopg"))
+    with upgraded.begin() as connection:
+        upgrade(connection)
+    upgraded.dispose()
+    # Started before the restore: the field key's volume was still there, so the binding is equal.
+    bind(setup.target, setup.binding)
+    for days in (15, 30):
+        name, removed = backup.create(
+            setup.target,
+            setup.folder,
+            str(setup.identity.to_public()),
+            NOW + timedelta(days=days),
+        )
+    assert removed == 1  # Its own first one.
+    assert set(setup.folder.iterdir()) == {lost, setup.folder / name}
 
 
 def bind_view(url: str) -> None:

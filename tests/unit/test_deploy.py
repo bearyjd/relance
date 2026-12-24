@@ -8,6 +8,7 @@ from argon2 import PasswordHasher
 from sqlalchemy.engine import Connection
 
 from relance import deploy
+from relance.db import backup
 from relance.db.limits import LIMITS
 
 
@@ -93,6 +94,8 @@ def test_provision_reuses_only_the_bound_key(
     deploy.provision("unused")
     key_path = deploy.secret("field")
     assert len(key_path.read_bytes()) == 32
+    # Keeps the backups of this database apart from those of another one with the same key.
+    connection.exec_driver_sql.assert_any_call(backup.IDENTIFY)
 
     key_path.unlink()
     result.scalar.return_value = "core.settings"

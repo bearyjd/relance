@@ -349,7 +349,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0028:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0029:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -403,9 +403,13 @@ vault's files or signal-cli's state.
    ```
 
 Never use `up` with this overlay. After each successful backup, the ones that are more than 14 days old are
-deleted, but never the newest one that is still intact. Other files in the directory, and backups
-made with another field key, are left alone: delete those yourself. If you stop making backups, the old ones stay
-too. A copy you make elsewhere is yours to delete.
+deleted, but never the newest one that is still intact. Other files in the directory, and backups of
+another database, are left alone: delete those yourself. A new, empty database counts as another one, even with
+the same field key. A restored database counts as the one it was restored from. If you stop making backups, the old
+ones stay too.
+
+The directory is closed to your own user. To copy a backup off this machine, which you then delete
+yourself, run `podman unshare cp "$RELANCE_BACKUP_DIR/FILE" "$COPY_DIR/"`.
 
 Relance cannot tell whether you still have the private key that belongs to the public one. Try a
 restore, as below, in a second project after you set this up and after every key change.
@@ -415,16 +419,24 @@ restore, as below, in a second project after you set this up and after every key
 A restore needs the backup, both key files, the `.env` settings, and a version of Relance at least as new as
 the one that made the backup. It only fills an empty database. If anything is wrong, it changes nothing.
 
-1. Prepare an empty database. On a new machine, build the images, start the database and give it the field key:
+1. Prepare an empty database. On a new machine, set `RELANCE_BACKUP_DIR` as in the setup above, copy the
+   backup in and hand it to the container user, who cannot read it otherwise. Then build the images, start the
+   database and give it the field key:
 
    ```sh
+   mkdir -p "$RELANCE_BACKUP_DIR" && cp FILE "$RELANCE_BACKUP_DIR/" &&
+     podman unshare chown -R 10001:10001 "$RELANCE_BACKUP_DIR" &&
+     podman unshare chmod 700 "$RELANCE_BACKUP_DIR"
    relance build && relance up -d postgres
    relance run --rm -T --no-deps migrate python -m relance.deploy field-key < "$KEY_DIR/field.key"
    ```
 
    To replace a damaged database on the same machine, run `relance down`, then
    `podman volume rm relance-live_pgdata`, which deletes it for good, then `relance up -d postgres`. The field
-   key is still there.
+   key is still there, and so is the vault volume. Notes written after the backup are only in that volume, and
+   step 5 removes them: [copy out](#knowledge-vault) any you want to keep first, while the old stack still runs.
+   If you cannot start it, use `podman volume export relance-live_vault > "$COPY_DIR/vault.tar"`. Do not put
+   these copies back into the vault, and delete them when a person in them is purged.
 2. Restore the file. `podman unshare ls "$RELANCE_BACKUP_DIR"` lists the names, which hold the UTC time
    of each backup. The age identity is read from standard input and not stored:
 
@@ -455,6 +467,8 @@ the one that made the backup. It only fills an empty database. If anything is wr
    ```
 
    Relance takes your word for the deletions. It only refuses while a purge is still running.
+   The vault then removes every note file that the restored database does not know, whether you renamed it or
+   not. Settings shows "Waiting for the vault" for each repeated purge until that is done.
 
 Notes come back in the database. Their files do not: a lost vault volume is not filled again. The web
 page shows the notes. On a new machine, [link signal-cli again](#2-link-the-device).

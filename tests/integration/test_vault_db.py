@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import psycopg
@@ -19,6 +20,7 @@ import pytest
 from psycopg import sql
 from sqlalchemy.engine import make_url
 
+from relance.db.backup import SWEEP
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
@@ -414,6 +416,30 @@ def test_a_stalled_write_cannot_hold_an_erasure_for_long(stack: Stack) -> None:
             connection.execute("SELECT * FROM knowledge.claim_vault_delivery(now(), false)")
 
 
+def test_a_sweep_keeps_the_files_of_live_notes_only(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scope = stack.scope()
+    live, erased = stack.note(scope, "Live"), stack.note(scope, "Erased")
+    assert stack.deliver() == 2
+    stack.erase_last()
+    stack.collect()
+    # Files whose rows are gone or erased, as after a restore. Consent turned off changes nothing.
+    stack.rows("UPDATE knowledge.sink_deliveries SET status = 'done' RETURNING 1")
+    (stack.root / "Renamed.md").write_text(f"relance_id: {uuid4()}\n")
+    stack.rows("UPDATE ingest.conversations SET enabled = false RETURNING 1")
+    with psycopg.connect(stack.admin) as connection:
+        connection.execute(SWEEP)
+    with monkeypatch.context() as local:
+        local.setattr(module, "remove_unknown", MagicMock(side_effect=PermissionError))
+        assert stack.deliver(writes=False) == 1
+    assert stack.deliveries()[-1] == ("sweep", "pending", 1, "PermissionError")
+    assert stack.deliver(after=6, writes=False) == 1
+    assert stack.deliveries()[-1] == ("sweep", "done", 2, None)
+    assert stack.files() == [f"topics/live-{live}.md"]
+    assert erased != live
+
+
 @pytest.mark.parametrize(
     "statement",
     [
@@ -423,6 +449,7 @@ def test_a_stalled_write_cannot_hold_an_erasure_for_long(stack: Stack) -> None:
         "UPDATE knowledge.sink_deliveries SET status = 'done'",
         "INSERT INTO knowledge.sink_deliveries (sink) VALUES ('vault')",
         "SELECT knowledge.vault_note_allowed(gen_random_uuid())",
+        "SELECT id FROM knowledge.notes",
         "SELECT * FROM knowledge.decide_candidate(NULL, 1, 'approve', 1, NULL, NULL)",
         "SELECT 1 FROM ingest.conversations",
         "SELECT 1 FROM ingest.messages",

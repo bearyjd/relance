@@ -60,7 +60,7 @@ def test_rotation_never_touches_other_files(tmp_path: Path) -> None:
     kept = {tmp_path / name for name in names}
     for path in kept:
         path.write_bytes(b"x")
-    # Another deployment's backup, a link and a directory, all with expired names.
+    # Another database's backup, a link and a directory, all with expired names.
     kept.add(add(tmp_path, 31, tag="ffffffff"))
     link, folder = add(tmp_path, 32), add(tmp_path, 33)
     link.unlink()
@@ -100,10 +100,14 @@ def test_rotation_removes_what_a_killed_run_left(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- making one
 
 
-def fake_database(monkeypatch: pytest.MonkeyPatch, pieces: list[bytes], tag: object = TAG) -> Mock:
+def fake_database(
+    monkeypatch: pytest.MonkeyPatch, pieces: list[bytes], *, named: bool = True
+) -> Mock:
     connect = MagicMock()
     connection = connect.return_value.__enter__.return_value
-    connection.execute.return_value.fetchone.return_value = (tag and f"{tag}{'0' * 56}",)
+    connection.execute.return_value.fetchone.return_value = (
+        (f"{TAG}-0000-4000-8000-000000000000",) if named else None
+    )
     monkeypatch.setattr(psycopg, "connect", connect)
     monkeypatch.setattr(backup, "dump", lambda _: (piece for piece in pieces))
     return connect
@@ -150,17 +154,17 @@ def test_a_backup_that_fails_leaves_the_others(
     assert list(tmp_path.iterdir()) == [expired]
 
 
-def test_a_backup_needs_a_public_key_and_a_bound_database(
+def test_a_backup_needs_a_public_key_and_a_named_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     identity = x25519.Identity.generate()
-    connect = fake_database(monkeypatch, [], tag=None)
+    connect = fake_database(monkeypatch, [], named=False)
     for wrong in ("", "age1", str(identity)):
         with pytest.raises(BackupError, match="public key") as caught:
             backup.create("unused", tmp_path, wrong, NOW)
         assert str(identity) not in str(caught.value)
     connect.assert_not_called()
-    with pytest.raises(BackupError, match="not bound"):
+    with pytest.raises(BackupError, match="no ID yet"):
         backup.create("unused", tmp_path, str(identity.to_public()), NOW)
     assert list(tmp_path.iterdir()) == []
 

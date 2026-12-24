@@ -70,6 +70,7 @@ stateDiagram-v2
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
 - The vault service rechecks consent and sources before each `upsert` and holds it as pending while
   either check fails. A `retract` always runs and wins over an `upsert` of the same note.
+  A restore queues a `sweep`, which belongs to no note: it removes the files of notes the restored database does not know.
 - Retention ageing out a body does **not** retract: the sender did not ask for that. The candidate can
   still be decided, a rejection still blocks matching text, and the note stays. If the sender deletes
   the message later, the candidate and note are retracted as usual.

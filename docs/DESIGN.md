@@ -421,14 +421,20 @@ neither seeded with a canary nor excused by name fails it, and so does a canary 
   a body or an earlier backup. The field key is never in the file, which holds only the digest that binds the
   database to it. The age identity reaches `recovery` on standard input and is not stored.
 - **Rotation.** A file gets its final name once it is complete and synced. The name holds the time, the start of
-  the field key's digest and the start of the file's own digest. After a successful backup, files of the same field key
+  the database's ID and the start of the file's own digest. After a successful backup, files of the same database
   that are older than 14 days go, but only if they are also older than the newest one that still matches its digest.
+  The ID is random and made when the database is first provisioned. The field key would not do: its volume outlives a
+  lost database, and the empty one started after it would rotate away the only useful backups. A restore keeps the ID.
 - **Restore.** Everything happens in one transaction under the migration lock, so a wrong key, a damaged file or a
   database in use changes nothing. An older backup is then upgraded.
 - **Isolation.** Deletions made after the backup are not known to it. A restored database therefore carries
   a mark in its deployment binding, and every conversation is disabled. Ingest, the relay, the vault and
   backups refuse the mark at start; web and the worker accept it, so that the owner can repeat purges.
   Only `recovery release --deletions-reapplied` removes it.
+- **Vault.** The vault volume can be newer than the restored database, which then has no row that a purge could
+  use to find those files. The restore therefore queues a `sweep` delivery: the vault removes every note file
+  whose ID is not one of the database's live notes. Like a removal without a note, it holds every purge open until
+  it has succeeded.
 
 ## LLM providers and redaction
 
@@ -535,7 +541,7 @@ setting, and without it the worker has no right to store a draft.
 The vault is the only sink; the owner decided against a webhook. The `vault` service runs one job,
 `deliver_vault`, every 5 seconds on the worker's job runner. It is a separate process because it is
 the only one that mounts the vault volume, and its database role can read a note only through
-`knowledge.claim_vault_delivery`.
+`knowledge.claim_vault_delivery`, and the IDs of live notes through `knowledge.vault_known_notes`.
 
 - **Files.** One Markdown file per note: `people/` for notes on a contact and `person_fact`
   candidates, `topics/` for the rest. The name is an ASCII slug of the title plus the note's ID, and
@@ -554,6 +560,7 @@ the only one that mounts the vault volume, and its database role can read a note
   its name or its `relance_id` line in the first 1 MiB. That covers files you renamed, moved or
   edited. A copy stripped of both cannot be found. The search runs again if a file could not be read
   or was moved meanwhile. A removal always wins over a write of the same note, and runs even when
-  `RELANCE_KNOWLEDGE_ENABLED` is `false`.
+  `RELANCE_KNOWLEDGE_ENABLED` is `false`. A `sweep`, queued only by a [restore](#backups), does the same for
+  every note that the database does not know. By name it takes only files called exactly as Relance calls them.
 - **Retries.** A failed delivery waits 5 seconds, doubling up to an hour, and is never abandoned.
   Only the error class is recorded. `/healthz` is `degraded` while any delivery is being retried.

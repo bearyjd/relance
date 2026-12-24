@@ -235,7 +235,8 @@ GRANTS = (
     "GRANT SELECT ON core.compose_deployment TO relance_vault",
     "GRANT SELECT (sink, status, attempts) ON knowledge.sink_deliveries TO relance_vault",
     "GRANT EXECUTE ON FUNCTION knowledge.claim_vault_delivery(timestamptz, boolean), "
-    "knowledge.finish_vault_delivery(bigint, timestamptz, text) TO relance_vault",
+    "knowledge.finish_vault_delivery(bigint, timestamptz, text), "
+    "knowledge.vault_known_notes() TO relance_vault",
     # A backup reads every table, later ones too, except the sign-ins and unsent drafts, and can
     # change nothing. Bodies stay encrypted: this role's service holds no field key.
     "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge, relay TO relance_backup",
@@ -368,6 +369,7 @@ def provision(url: str) -> None:
             ),
             {"value": json.dumps(binding)},
         )
+        connection.exec_driver_sql(backup.IDENTIFY)
         connection.exec_driver_sql(
             "CREATE OR REPLACE VIEW core.compose_deployment AS "
             "SELECT value FROM core.settings WHERE key = 'compose_deployment'"

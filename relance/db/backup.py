@@ -30,8 +30,19 @@ from relance.db.migrate import LOCK, migrate, upgrade
 KEEP = timedelta(days=14)
 FORMAT = 1
 STAMP = "%Y%m%dT%H%M%SZ"
-# The time, the start of the field key's digest, and the start of the file's own digest. The
-# middle part keeps a new deployment from rotating away the backups of an older one.
+# Gives a new database its own ID. The field key cannot tell databases apart: its volume outlives
+# a lost database, and the empty one that follows must not rotate away the backups of the first.
+# The ID is in every backup, so a restored database goes on rotating the ones it came from.
+IDENTIFY = (
+    "INSERT INTO core.settings (key, value) "
+    "VALUES ('database_id', to_jsonb(gen_random_uuid())) ON CONFLICT (key) DO NOTHING"
+)
+# Asks the vault to remove the notes this database does not know. It belongs to no note.
+SWEEP = (
+    "INSERT INTO knowledge.sink_deliveries (note_id, sink, op) "
+    "VALUES ('00000000-0000-0000-0000-000000000000', 'vault', 'sweep')"
+)
+# The time, the start of the database's ID, and the start of the file's own digest.
 NAME = re.compile(r"relance-(\d{8}T\d{6}Z)-([0-9a-f]{8})(?:-([0-9a-f]{16})\.age|\.partial)")
 # Sign-ins must not come back. Unlogged tables, which hold unsent drafts, are left out as well.
 LEFT_OUT = ["core.web_sessions", "public.alembic_version"]
@@ -237,10 +248,10 @@ def create(url: str, directory: Path, recipient: str, now: datetime) -> tuple[st
             for name, value in PLAIN.items():
                 connection.execute("SELECT set_config(%s, %s, false)", (name, value))
             row = connection.execute(
-                "SELECT value ->> 'field_key_sha256' FROM core.compose_deployment"
+                "SELECT (value #>> '{}')::uuid::text FROM core.settings WHERE key = 'database_id'"
             ).fetchone()
-            if row is None or row[0] is None:
-                raise BackupError("The database is not bound to a field key")
+            if row is None:
+                raise BackupError("The database has no ID yet. Start this version of Relance once")
             tag = row[0][:8]
             base = f"relance-{now.astimezone(UTC).strftime(STAMP)}-{tag}"
             partial = directory / f"{base}.partial"
@@ -268,7 +279,7 @@ def create(url: str, directory: Path, recipient: str, now: datetime) -> tuple[st
 
 
 def rotate(directory: Path, tag: str, now: datetime) -> int:
-    """Remove this deployment's backups older than KEEP, once a newer intact one exists.
+    """Remove this database's backups older than KEEP, once a newer intact one exists.
 
     Only regular files whose whole name fits are looked at. Age comes from the name, because a
     copied file gets a new modification time.
@@ -362,8 +373,12 @@ def restore(
             "UPDATE ingest.conversations SET enabled = false, disabled_at = now() WHERE enabled"
         )
 
+    def after(connection: Connection) -> None:
+        # The vault volume may be newer than the backup. No purge ends before the sweep has.
+        connection.exec_driver_sql(SWEEP)
+
     try:
-        migrate(url, before=before)
+        migrate(url, before=before, after=after)
     except (SQLAlchemyError, psycopg.Error):
         raise BackupError("The restore failed. The database was not changed") from None
 
