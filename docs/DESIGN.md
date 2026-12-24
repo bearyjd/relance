@@ -384,7 +384,10 @@ take too long are replaced by a note, so a large history never blocks the purge.
   own messages, unless someone else wrote there too. In groups only its messages and reactions go. A
   WhatsApp chat is its one-to-one conversation if it wrote or reacted there: a bridged room's ID names
   nobody, so one in which only you wrote is not linked to anyone, and the page says so.
-- **A conversation** goes whole, with the people who appear nowhere else.
+- **A conversation** goes whole, with the people who appear nowhere else. Someone you have a one-to-one
+  Signal chat with appears there, even if only you wrote in it. When a message loses its reactions to a
+  delete or to retention, `ingest.former_reactors` keeps the IDs of the conversation and of each person who
+  had reacted, so that they still count as people of that conversation. Both IDs go with either of the two.
 - **Derived rows** go with any message that was used to make them, even as context: items, candidates,
   their notes, events and corrections. This is the rule remote erasure follows. Other people's replies
   stay and lose the reference to the message they quoted; `quote_lost` still says that they quoted one.
