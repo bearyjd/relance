@@ -357,15 +357,22 @@ database. There is no release yet, so you upgrade from `main`.
 
    If it stops because `relance-live_notes` already exists and the new version has run with it, do not
    copy the old files in. Save them with `podman volume export relance-live_vault > "$COPY_DIR/vault.tar"`,
-   add any note you still want again on its contact's page, run `podman volume rm relance-live_vault`,
-   then `relance up -d --build`, and delete the saved file.
+   add any note you still want again on its contact's page, run
+   `podman volume exists relance-live_vault && podman volume rm relance-live_vault`, then
+   `relance up -d --build`, and delete the saved file.
 
 4. Check the worker as shown under [Background worker](#background-worker), then sign in.
 5. If you use the labelling page, run the whole block in [step 7](#7-label-your-evaluation-set) again.
    The `up` above leaves the page off, and the overlay now needs `data` opened to the container user.
 
 Never add `-v` to `down` on the live stack: it deletes the database and the key. To delete everything on
-purpose, run `relance down -v`.
+purpose, run the block below. Its second line is for a stack that may still have the old `vault` volume,
+with its note files. Keep the `exists` test, for the reason in [step 0](#0-try-it-with-fictional-data).
+
+```sh
+relance down -v
+podman volume exists relance-live_vault && podman volume rm relance-live_vault
+```
 
 If the upgrade fails, the database keeps its earlier version, and the services do not start. Keep it
 and wait for a fix, or [restore a backup](#restore-a-backup) with the version you had. The unencrypted

@@ -315,6 +315,23 @@ def problems(document: Document, layers: tuple[str, ...] = (), folder: Path = RO
     return found
 
 
+@pytest.mark.parametrize(
+    ("removal", "project"),
+    [("podman compose down -v", "relance"), ("relance down -v", "relance-live")],
+)
+def test_a_documented_full_removal_also_removes_the_old_notes_volume(
+    removal: str, project: str
+) -> None:
+    # A stack upgraded without moving its notes keeps the unlabelled `vault` volume, and
+    # `down -v` leaves it. Unguarded, `volume rm` of an absent name can remove `vault-db`.
+    text = (ROOT / "docs" / "HUMAN_STEPS.md").read_text()
+    _, found, after = text.partition(f"\n{removal}\n")
+    assert found
+    section = "\n" + after.split("\n## ")[0]
+    guarded = f"podman volume exists {project}_vault && podman volume rm {project}_vault"
+    assert f"\n{guarded}\n" in section
+
+
 def test_the_search_finds_every_compose_file() -> None:
     top = {path.name for path in ROOT.glob("*compose*.y*ml")}
     assert {BASE, *OVERLAYS} <= top <= set(compose_files())
