@@ -23,9 +23,10 @@ SIGNAL = "compose.signal.yaml"
 BRIDGE = "compose.bridge.yaml"
 EXTRACTION = "compose.extraction.yaml"
 LABELLING = "compose.labelling.yaml"
+BACKUP = "compose.backup.yaml"
 # The names a build may read when it names no file: Docker takes Dockerfile, Podman either.
 BUILD_FILES = ("Containerfile", "containerfile", "Dockerfile", "dockerfile")
-OVERLAYS = (BRIDGE, EXTRACTION, LABELLING, SIGNAL)
+OVERLAYS = (BACKUP, BRIDGE, EXTRACTION, LABELLING, SIGNAL)
 NOT_SEARCHED = {".git", ".venv", "data", "node_modules"}
 Document = dict[str, Any]
 
@@ -50,6 +51,7 @@ ADDED_CAPABILITIES = {
     "initialize": frozenset({"CHOWN", "DAC_OVERRIDE", "FOWNER"}),
     "migrate": frozenset({"CHOWN", "DAC_OVERRIDE", "FOWNER"}),
 }
+BACKUP_DIR = "${RELANCE_BACKUP_DIR:?provide the backup directory}"
 INITIALIZE_WRITES = "first-start setup writes this secret, or hands the directory over"
 # A mount is (service, source, target), so that an exception allows that source and no other. The
 # first of each value is the overlay the exception belongs to: it does not hold without that file.
@@ -62,12 +64,13 @@ WRITABLE_MOUNTS = {
         LABELLING,
         "the eval set the owner labels; the parent is mounted so a linked data/eval stays a link",
     ),
+    ("backup", BACKUP_DIR, "/run/relance/backups"): (BACKUP, "the encrypted backups"),
     ("initialize", "signal-socket", "/run/relance/socket"): (BASE, INITIALIZE_WRITES),
     **{
         ("initialize", name, f"/run/relance/{name}"): (BASE, INITIALIZE_WRITES)
         for name in (
             "gateway-ingest gateway-self gateway-send gateway-discovery ingest-read web-password "
-            "web-db ingest-db worker-db relay-db vault-db vault"
+            "web-db ingest-db worker-db relay-db vault-db backup-db vault"
         ).split()
     },
 }
@@ -83,6 +86,11 @@ HOST_PATHS = {
         "/run/relance/matrix-token",
     ): (BRIDGE, "the owner's access token"),
     ("web", "./data", "/app/data"): (LABELLING, "the eval set stays in the checkout"),
+    ("backup", BACKUP_DIR, "/run/relance/backups"): (
+        BACKUP,
+        "outside the volumes, so that removing the stack or its disk leaves the backups",
+    ),
+    ("recovery", BACKUP_DIR, "/run/relance/backups"): (BACKUP, "the backups, read only"),
 }
 OUTBOUND = {
     ("gateway", "alerts"): (BASE, "the optional content-free ntfy ping leaves from the gateway"),

@@ -12,7 +12,7 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 | [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
 
-**Before you enable real conversations,** know that this version makes no backups. Delete-for-everyone and
+**Before you enable real conversations,** set up [backups](#backups), or there are none. Delete-for-everyone and
 [purge](#purge-a-contact-or-conversation) do work, and message text is erased after 90 days (see
 [Background worker](#background-worker)).
 
@@ -321,6 +321,8 @@ database. There is no release yet, so you upgrade from `main`.
    This works from any version, because it does not name services that an older one lacks. Nothing is
    stored while Relance is stopped.
 
+   If `compose.backup.yaml` was already in your version, you can [make a backup](#backups) instead.
+
    Keep both files on an encrypted disk. The first holds names, summaries and notes as plain text. The
    second is the key to every message body: without it, a restored database cannot be read. Delete old
    copies yourself.
@@ -341,13 +343,13 @@ Never add `-v` to `down` on the live stack: it deletes the database and the key.
 purpose, run `relance down -v` and then `podman volume rm relance-live_vault`, or your notes stay on disk.
 
 If the upgrade fails, the database keeps its earlier version, and the services do not start. Keep it
-and wait for a fix. **There is no tested restore.** Use a copy only on an isolated machine, with
-ingest, the relay and the vault stopped. Messages that people deleted after the copy was made come
-back in it. Do not return a restored copy to service until those deletions have been applied again.
+and wait for a fix, or [restore a backup](#restore-a-backup) with the version you had. The unencrypted
+copy above has no tested restore. Use it only on an isolated machine, with ingest, the relay and the
+vault stopped, and do not return it to service: messages that people deleted later come back in it.
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0028:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0029:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -366,6 +368,110 @@ From a version before 22 December 2026 (database revision 0015 or earlier) to re
 
 From a version before revision 0004, stop every ingest process first. PostgreSQL refuses messages
 from the older program after the upgrade, and existing messages stay readable.
+
+## Backups
+
+Backups are off until you set them up. Each one is a single file with the whole database, encrypted
+with [age](https://github.com/FiloSottile/age). It does not contain the field key, your sign-ins, the
+vault's files or signal-cli's state.
+
+1. On another device, or on this one if you then move the file away, create the key pair with
+   `age-keygen -o relance-identity.txt`. It prints the public key.
+2. Save the field key. Message text in a backup cannot be read without it:
+
+   ```sh
+   (umask 077 && relance exec -T ingest cat /run/relance/field/value > "$KEY_DIR/field.key")
+   ```
+
+   Keep both key files off this machine, for example in a password manager, and never beside the
+   backups: together with one backup they open everything. Without either of them the backups are
+   useless, and nobody can help.
+3. Create a directory outside the checkout, best on another disk, that only the container user may enter.
+   `RELANCE_BACKUP_DIR` is its absolute path and `RELANCE_BACKUP_RECIPIENT` the public key
+   (`age1...`). Put both in `.env`.
+
+   ```sh
+   mkdir -p "$RELANCE_BACKUP_DIR" && podman unshare chown 10001:10001 "$RELANCE_BACKUP_DIR" &&
+     podman unshare chmod 700 "$RELANCE_BACKUP_DIR"
+   ```
+
+4. Make a backup while the stack runs. Let a timer on this computer repeat it every day, and watch its exit
+   status: Relance does not remind you.
+
+   ```sh
+   relance -f compose.backup.yaml run --rm -T backup
+   ```
+
+Never use `up` with this overlay. After each successful backup, the ones that are more than 14 days old are
+deleted, but never the newest one that is still intact. Other files in the directory, and backups of
+another database, are left alone: delete those yourself. A new, empty database counts as another one, even with
+the same field key. A restored database counts as the one it was restored from. If you stop making backups, the old
+ones stay too.
+
+The directory is closed to your own user. To copy a backup off this machine, which you then delete
+yourself, run `podman unshare cp "$RELANCE_BACKUP_DIR/FILE" "$COPY_DIR/"`.
+
+Relance cannot tell whether you still have the private key that belongs to the public one. Try a
+restore, as below, in a second project after you set this up and after every key change.
+
+### Restore a backup
+
+A restore needs the backup, both key files, the `.env` settings, and a version of Relance at least as new as
+the one that made the backup. It only fills an empty database. If anything is wrong, it changes nothing.
+
+1. Prepare an empty database. On a new machine, set `RELANCE_BACKUP_DIR` as in the setup above, copy the
+   backup in and hand it to the container user, who cannot read it otherwise. Then build the images, start the
+   database and give it the field key:
+
+   ```sh
+   mkdir -p "$RELANCE_BACKUP_DIR" && cp FILE "$RELANCE_BACKUP_DIR/" &&
+     podman unshare chown -R 10001:10001 "$RELANCE_BACKUP_DIR" &&
+     podman unshare chmod 700 "$RELANCE_BACKUP_DIR"
+   relance build && relance up -d postgres
+   relance run --rm -T --no-deps migrate python -m relance.deploy field-key < "$KEY_DIR/field.key"
+   ```
+
+   To replace a damaged database on the same machine, run `relance down`, then
+   `podman volume rm relance-live_pgdata`, which deletes it for good, then `relance up -d postgres`. The field
+   key is still there, and so is the vault volume. Notes written after the backup are only in that volume, and
+   step 5 removes them: [copy out](#knowledge-vault) any you want to keep first, while the old stack still runs.
+   If you cannot start it, use `podman volume export relance-live_vault > "$COPY_DIR/vault.tar"`. Do not put
+   these copies back into the vault, and delete them when a person in them is purged.
+2. Restore the file. `podman unshare ls "$RELANCE_BACKUP_DIR"` lists the names, which hold the UTC time
+   of each backup. The age identity is read from standard input and not stored:
+
+   ```sh
+   relance -f compose.backup.yaml run --rm -T recovery restore FILE < relance-identity.txt
+   ```
+
+3. **The restored copy is isolated.** Everything that was purged or deleted for everyone after the
+   backup is back in it. Ingest, the relay, the vault and further backups refuse to start with it, and every
+   conversation is disabled. Only the web page and the worker accept it:
+
+   ```sh
+   relance up -d web && relance up -d --no-deps worker
+   ```
+
+   The worker reports failures, because it cannot reach ingest. It still purges and erases expired text.
+4. Repeat the deletions. Purge again whoever and whatever you purged since the backup, and wait until
+   Settings shows "Waiting for the vault". Relance cannot list the messages that other people deleted
+   for everyone since then, and Signal does not send those deletions again. Look for "This message was
+   deleted" in the chats on your phone, and purge each conversation where you find one or are not sure. For
+   WhatsApp, enable the conversation and import a fresh export: it erases the messages shown there as deleted.
+5. If you cannot do step 4, leave the copy isolated. Otherwise release it, start everything, and enable
+   the conversations you still want:
+
+   ```sh
+   relance -f compose.backup.yaml run --rm -T recovery release --deletions-reapplied
+   relance up -d
+   ```
+
+   Relance takes your word for the deletions. It only refuses while a purge is still running.
+   The vault then removes every note file that the restored database does not know, whether you renamed it or
+   not. Settings shows "Waiting for the vault" for each repeated purge until that is done.
+
+Notes come back in the database. Their files do not: a lost vault volume is not filled again. The web
+page shows the notes. On a new machine, [link signal-cli again](#2-link-the-device).
 
 ## Change the password
 
@@ -389,7 +495,7 @@ ingest, the worker, the vault and the relay use separate generated database user
 The worker, the vault and the relay have no field key; only the simulator overlay
 `compose.extraction.yaml` gives it to the worker. The first provisioning
 transaction binds the database to its deployment mode, owner ACI, and field
-key. Preserve the `field` volume together with the database backup. A database
+key. Keep a copy of the [field key](#backups), apart from the database backups. A database
 with a missing or different field key must recover its matching key before
 the application services start. Use a fresh Compose project for a new deployment.
 
@@ -444,7 +550,8 @@ or for a retry. While `retrying` is above zero, look for `vault_delivery_failed`
 
 Use the Purge link on a contact's page or in Settings. For someone without a contact page, use "Choose a
 contact to purge" in Settings. The worker does the removing, and Settings shows the purge until the
-vault has finished too. A WhatsApp chat in which only you wrote is not linked to anyone: purge it
+vault has finished too. Encrypted [backups](#backups) keep the data until they expire after 14 days: to be rid
+of it now, make a new backup and delete the older files. A WhatsApp chat in which only you wrote is not linked to anyone: purge it
 from Settings. Messages from a purged person that reach Relance later, for example because the WhatsApp
 bridge was behind, are stored as a new contact. If a purge stays in Settings, check the `worker` and `vault` services
 as described above. If you made a labelled evaluation set and the labelling page is off, delete

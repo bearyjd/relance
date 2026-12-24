@@ -11,6 +11,17 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
+# Held while the schema changes. A backup takes the shared form.
+LOCK = (72, 1)
+
+
+def upgrade(connection: Connection, revision: str = "head") -> None:
+    """Apply the migrations up to a revision, in the caller's transaction."""
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
+    config.attributes["connection"] = connection
+    command.upgrade(config, revision)
+
 
 def migrate(
     database_url: str,
@@ -26,17 +37,14 @@ def migrate(
         isolation_level="READ COMMITTED",
         hide_parameters=True,
     )
-    config = Config()
-    config.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
     try:
         with engine.begin() as connection:
             # Serialize upgrades from simultaneous starts of the same stack.
             connection.execute(text("SET LOCAL search_path TO pg_catalog, public"))
-            connection.execute(text("SELECT pg_catalog.pg_advisory_xact_lock(72, 1)"))
+            connection.exec_driver_sql("SELECT pg_catalog.pg_advisory_xact_lock(%s, %s)", LOCK)
             if before is not None:
                 before(connection)
-            config.attributes["connection"] = connection
-            command.upgrade(config, "head")
+            upgrade(connection)
             if after is not None:
                 after(connection)
     finally:
