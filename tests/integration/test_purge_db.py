@@ -74,7 +74,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     "core.settings": "deployment settings, written once by the migration",
     "core.web_sessions": "the owner's own logins",
     "core.llm_calls": "counts and model names, no column refers to a message",
-    "core.audit_log": "IDs only by design, so that it outlives a purge; nothing writes it yet",
+    "core.audit_log": "IDs and counts that outlive a purge by design; `left` checks the rest of it",
     "core.purges": "the purge itself; checked to be empty at the end",
     "core.login_attempts": "times of the owner's own sign-ins",
     "relay.command_rate": "times of the owner's own commands",
@@ -211,7 +211,13 @@ class World:
         ]
 
     def left(self) -> list[str]:
-        found = [name for name, rows in self.tables().items() if self.holding(rows)]
+        tables = self.tables()
+        # An entry names a conversation or contact by its ID, and may hold no other trace.
+        tables["core.audit_log"] = [
+            {key: value for key, value in row.items() if key != "object_id"}
+            for row in tables["core.audit_log"]
+        ]
+        found = [name for name, rows in tables.items() if self.holding(rows)]
         found += [
             str(path.relative_to(self.root))
             for path in self.root.rglob("*")
@@ -801,6 +807,32 @@ def test_purging_a_contact_leaves_no_trace_and_spares_everyone_else(world: World
     ]
 
 
+@pytest.mark.parametrize("kind", ["contact", "conversation"])
+def test_the_audit_log_keeps_the_purge_and_every_earlier_entry_by_id_alone(
+    world: World, kind: str
+) -> None:
+    known = {
+        "contact": {key for (key,) in world.rows("SELECT id FROM ingest.contacts")},
+        "conversation": {key for (key,) in world.rows("SELECT id FROM ingest.conversations")},
+    }
+    target = world.dana_contact if kind == "contact" else world.direct
+    entries = "SELECT * FROM core.audit_log ORDER BY id"
+    before = world.rows(entries)
+    assert world.purge(kind, target) == 303
+    world.finish()
+    after = world.rows(entries)
+    assert after[:-1] == before
+    # Dana has two more contacts merged into hers, and three direct chats.
+    counts = (
+        {"contacts": 3, "conversations": 3}
+        if kind == "contact"
+        else {"contacts": 0, "conversations": 1}
+    )
+    assert after[-1][2:] == ("owner", f"{kind}.purge_requested", kind, target, counts)
+    for _, _, _, _, object_type, object_id, _ in after:
+        assert object_id is None or object_id in known[object_type]
+
+
 def test_purging_a_conversation_leaves_no_trace_of_it(world: World) -> None:
     """The direct chat goes. Dana stays, because she also writes in the group."""
     world.deliver()
@@ -1174,6 +1206,7 @@ def test_a_busy_database_refuses_the_request_and_records_nothing(world: World) -
         busy.execute("SELECT 1 FROM ingest.conversations WHERE id = %s FOR UPDATE", (world.other,))
         assert world.purge("contact", world.dana_contact) == 503
     assert world.rows("SELECT 1 FROM core.purges") == []
+    assert world.rows("SELECT 1 FROM core.audit_log WHERE action LIKE '%%purge%%'") == []
     assert world.identity(world.dana) == (world.dana_identity, world.dana_contact)
 
 

@@ -53,9 +53,9 @@ One user, one homelab. The assets are other people's messages, your account, and
 
 ## Purge
 
-**There is no audit log:** nothing writes to `core.audit_log` while PR #80 waits for the owner. Encrypted [backups](DESIGN.md#backups) are off until you set them up. A copy you make yourself is not encrypted, and deleting it is up to you.
+Encrypted [backups](DESIGN.md#backups) are off until you set them up. A copy you make yourself is not encrypted, and deleting it is up to you.
 
-The web role records a purge and the worker removes the rows in committed steps, both through database functions ([design](DESIGN.md#purge)). The purge is complete only when the vault has removed its files. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. A new table fails the test until it is seeded or excused.
+The web role records a purge and the worker removes the rows in committed steps, both through database functions ([design](DESIGN.md#purge)). The purge is complete only when the vault has removed its files. The test seeds canary strings, purges, then scans **every column of every table** (bytea decrypted) and the vault. A new table fails the test until it is seeded or excused. The [audit log](DESIGN.md#audit-log) keeps the random IDs of purged conversations and contacts, with counts and times, and no name, number or text.
 
 While the WhatsApp bridge has to repeat a read, the random event IDs of the purged messages it could store again are kept, without text, name or number. They go after its next complete read. If you turn the bridge off in the middle of one, they stay until it runs again.
 

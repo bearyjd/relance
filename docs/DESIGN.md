@@ -141,6 +141,32 @@ conversation with queued messages for which a provider attempt has failed. Setti
 failed segments of enabled conversations; the web role reads only the conversation and attempt count
 of that queue.
 
+### Audit log
+
+`core.audit_log` records sign-ins and failed ones, enabling and disabling a conversation, its
+knowledge setting, export imports, contact merges and their undo, the VIP setting, each purge
+request, and each relay command that ran, by verb. Settings links to it. An entry is written in the transaction of its
+action, so neither exists without the other. A refused or failed command leaves none;
+`relay.commands` still records that it arrived.
+
+An entry holds an action from a fixed list, a conversation or contact ID, and the counts (below ten
+million) or flags that belong to that action. Table constraints name each of these and refuse anything
+else, so a new count needs a migration. Entries outlive a purge. No service role can write, change or
+remove a row directly. The web role adds one through `core.append_audit`, a [purge](#purge) request
+adds its own inside `core.web_request_purge`, and the relay can only call
+`core.relay_audit_command`, which takes a verb. Every database function searches
+`pg_temp` last, so a role cannot plant a temporary type or table that a function would then use with
+the owner's rights. A test checks this for each function, so a later migration must set it too.
+
+Anyone who reaches the login page can cause a failed sign-in. So at most 20 a day are recorded for
+browsers that signed in before and 20 for all others, and `core.append_audit` keeps only the newest
+1,000. It removes nothing else. The database allows a failure no other detail than that flag, so a
+compromised web process can push out at most 40 old failures a day. An attempt refused by the login
+limit is not checked, and not recorded.
+
+[Backups](#backups) hold the log. A restore brings back the entries up to the backup and numbers new ones
+after them. Later entries are lost, and the conversations that a restore disables get none.
+
 ### Containers
 
 Every Compose service runs as a non-root user on a read-only root, with all capabilities dropped,
@@ -394,8 +420,8 @@ take too long are replaced by a note, so a large history never blocks the purge.
   stay and lose the reference to the message they quoted; `quote_lost` still says that they quoted one.
   A suggested reply that waits to be sent goes with its item.
 
-`core.web_request_purge` records the purge and detaches its target in one commit, after waiting for
-writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
+`core.web_request_purge` records the purge, adds the ID and the counts of contacts and conversations to the
+[audit log](#audit-log), and detaches its target in one commit, after waiting for writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
 being purged. The request gives up after 4 seconds in all, and a step does too, because Signal ingest
 waits 5 seconds for a conversation and then loses the message. The worker's `advance_purges` job calls `core.advance_purge`, which commits up to 100 messages at a
 time with everything derived from them, and picks its rows by what is left. An interrupted purge therefore
@@ -411,7 +437,8 @@ them, and the worker deletes them once the position has moved on. After a comple
 A message the bridge had not stored before the purge is a new one, like a Signal message still on its way.
 
 `tests/integration/test_purge_db.py` reads tables and columns from the catalogue. A new column that is
-neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge.
+neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge. The
+audit log may keep the IDs of purged conversations and contacts, and the test checks that it keeps nothing else.
 
 ### Backups
 

@@ -521,7 +521,13 @@ def test_the_upgrade_dates_stored_messages_by_their_first_event() -> None:
             engine.dispose()
             store = MatrixStore(url, FieldProtector(bytes(32)), OWNER, set(), set())
             sender = str(uuid4())
-            store.enable(sender, "direct", "Synthetic scope")
+            # Written directly: the current enable() needs a newer schema.
+            with psycopg.connect(url) as connection:
+                connection.execute(
+                    "INSERT INTO ingest.conversations (channel, external_id, type, title, enabled, "
+                    "enabled_at) VALUES ('signal', %s, 'direct', 'Synthetic', true, now())",
+                    (sender,),
+                )
             store.ingest(
                 {"sourceUuid": sender, "dataMessage": {"timestamp": SENT, "message": "Synthetic"}}
             )

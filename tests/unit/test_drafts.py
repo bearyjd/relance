@@ -248,7 +248,8 @@ def test_a_draft_is_requested_only_for_an_unchanged_active_item(
 
     def execute(query: str, params: tuple[object, ...]) -> MagicMock:
         calls.append(query)
-        assert params[0] == 12
+        audited = "relay_audit_command" in query
+        assert params == ("draft",) if audited else params[0] == 12
         row: dict[str, Any] | None = {"requested": requested}
         if "relay_lock_item" in query:
             row = None if locked is None else dict(locked)
@@ -263,6 +264,7 @@ def test_a_draft_is_requested_only_for_an_unchanged_active_item(
     reply = runner.run(command, ())
     assert reply.text == text
     assert any("request_draft" in query for query in calls) == (requested is not None)
+    assert any("relay_audit_command" in query for query in calls) == bool(requested)
 
 
 @pytest.mark.parametrize("drafts", [False, True])
