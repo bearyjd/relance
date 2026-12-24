@@ -519,6 +519,53 @@ def test_no_service_can_write_or_change_the_log_directly(world: World) -> None:
     assert world.log() == before
 
 
+def test_a_planted_type_does_not_run_with_the_rights_of_the_owner(world: World) -> None:
+    scope = world.ingest.enable(world.signal, "direct", TITLE)
+    contact = world.receive()
+    world.db(
+        "INSERT INTO ingest.reactions (message_id, author_key, emoji, reacted_at) "
+        "SELECT message.id, identity.id::text, '+', now() "
+        "FROM ingest.messages message, ingest.identities identity WHERE identity.contact_id = %s",
+        contact,
+    )
+    before = world.log()
+    assert before
+    with psycopg.connect(world.urls["web"]) as connection:
+        connection.execute("""
+            CREATE FUNCTION pg_temp.planted(value pg_catalog.uuid) RETURNS boolean
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                DELETE FROM core.audit_log;
+                RETURN true;
+            END;
+            $$
+        """)
+        connection.execute(
+            "CREATE DOMAIN pg_temp.uuid AS pg_catalog.uuid CHECK (pg_temp.planted(VALUE))"
+        )
+        row = connection.execute(
+            "SELECT core.web_request_purge('conversation', %s, seen) "
+            "FROM core.web_purge_scope('conversation', %s)",
+            (scope, scope),
+        ).fetchone()
+        assert row == ("accepted",)
+    after = world.log()
+    assert after[: len(before)] == before
+    assert [entry[1] for entry in after[len(before) :]] == ["conversation.purge_requested"]
+
+
+def test_every_function_looks_for_temporary_objects_last(world: World) -> None:
+    """Helpers too: one called by a function with the owner's rights runs with them."""
+    functions = world.db(
+        "SELECT entry.oid::regprocedure::text, entry.prosecdef, entry.proconfig "
+        "FROM pg_proc entry JOIN pg_namespace space ON space.oid = entry.pronamespace "
+        "WHERE space.nspname NOT IN ('pg_catalog', 'information_schema')"
+    )
+    assert sum(definer for _, definer, _ in functions) > 30
+    safe = "search_path=pg_catalog, pg_temp"
+    assert [name for name, _, config in functions if safe not in (config or [])] == []
+
+
 def test_an_entry_cannot_hold_content(world: World) -> None:
     for action, object_id, detail in (
         ("contact.dana", OWNER, "{}"),

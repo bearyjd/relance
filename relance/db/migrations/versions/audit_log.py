@@ -62,7 +62,7 @@ def upgrade() -> None:
     # instead of the time its transaction began.
     op.execute("""
         CREATE FUNCTION core.append_audit(event text, object_key uuid, counts jsonb) RETURNS void
-        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
         BEGIN
             IF event = 'login.failed' THEN
                 -- An older snapshot would not count the failures recorded since.
@@ -95,7 +95,7 @@ def upgrade() -> None:
     # All the relay may record: that one command ran.
     op.execute("""
         CREATE FUNCTION core.relay_audit_command(verb text) RETURNS void
-        LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
+        LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
             SELECT core.append_audit('command.' || verb, NULL, '{}')
         $$
     """)
@@ -117,6 +117,26 @@ def upgrade() -> None:
     )
     for signature in SIGNATURES:
         op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
+    # A search path that leaves out pg_temp looks there first for types and tables. A service could
+    # so put its own "uuid" in the way of a cast, and run its own code as the owner of the log.
+    # Helpers count too: called by a function with the owner's rights, they run with them.
+    op.execute("""
+        DO $$
+        DECLARE
+            routine regprocedure;
+        BEGIN
+            FOR routine IN
+                SELECT entry.oid FROM pg_catalog.pg_proc entry
+                 WHERE entry.pronamespace IN (
+                           SELECT oid FROM pg_catalog.pg_namespace
+                            WHERE nspname IN ('core', 'ingest', 'crm', 'knowledge', 'relay'))
+                   AND 'search_path=pg_catalog' = ANY(entry.proconfig)
+            LOOP
+                EXECUTE format('ALTER FUNCTION %s SET search_path = pg_catalog, pg_temp', routine);
+            END LOOP;
+        END;
+        $$
+    """)
 
 
 def downgrade() -> None:

@@ -154,7 +154,9 @@ million) or flags that belong to that action. Table constraints name each of the
 else, so a new count needs a migration. Entries outlive a purge. No service role can write, change or
 remove a row directly. The web role adds one through `core.append_audit`, a [purge](#purge) request
 adds its own inside `core.web_request_purge`, and the relay can only call
-`core.relay_audit_command`, which takes a verb.
+`core.relay_audit_command`, which takes a verb. Every database function searches
+`pg_temp` last, so a role cannot plant a temporary type or table that a function would then use with
+the owner's rights. A test checks this for each function, so a later migration must set it too.
 
 Anyone who reaches the login page can cause a failed sign-in. So at most 20 a day are recorded for
 browsers that signed in before and 20 for all others, and `core.append_audit` keeps only the newest
