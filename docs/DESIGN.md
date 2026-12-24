@@ -87,7 +87,7 @@ rolls back as a whole, so a restart resumes from the database.
 
 | Job | Every | Runs when |
 |---|---|---|
-| `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `collect`: ingest events into the extraction queue, applying erasures and, with `RELANCE_CRM_ENABLED`, the [item rules](#item-rules) in the same transaction | 5 s | always |
 | `advance_purges`: up to 20 committed steps of the [purges](#purge) that are due | 5 s, also after a failure | always |
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
@@ -123,8 +123,28 @@ The worker's `/healthz`, reachable only on the internal
 database network, reports whether dispatch is `disabled` or `simulated`, the pending count and each job's failures and last
 success. Its status is `degraded` while a job is failing, or when a job has had no success for its
 interval plus 5 minutes, which also covers one that hangs. Without the overlay the worker's database role cannot insert
-items or candidates, and the process holds only its database password and the ingest read token. It can
-never insert notes.
+candidates, nor items except through the voice note rule below, and the process holds only its database password and the
+ingest read token. It can never insert notes.
+
+### Item rules
+
+Two rules work on items without a model, on a live account too. They need `RELANCE_CRM_ENABLED` and an
+enabled conversation. The worker calls `crm.raise_voice_note` and `crm.flag_done_reactions` with IDs only, and
+these database functions decide from the stored rows. It gets no right to read reactions or names.
+
+- **Voice note.** One from someone else in a direct chat raises one `fyi` item, "Voice note from" and the
+  contact's name at that time. Like any `fyi` it is in no highlight and ages out after 7 days. A message that an item already
+  cites raises nothing, so collecting its event again adds nothing. If the voice note is deleted first, there is
+  no item; if later, the item loses its text. Model prompts leave these items out, because the sender chose the name.
+- **Reaction.** Your own 👍 in any skin tone, ✅ or ✔️ on a message that an open or snoozed `ask` cites sets
+  "maybe done", in groups too. Other kinds of item, other emoji and other people's reactions do nothing. If you reacted before
+  the item existed, the reaction counts when extraction creates it or adds that message to it. It does not count if it is older than an
+  edit of the message, or than your last "still open", undo or reopen. One reaction counts at most once per item.
+- **Removing the reaction** leaves a mark that is already set, as the mark may rest on more than the reaction. You clear
+  it with Still open. A reaction removed before the worker has collected it, or before the item exists, counts for nothing.
+
+What happened while the CRM was off is not made up for, except that a reaction still in place counts when extraction
+creates its item or adds its message to one.
 
 ### Observability
 
@@ -215,8 +235,8 @@ A message is identified by (conversation, author, sent timestamp).
 | Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. If the target was erased or never stored, only `messages.quote_lost` records that the reply quoted something. |
 | Link previews, contact cards | Discarded. A contact card is stored as `[contact card]`. |
 | Attachments | Never downloaded. Type, size and encrypted filename kept; the caption is the body. |
-| Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats (not built). Transcription is out of scope, so asks inside voice notes are missed. |
-| Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done" (not built); it never closes by itself. |
+| Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats: see [Item rules](#item-rules). Transcription is out of scope, so asks inside voice notes are missed. |
+| Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. See [Item rules](#item-rules). |
 | Edits | Body replaced, no history kept, segment re-extracted, derived items updated when the new proposal names them. |
 | Remote and admin deletes | Body erased, derived summaries and knowledge text redacted, sinks retracted. A tombstone handles a delete arriving first. |
 | Disappearing | **Kept after the timer** (owner's choice) and treated like any other message: normal retention, extraction and knowledge. The timer length is recorded and shown as a badge. |

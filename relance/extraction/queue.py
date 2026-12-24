@@ -9,6 +9,7 @@ from uuid import UUID
 import psycopg
 
 from relance.crm.corrections import erase_corrections, prune_stale_corrections
+from relance.crm.rules import flag_done_reactions, raise_voice_note
 from relance.db.limits import LIMITS
 
 from .reader import IngestReader
@@ -37,8 +38,10 @@ class Backlog:
 
 
 class ExtractionQueue:
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, *, crm: bool = False) -> None:
+        """With `crm`, collecting an event also applies the item rules that need no model."""
         self._url = url
+        self._crm = crm
         self._redactions = DerivedRedactions(url)
 
     def cursor(self) -> int:
@@ -130,7 +133,8 @@ class ExtractionQueue:
     ) -> None:
         cleanup_only = event.type == "message.correction_invalidated"
         expired = event.type == "message.expired"
-        relevant = event.type in WORK or event.type in RETRACTIONS or expired
+        reacted = event.type == "message.reacted" and self._crm
+        relevant = event.type in WORK or event.type in RETRACTIONS or expired or reacted
         if not cleanup_only and not relevant:
             return
         conversation = event.conversation_id
@@ -142,6 +146,11 @@ class ExtractionQueue:
         if cleanup_only:
             prune_stale_corrections(connection, conversation, message)
             return
+        if reacted:
+            flag_done_reactions(connection, conversation, [message])
+            return
+        if event.type == "message.created" and self._crm:
+            raise_voice_note(connection, message)
         current = connection.execute(
             "SELECT conversation_id, lease_id FROM core.extraction_pending WHERE message_id = %s",
             (message,),
