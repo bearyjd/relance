@@ -20,7 +20,7 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [x] P4-05 The bridge adapter is off by default, reads Matrix events only, and is tested against a simulator. UI and docs say "untested against the live service".
   - Test: `tests/invariants/test_bridge_reads_only.py`: `test_the_adapter_only_reads`, `test_the_adapter_is_off_by_default`; `tests/unit/test_bridge.py`: `test_the_web_form_exists_only_with_the_flag`; `tests/integration/test_bridge_db.py`.
 - [x] P4-06 Invariant 1: a static test proves the tree has no WhatsApp or Matrix send, and a `[WA]` command sends only to your Signal self chat.
-  - Test: `tests/invariants/test_no_other_channel_send.py`: `test_no_whatsapp_or_matrix_send_path`, `test_an_introduced_send_is_caught`; `tests/invariants/test_signal_send_shape.py`: `test_addressable_parameters_are_rejected`. The static test would miss a gateway that sends on a plain GET; `main` has none (see WAIVERS).
+  - Test: `tests/invariants/test_no_other_channel_send.py`: `test_no_whatsapp_or_matrix_send_path`, `test_an_introduced_send_is_caught`; `tests/invariants/test_signal_send_shape.py`: `test_addressable_parameters_are_rejected`. `tests/invariants/test_no_send_on_get.py`: `test_every_read_over_http_is_listed` covers a gateway that sends on a plain GET.
 - [x] P4-07 Cross-channel merge is suggested, never automatic.
   - Test: `tests/integration/test_merge_suggestions_db.py`: `test_nothing_changes_until_confirmed_and_undo_restores`.
 

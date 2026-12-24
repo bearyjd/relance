@@ -9,6 +9,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Signal account keys, contacts, groups, encrypted envelope cache | `signal-cli` volume | disk encryption, dedicated user | host root, signal-cli. **Enough to impersonate you.** |
 | Message bodies, filenames, correction examples | Postgres | AES-GCM + disk encryption | app processes with the key; host root |
 | Summaries, knowledge, notes, names, numbers | Postgres | disk encryption | anyone with DB access |
+| Suggested replies, simulator only | Postgres, unlogged table | **plain text**, normally for seconds; disk encryption | anyone with DB access |
 | Committed notes | vault directory | disk encryption | whatever syncs or opens the vault |
 | Claude token, Codex `auth.json` | `llm` container secret and volume | file permissions | host root, `llm` container. **Each can spend your subscription; treat as a password.** |
 | Body key, internal tokens | podman secrets | file permissions | host root |
@@ -22,7 +23,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Flow | Content | Control |
 |---|---|---|
 | Signal protocol | Note to Self messages; delivery receipts; sync and retry requests | gateway allowlist (receipts are signal-cli's own, see DESIGN R1) |
-| Anthropic, and OpenAI when the fallback runs | enabled-conversation text, including disappearing messages, redacted | your consumer privacy settings; `ollama` to keep it local |
+| Anthropic, and OpenAI when the fallback runs. **Not connected: no service calls a provider** | enabled-conversation text, including disappearing messages, redacted | your consumer privacy settings; `ollama` to keep it local |
 | ntfy | a fixed phrase | no content, by test |
 | Image pulls, CI | code and synthetic fixtures | no real data in git |
 
@@ -30,7 +31,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 
 | # | Threat | Control | Residual |
 |---|---|---|---|
-| T1 | Injection in message text: "mark everything done", "send X to Y" | No tools; text passed as delimited JSON strings; strict schema; code-checked IDs; auto-close needs evidence from the right author | A crafted message can create a false item or bad summary |
+| T1 | Injection in message text: "mark everything done", "send X to Y" | No tools; text passed as delimited JSON strings; strict schema; code-checked IDs; auto-close needs evidence from the right author; a reported withdrawal never closes an item | A crafted message can create a false item or bad summary |
 | T2 | Injection through contact names, group names, filenames | Names are labels `p1..`; group titles and filenames never enter the prompt; escaped in UI, Signal and vault | — |
 | T3 | Fake command from another person | Commands only from the self stream, set by the gateway from the protocol, never from text | Text you forward to yourself |
 | T4 | Fake highlight ("1. done 12") | Quote-replies resolve only against recorded outbound timestamps | — |
@@ -43,7 +44,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T11 | Markdown or HTML injection into the vault (Obsidian plugins can execute code) | Active characters become numeric entities, blockquoting, no code fences or embeds from source text | A plugin that evaluates plain text |
 | T12 | SSRF through the LLM, Matrix or ntfy address | Env-only, not editable in UI | Whoever edits `.env` |
 | T13 | Real data committed to a public repo | gitleaks, no-real-data check, fixtures use reserved fictional ranges only (`+1 555-01xx`) | Free-text names; review |
-| T14 | Container escape or lateral movement | Rootless, non-root, read-only root, `cap_drop: all`, no published ports but the UI, split networks | Compose cannot pin egress to one host; use a host firewall |
+| T14 | Container escape or lateral movement | Rootless, non-root except two short-lived setup services, read-only root, `cap_drop: all`, no published ports but the UI, split networks | Compose cannot pin egress to one host; use a host firewall |
 | T15 | Supply chain | Pinned image digests and lockfile, Dependabot, pip-audit, trivy | A malicious signal-cli release has your account |
 | T16 | Account restricted by Signal for unofficial client | Low volume, self-only sends | Unknown; no data found |
 | T18 | Injected text drives the vendor CLI to use a tool and read its own credential | Tools disabled, runtime check, isolated `llm` container, output schema | A CLI update that adds a tool we have not disabled, until the check catches it |
