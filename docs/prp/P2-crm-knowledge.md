@@ -31,14 +31,14 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
   - Test: `tests/unit/test_eval_baseline.py`: `test_workflow_command_writes_report_and_fails_a_regression`. The `comment` job posted the numbers on this run's pull requests, for example #76.
 - [x] P2-11 All real providers pass recorded-response tests; a non-local provider receives redacted text and placeholders are restored.
   - Test: `tests/unit/test_http_providers.py`: `test_recorded_response_is_redacted_outbound_and_restored`; `tests/unit/test_subscription_provider.py`: `test_provider_redacts_request_and_restores_display_text`. The responses are written by hand to the documented shapes, not captured from a live service.
-- [ ] P2-16 `claude_cli` refuses a session that lists any tool or MCP server; `codex_cli` discards output after any non-message event.
-  - Open: The Codex half is built, not proven. The only tool event in `tests/unit/test_subscription_provider.py`: `test_unapproved_or_incomplete_stream_never_falls_back` has no ID or text, so it is refused as malformed. No test sends a well-formed one. The Claude half is tested there and in `test_claude_requires_empty_capability_lists`.
+- [x] P2-16 `claude_cli` refuses a session that lists any tool or MCP server; `codex_cli` discards output after any non-message event.
+  - Test: `tests/unit/test_llm_no_tools.py`: `test_claude_with_any_tool_or_server_is_refused`, `test_codex_with_any_tool_event_loses_its_answer`, `test_codex_tool_output_is_never_taken_for_the_answer`. They run local stand-in programs with synthetic output, not the real tools. Codex reasoning items are allowed, as DESIGN.md says; every other kind of item costs the answer.
 - [x] P2-17 The `llm` container has no database, signal socket, body key or data mount, and leaves no transcript on persistent disk.
   - Test: `tests/unit/test_llm_launcher.py`: `test_launcher_uses_fixed_container_boundary`; `tests/unit/test_llm_runner.py`: `test_worker_requires_disposable_runtime`, `test_extra_mount_is_refused`.
 - [x] P2-18 A usage-limit error falls back or queues with backoff; no segment is lost.
   - Test: `tests/unit/test_subscription_provider.py`: `test_fallback_on_provider_unavailability`; `tests/integration/test_extraction_dispatch_db.py`: `test_a_provider_error_backs_off_and_loses_nothing`. The second uses a synthetic error from the simulator's model: no real provider is wired.
-- [ ] P2-12 One-click Done, Snooze, Not-a-task, Wrong; Approve, Reject, Edit. Each shows sources and confidence.
-  - Open: Built, partly tested. The web tests press Done, Undo, Still open, Approve, Reject and Edit; none presses Snooze, Not a task or Wrong, or checks the confidence shown on a candidate. See `tests/unit/test_item_browser.py` and `tests/unit/test_knowledge_browser.py`.
+- [x] P2-12 One-click Done, Snooze, Not-a-task, Wrong; Approve, Reject, Edit. Each shows sources and confidence.
+  - Test: `tests/integration/test_one_click_db.py`: `test_each_item_button_acts_in_one_click`, `test_each_candidate_button_acts_in_one_click`. They submit each form as the page offers it, follow the source links and check the confidence shown. Snooze is always 24 hours.
 - [x] P2-13 A correction appears in the next prompt for that conversation or contact and in no other.
   - Test: `tests/integration/test_extraction_dispatch_db.py`: `test_a_correction_reaches_only_the_next_prompt_of_its_conversation`, `test_a_prompt_shows_only_the_decision_the_owner_has_now`. Only the conversation counts, not the contact: real text never crosses into another prompt (DESIGN Q4).
 - [x] P2-14 Search finds items and notes by text, and messages within a filter.
