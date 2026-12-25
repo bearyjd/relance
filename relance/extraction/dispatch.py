@@ -59,7 +59,7 @@ class Extractor:
         """Try one segment of each waiting conversation and return how many were stored."""
         self._early = {key: at for key, at in self._early.items() if now - at < NORMAL_IDLE}
         stored = 0
-        if await asyncio.to_thread(self._budget.spent_until) is not None:
+        if not await asyncio.to_thread(self._budget.available):
             return stored
         for conversation in await asyncio.to_thread(self._leases.ready):
             lease = await self._claim(conversation, now)

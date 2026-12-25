@@ -71,10 +71,11 @@ class Row:
         connect.return_value.__exit__.return_value = False
         monkeypatch.setattr("relance.extraction.budget.psycopg.connect", connect)
 
-    def execute(self, query: str, params: tuple[date, int] | None = None) -> MagicMock:
+    def execute(self, query: str, params: tuple[date, int] | tuple[int] | None = None) -> MagicMock:
         if params is not None:
             assert query.startswith("UPDATE core.model_calls")
-            self.value = params
+            assert self.value is not None
+            self.value = params if len(params) == 2 else (self.value[0], *params)
         return MagicMock(fetchone=lambda: self.value)
 
 
@@ -124,8 +125,23 @@ def test_the_last_call_is_logged_once(
     row.value = None  # Without a count nothing may be called.
     with pytest.raises(RuntimeError, match="not initialized"):
         calls.take()
-    with pytest.raises(RuntimeError, match="not initialized"):
-        calls.spent_until()
+    for check in (calls.available, calls.spent_until):
+        with pytest.raises(RuntimeError, match="not initialized"):
+            check()
+
+
+def test_the_check_before_leasing_saves_a_corrected_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    row, now = Row(monkeypatch), NOW
+    calls = CallBudget("unused", 10, clock=lambda: now)
+    row.value = (NOW.date() + timedelta(days=400), 10)  # Used up while the clock was far ahead.
+    for days in (0, 1):
+        now = NOW + timedelta(days=days)
+        assert not calls.available()
+        assert row.value == (NOW.date() + timedelta(days=1), 10)
+        assert calls.spent_until() == datetime(2026, 2, 5, tzinfo=UTC)
+    now = NOW + timedelta(days=2)
+    assert calls.available()
+    assert row.value == (now.date(), 0)
 
 
 def test_a_segment_over_the_limit_is_released_and_ends_the_pass(
@@ -142,7 +158,7 @@ def test_a_segment_over_the_limit_is_released_and_ends_the_pass(
 
 def test_nothing_is_leased_or_read_while_no_call_is_left(monkeypatch: pytest.MonkeyPatch) -> None:
     rig = Rig(monkeypatch)
-    rig.budget.spent_until.return_value = NOW
+    rig.budget.available.return_value = False
     assert rig.run(lease(1)) == 0
     rig.leases.claim.assert_not_called()
 

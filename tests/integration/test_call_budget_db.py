@@ -191,3 +191,28 @@ def test_queued_work_waits_visibly_and_resumes_the_next_day(
     assert step(chat, role, model, calls=1) == 1
     assert chat.pending() == set() and counted(chat) == 1
     assert len(chat.items()) == 2
+
+
+def test_a_corrected_clock_blocks_extraction_until_the_end_of_tomorrow_at_most(
+    database_url: str, role: str, web: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat, model, today = Chat(database_url), Model(), datetime.now(UTC)
+    now = today + timedelta(days=400)
+    # CallBudget keeps its clock as a default argument, so it is replaced where it is built.
+    monkeypatch.setattr(
+        "relance.extraction.dispatch.CallBudget",
+        lambda url, calls: CallBudget(url, calls, clock=lambda: now),
+    )
+    settings = CallBudget(web, 1, clock=lambda: now)
+    chat.them("Could you send the pretend survey")
+    second(chat).them("Could you book the pretend room")
+    assert step(chat, role, model, calls=1) == 1  # The limit is used up on the wrong day.
+
+    end = datetime.combine(today.date() + timedelta(days=2), datetime.min.time(), UTC)
+    for days in (0, 1):
+        now = today + timedelta(days=days)
+        assert step(chat, role, model, calls=1) == 0
+        assert settings.spent_until() == end  # Settings does not move the promised time.
+    now = today + timedelta(days=2)
+    assert step(chat, role, model, calls=1) == 1
+    assert chat.pending() == set() and len(model.prompts) == 2

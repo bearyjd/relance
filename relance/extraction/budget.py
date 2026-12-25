@@ -68,29 +68,43 @@ class CallBudget:
     def _today(self) -> date:
         return self._clock().astimezone(self._zone).date()
 
+    def _settle(self, connection: psycopg.Connection) -> int:
+        """Lock the count, save the day it belongs to now, and return the calls used.
+
+        A day far ahead must be stored as tomorrow. Bounded only on reading, tomorrow would move
+        on every day and the limit would hold until the wrong day came.
+        """
+        connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        row = connection.execute("SELECT day, calls FROM core.model_calls FOR UPDATE").fetchone()
+        if row is None:
+            raise RuntimeError("The model call count is not initialized")
+        settled = current(row[0], row[1], self._today())
+        if settled != (row[0], row[1]):
+            connection.execute("UPDATE core.model_calls SET day = %s, calls = %s", settled)
+        return settled[1]
+
     def take(self) -> None:
         """Commit one call. Only if this returns may the model be called, and only once.
 
         A crash afterwards leaves a call counted that was never made, never the reverse.
         """
         with psycopg.connect(self._url, **LIMITS) as connection:
-            connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
-            row = connection.execute(
-                "SELECT day, calls FROM core.model_calls FOR UPDATE"
-            ).fetchone()
-            if row is None:
-                raise RuntimeError("The model call count is not initialized")
-            day, used = current(row[0], row[1], self._today())
+            used = self._settle(connection)
             allowed = used < self.calls
-            used += allowed
-            connection.execute("UPDATE core.model_calls SET day = %s, calls = %s", (day, used))
+            if allowed:
+                connection.execute("UPDATE core.model_calls SET calls = %s", (used + 1,))
         if not allowed:
             raise BudgetSpent("Today's model calls are used up")
-        if used == self.calls:
+        if used + 1 == self.calls:
             log_event(logger, logging.WARNING, "model_calls_used_up")
 
+    def available(self) -> bool:
+        """Tell a worker whether a call is left, before it leases work. Nothing is counted."""
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            return self._settle(connection) < self.calls
+
     def spent_until(self) -> datetime | None:
-        """When calls are allowed again, or None if one is allowed now."""
+        """When calls are allowed again, or None if one is allowed now. Read only, for Settings."""
         with psycopg.connect(self._url, **LIMITS) as connection:
             row = connection.execute("SELECT day, calls FROM core.model_calls").fetchone()
         if row is None:

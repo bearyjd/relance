@@ -60,7 +60,7 @@ class Rig:
         self.leases, self.corrections, self.writer = MagicMock(), MagicMock(), MagicMock()
         self.corrections.load.return_value = []
         self.budget = MagicMock()
-        self.budget.spent_until.return_value = None
+        self.budget.available.return_value = True
         self.unreadable: set[UUID] = set()
         self.provider = AsyncMock(wraps=FakeLLM())
         self.connection = MagicMock()
