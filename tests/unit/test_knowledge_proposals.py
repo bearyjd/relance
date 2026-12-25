@@ -1,9 +1,10 @@
 import asyncio
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import psycopg
 import pytest
@@ -236,6 +237,22 @@ def test_candidate_refresh_preserves_exact_replays(monkeypatch: pytest.MonkeyPat
     ]
     with pytest.raises(RuntimeError, match="kept expiring"):
         proposals._commit("fixture", scope, 1, versions, candidates)
+
+
+def test_an_hour_repeated_in_the_session_zone_does_not_change_what_has_expired() -> None:
+    zone = ZoneInfo("America/New_York")
+    first = datetime(2026, 11, 1, 5, 45, tzinfo=UTC)  # 01:45, the first time.
+    second = datetime(2026, 11, 1, 6, 15, tzinfo=UTC)  # 01:15, the second time.
+    for start, changed, live in ((first, second, True), (second, first, False)):
+        connection = MagicMock()
+        connection.execute.return_value = fetch_one({"cutoff": start.astimezone(zone)})
+        cutoff = proposals._cutoff(connection)
+        assert cutoff - start == timedelta()
+        for row in (
+            {"status": "pending", "updated_at": changed.astimezone(zone)},
+            {"status": "rejected", "decided_at": changed.astimezone(zone)},
+        ):
+            assert proposals._eligible(row, cutoff) is live
 
 
 def test_proposal_submits_the_snapshot_then_commits_its_unchanged_manifest(

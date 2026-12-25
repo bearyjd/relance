@@ -67,7 +67,8 @@ stateDiagram-v2
   revision the owner saw and the exact revisions of its linked messages. The transaction holds
   the conversation row through this check and the write. Ingest mutations take the same row
   exclusively, including remote erasures, edits, retention and purges.
-- A pending candidate older than 30 days cannot be approved or edited. Candidates created before
+- A pending candidate older than 30 days cannot be approved or edited. The 30 days are 720 hours, so
+  every check and view uses the same cutoff in any database time zone. Candidates created before
   source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
 - The vault service rechecks consent and sources before each `upsert` and holds it as pending while

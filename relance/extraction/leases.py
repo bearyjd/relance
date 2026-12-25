@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import psycopg
@@ -62,7 +62,8 @@ class Leases:
         row = connection.execute("SELECT clock_timestamp() AS stamp").fetchone()
         if row is None or not isinstance(row["stamp"], datetime):
             raise RuntimeError("Could not read the extraction queue clock")
-        return row["stamp"]
+        # In UTC, because Python adds seconds to the wall clock of the session's zone.
+        return row["stamp"].astimezone(UTC)
 
     @staticmethod
     def _permission(connection: Connection, conversation: UUID) -> str | None:

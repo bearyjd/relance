@@ -709,7 +709,8 @@ class IngestStore:
             ).fetchone()
             if scope is None:
                 return None
-            captured_at = scope.pop("captured_at")
+            # In UTC, because Python subtracts hours from the wall clock of the session's zone.
+            captured_at = scope.pop("captured_at").astimezone(UTC)
             generation = scope.pop("knowledge_generation")
             fresh = connection.execute(
                 sql.SQL(
