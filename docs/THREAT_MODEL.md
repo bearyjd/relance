@@ -25,7 +25,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 |---|---|---|
 | Signal protocol | Note to Self messages; delivery receipts; sync and retry requests | gateway allowlist (receipts are signal-cli's own, see DESIGN R1) |
 | Anthropic, and OpenAI when the fallback runs. **Not connected: no service calls a provider** | enabled-conversation text, including disappearing messages, redacted | your consumer privacy settings; `ollama` to keep it local |
-| ntfy | a fixed phrase | no content, by test |
+| ntfy, only with a topic set | one of three fixed phrases, and so the time of a link failure, an interruption or a highlight | no content, by test |
 | Image pulls, CI | code and synthetic fixtures | no real data in git |
 
 ## Threats and controls

@@ -1,0 +1,311 @@
+"""P5-10 and P5-11, as far as a machine can tell: the documents name things that exist.
+
+Checked: settings, file paths, relative links and anchors, named tests, the database revision, and
+that every criterion in docs/prp/ is ticked with a named test or gives a reason. Not checked:
+whether the prose is true, whether a named test proves its criterion, whether a reason is a good
+one, and external links. The review reports in docs/reviews/ are left out, because they describe
+the code of their day.
+"""
+
+import re
+from ast import Constant, parse, walk
+from functools import cache
+from itertools import product
+from pathlib import Path
+
+import pytest
+from alembic.script import ScriptDirectory
+from markdown_it import MarkdownIt
+
+ROOT = Path(__file__).resolve().parents[2]
+STATUS = "docs/STATUS.md"
+STEPS = "docs/HUMAN_STEPS.md"
+DESIGN = "docs/DESIGN.md"
+P5 = "docs/prp/P5-hardening.md"
+WAIVERS = "docs/reviews/WAIVERS.md"
+Texts = dict[str, str]
+
+SETTING = re.compile(r"\b(?:RELANCE_[A-Z_]+|POSTGRES_PASSWORD)")
+# Settings that no owner sets and Compose does not pass, each with its reason.
+INTERNAL = {"RELANCE_HOST_NETNS": "the launcher of the isolated CLI worker sets it itself"}
+# Ticked criteria that no single test can stand for, each with its reason.
+NO_NAMED_TEST = {"P1-01": "it is about `make check` as a whole, which runs this file too"}
+
+# Files that a documented command writes and git ignores, each with its source.
+WRITTEN = {"eval/report.json": "`make eval`"}
+
+TOP = r"relance|tests|scripts|ci|docs|tools|eval|\.github"
+FILES = re.compile(
+    rf"(?<![\w./-])(?:(?:{TOP})/[\w./{{}},-]*"  # a path below one of our directories
+    r"|(?:compose(?:\.\w+)?\.yaml|demo\.sh|Containerfile(?:\.llm)?|Makefile|\.env\.example)\b"
+    r"|[A-Z][A-Z_]+\.(?:md|sql)\b)"
+)
+MODULE = re.compile(r"python3? -m (relance(?:\.\w+)*)")
+CRITERION = re.compile(r"- \[([ x])\] (P\d-\d\d) \S")
+
+
+@cache
+def documents() -> Texts:
+    paths = [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]
+    names = [path.relative_to(ROOT).as_posix() for path in paths]
+    return {
+        name: (ROOT / name).read_text()
+        for name in names
+        if not name.startswith("docs/reviews/") or name == WAIVERS
+    }
+
+
+@cache
+def compose() -> str:
+    text = "\n".join(path.read_text() for path in sorted(ROOT.glob("compose*.yaml")))
+    return re.sub(r"(?m)^\s*#.*$", "", text)
+
+
+@cache
+def settings_read() -> frozenset[str]:
+    """Return the settings the code names as a whole string, so not those in a message."""
+    return frozenset(
+        node.value
+        for path in (ROOT / "relance").rglob("*.py")
+        for node in walk(parse(path.read_text()))
+        if isinstance(node, Constant)
+        and isinstance(node.value, str)
+        and SETTING.fullmatch(node.value)
+    )
+
+
+@cache
+def functions() -> dict[str, frozenset[str]]:
+    define = re.compile(r"(?m)^(?:async )?def (test_\w+)\(")
+    return {
+        path.relative_to(ROOT).as_posix(): frozenset(define.findall(path.read_text()))
+        for path in (ROOT / "tests").rglob("*.py")
+    }
+
+
+def setting_problems(texts: Texts, composed: str, read: frozenset[str]) -> list[str]:
+    owner = set(re.findall(r"\$\{([A-Z_]+)", composed))
+    passed = set(re.findall(r"(?m)^\s+(RELANCE_[A-Z_]+):", composed))
+    named = {name: set(SETTING.findall(text)) for name, text in texts.items()}
+    named[".env.example"] = set(SETTING.findall((ROOT / ".env.example").read_text()))
+    found = [
+        f"{document} names {setting}, which nothing uses"
+        for document, settings in named.items()
+        for setting in settings
+        # RELANCE_LLM_* stands for every setting that begins that way.
+        if not any(
+            known == setting or setting.endswith("_") and known.startswith(setting)
+            for known in owner | read
+        )
+    ]
+    found += [f"{name} is not in {STEPS}" for name in owner - named[STEPS]]
+    found += [f"Compose passes {name}, which no code reads" for name in passed - read]
+    unset = read - passed - owner - set(INTERNAL)
+    found += [f"{name} is documented nowhere" for name in unset - named[STEPS] - named[DESIGN]]
+    return sorted(found)
+
+
+def expand(path: str) -> list[str]:
+    """Expand a/{b,c} like a shell."""
+    parts = re.split(r"\{([^}]*)\}", path)
+    choices = [part.split(",") if index % 2 else [part] for index, part in enumerate(parts)]
+    return ["".join(choice) for choice in product(*choices)]
+
+
+def path_problems(texts: Texts) -> list[str]:
+    found = []
+    for document, text in texts.items():
+        for match in set(FILES.findall(text)):
+            for path in expand(match.rstrip(".,-")):
+                # A bare name such as EVAL.md may stand for the document in docs/.
+                places = (ROOT / path, ROOT / "docs" / path)
+                if path not in WRITTEN and not any(place.exists() for place in places):
+                    found.append(f"{document} names {path}, which does not exist")
+        for module in set(MODULE.findall(text)):
+            path = ROOT / module.replace(".", "/")
+            if not path.with_suffix(".py").is_file() and not (path / "__main__.py").is_file():
+                found.append(f"{document} runs {module}, which does not exist")
+    return sorted(found)
+
+
+@cache
+def outline(text: str) -> tuple[list[str], frozenset[str]]:
+    """Return the link targets of a document and its anchors, named as GitHub names them."""
+    links: list[str] = []
+    titles: list[str] = []
+    anchors: list[str] = []
+    tokens = MarkdownIt("commonmark").enable("table").parse(text)
+    for before, token in zip([None, *tokens], tokens, strict=False):
+        children = token.children or []
+        links += [str(child.attrs["href"]) for child in children if child.type == "link_open"]
+        if before is not None and before.type == "heading_open":
+            title = "".join(child.content for child in children)
+            slug = re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+            repeats = titles.count(slug)
+            titles.append(slug)
+            anchors.append(f"{slug}-{repeats}" if repeats else slug)
+    return links, frozenset(anchors)
+
+
+def link_problems(texts: Texts) -> list[str]:
+    found = []
+    for document, text in texts.items():
+        for link in outline(text)[0]:
+            if re.match(r"[a-z]+:", link):
+                continue
+            path, _, anchor = link.partition("#")
+            target = ((ROOT / document).parent / path).resolve() if path else ROOT / document
+            name = target.relative_to(ROOT).as_posix()
+            if not target.exists():
+                found.append(f"{document} links to {link}, which does not exist")
+            elif anchor and anchor not in outline(texts.get(name, ""))[1]:
+                found.append(f"{document} links to {link}, which has no such heading")
+    return found
+
+
+def named_test_problems(texts: Texts, tests: dict[str, frozenset[str]]) -> list[str]:
+    """In docs/prp/ each test must be in the file named before it. Elsewhere, in any file."""
+    found = []
+    anywhere = frozenset[str]().union(*tests.values())
+    for document, text in texts.items():
+        strict = document.startswith("docs/prp/")
+        for line in text.splitlines():
+            defined: frozenset[str] = frozenset() if strict else anywhere
+            for file, test in re.findall(r"`(?:(tests/[\w/]+\.py)|(test_\w+))`", line):
+                if file and strict:
+                    defined = tests.get(file, frozenset())
+                elif test and test not in defined:
+                    found.append(f"{document} names {test}, which is not where it says")
+    return found
+
+
+def criterion_problems(texts: Texts) -> list[str]:
+    found = []
+    for document, text in texts.items():
+        phase = re.match(r"docs/prp/(P\d)", document)
+        if phase is None:
+            continue
+        section = text.partition("\n## Acceptance criteria\n")[2].partition("\n## ")[0]
+        _, *entries = re.split(r"(?m)^(?=[-*+] )", section)
+        done: list[str] = []
+        left: list[str] = []
+        for entry in entries:
+            head, _, note = entry.partition("\n")
+            match = CRITERION.match(head)
+            if match is None or not match[2].startswith(phase[1]):
+                found.append(f"{document}: not a criterion: {head}")
+                continue
+            ticked, name = match[1] == "x", match[2]
+            (done if ticked else left).append(name)
+            named = re.search(r"`(?:test_\w+|tests/smoke/check_\w+\.sh)`", note)
+            if ticked and not (note.startswith("  - Test") and named or name in NO_NAMED_TEST):
+                found.append(f"{name} is ticked without a named test")
+            if not ticked and not re.match(r"  - Open: \S", note):
+                found.append(f"{name} is open without a reason")
+        expected = [f"{phase[1]}-{number:02}" for number in range(1, len(done + left) + 1)]
+        if not done or sorted(done + left) != expected:
+            found.append(f"{document}: the criteria are not numbered from 01 without gaps")
+        row = re.search(
+            rf"(?m)^\| \[{phase[1]} [^|]*\| (\d+) of (\d+) \| ([^|]*)\|$", texts[STATUS]
+        )
+        if row is None or (int(row[1]), int(row[2])) != (len(done), len(done + left)):
+            found.append(
+                f"{STATUS} does not count {len(done)} of {len(done + left)} for {document}"
+            )
+        elif re.findall(r"P\d-\d\d", row[3]) != sorted(left):
+            found.append(f"{STATUS} does not list the open criteria of {document}")
+    return found
+
+
+def revision_problems(texts: Texts) -> list[str]:
+    head = ScriptDirectory(str(ROOT / "relance/db/migrations")).get_current_head()
+    places = {STATUS: r"`main` is now at (\d{4})", STEPS: r"\) to revision (\d{4}):"}
+    return [
+        f"{document} does not say that the newest revision is {head}"
+        for document, pattern in places.items()
+        if re.findall(pattern, texts[document]) != [head]
+    ]
+
+
+def problems(
+    texts: Texts,
+    composed: str | None = None,
+    read: frozenset[str] | None = None,
+    tests: dict[str, frozenset[str]] | None = None,
+) -> list[str]:
+    return [
+        *setting_problems(texts, composed or compose(), read or settings_read()),
+        *path_problems(texts),
+        *link_problems(texts),
+        *named_test_problems(texts, tests or functions()),
+        *criterion_problems(texts),
+        *revision_problems(texts),
+    ]
+
+
+def test_the_documents_match_the_code() -> None:
+    assert problems(documents()) == []
+
+
+@pytest.mark.parametrize(
+    "document,old,new,problem",
+    [
+        # A setting renamed in the documents, or one the owner can set left out of the steps.
+        (STEPS, "RELANCE_RETENTION_DAYS", "RELANCE_BODY_DAYS", "RELANCE_BODY_DAYS, which nothing"),
+        (STEPS, "RELANCE_RETENTION_DAYS", "it", "RELANCE_RETENTION_DAYS is not in"),
+        (DESIGN, "RELANCE_LLM_BASE_URL", "RELANCE_LLM_URL", "RELANCE_LLM_BASE_URL is documented"),
+        # Broken files, modules, links and anchors.
+        (STEPS, "tests/integration/test_signal_contract.py", "tests/contract.py", "contract.py"),
+        (DESIGN, "{ingest,extraction,", "{ingest,extract,", "relance/extract,"),
+        (STEPS, "-m relance.web.auth", "-m relance.web.login", "relance.web.login"),
+        (STEPS, "](STATUS.md)", "](STATE.md)", "links to STATE.md"),
+        (STATUS, "](#known-defects-on-main)", "](#defects)", "#defects, which has no such"),
+        (DESIGN, "\n## Q5. Identity\n", "\n## STATUS.md\n[x](#q5-identity)\n", "#q5-identity"),
+        # Named tests, and the file they are said to be in.
+        (WAIVERS, "`test_a_planted_type_", "`test_the_planted_type_", "test_the_planted_type_"),
+        (P5, "test_purge_db.py", "test_backup_db.py", "test_an_interrupted_purge_completes"),
+        # Criteria without evidence or a reason.
+        (P5, "\n## PRs\n", "\n- [ ] P5-12 New.\n\n## PRs\n", "P5-12 is open without a reason"),
+        (P5, "\n## PRs\n", "\n- [x] P5-12 New.\n\n## PRs\n", "P5-12 is ticked without"),
+        (P5, "\n## PRs\n", "\n* New.\n\n## PRs\n", "not a criterion: * New."),
+        (P5, "  - Open: ", "  - Open:\n", "P5-11 is open without a reason"),
+        (P5, "- [ ] P5-10", "- [x] P5-10", "does not count 10 of 11"),
+        (P5, "- [x] P5-09", "- [x] P5-08", "not numbered from 01"),
+        (STATUS, "| P5-10, P5-11 |", "| P5-10 |", "does not list the open criteria"),
+        # The revision.
+        (STATUS, "`main` is now at 00", "`main` is now at 10", "newest revision"),
+        (STEPS, ") to revision 00", ") to revision 10", "newest revision"),
+    ],
+)
+def test_a_wrong_document_is_caught(document: str, old: str, new: str, problem: str) -> None:
+    assert old in documents()[document]
+    changed = documents() | {document: documents()[document].replace(old, new)}
+    assert any(problem in found for found in problems(changed))
+
+
+def test_a_change_of_the_code_is_caught() -> None:
+    name, other = "RELANCE_RETENTION_DAYS", "RELANCE_BODY_DAYS"
+    renamed = settings_read() - {name} | {other}
+    composed = compose().replace(name, other)
+    for each in (
+        problems(documents(), read=renamed),
+        problems(documents(), composed=composed),
+        problems(documents(), composed=composed, read=renamed),
+    ):
+        assert any(name in found or other in found for found in each)
+    file = "tests/integration/test_purge_db.py"
+    test = "test_an_interrupted_purge_completes_after_a_restart"
+    removed = functions() | {file: functions()[file] - {test}}
+    assert problems(documents(), tests=removed) == [
+        f"docs/prp/P5-hardening.md names {test}, which is not where it says"
+    ]
+
+
+def test_every_exception_is_still_needed() -> None:
+    assert set(INTERNAL) <= settings_read() - set(re.findall(r"RELANCE_\w+", compose()))
+    everything = "\n".join(documents().values())
+    assert all(path in everything and not path.startswith("docs/") for path in WRITTEN)
+    prps = [text for name, text in documents().items() if name.startswith("docs/prp/")]
+    for name in NO_NAMED_TEST:
+        (entry,) = re.findall(rf"(?m)^- \[x\] {name} .*\n(.*)$", "\n".join(prps))
+        assert "`test_" not in entry

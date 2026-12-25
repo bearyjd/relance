@@ -11,6 +11,7 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction and drafts stay off on a real account until you decide. No setting turns them on there |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
 | The `test` check has a limit of 15 minutes and has taken more than 14 | A slow run fails for no real reason and blocks merging. Raising `timeout-minutes` for `test` in `.github/workflows/ci.yml` is a [gate change](#changing-a-gate) |
+| Is P5-10, documents that match the code, met? A test checks the names in them. The sentences were only read | The definition of done stays unmet until you accept this or say what is missing |
 | Does "90 days" count from when Relance stored a message, as built, or from when it was sent? | An imported old chat is kept 90 days from the import |
 
 **Before you enable real conversations,** set up [backups](#backups), or there are none. Delete-for-everyone and
@@ -30,7 +31,10 @@ simulated account, a rule-based stand-in for a model turns their messages into i
 candidates, and `done`, `snooze` and `approve` are typed in the simulated Note to Self.
 
 Open `http://localhost:8000` and sign in with `relance-simulator`. Choose a fictional conversation in
-Settings. Only this address is published, and only on this computer. Each container has memory, CPU
+Settings. Only this address is published, and only on this computer. To use another port, set
+`RELANCE_PORT` in `.env`, and `RELANCE_WEB_ORIGIN` to the new address for the links in highlights.
+`RELANCE_FAKE_SIGNAL_MODE` makes the simulated Signal fail, in one of the ways listed in the
+[contract](signal-cli-contract.md#simulator). Each container has memory, CPU
 and process limits. Rootless Podman can apply them only if `podman info` lists `cpu`, `memory` and
 `pids` under `cgroupControllers`. Before you go on, remove the
 simulator and its data:
@@ -167,7 +171,8 @@ You also get the fixed text `Relance: intake interrupted, check Signal` after th
 after ingest stops or loses its database, or when the link fails and `check Signal link` was already
 sent since the last message: messages on their way at that moment may be missing from
 Relance, so look at Signal itself. It comes at the next full hour (UTC), at most once an hour, and
-only if the gateway is running then. Your own `up -d` causes one too.
+only if the gateway is running then. Your own `up -d` causes one too. If it comes every hour, signal-cli may
+answer but refuse to start receiving: check its log.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
 ### Getting notified of highlights
@@ -419,6 +424,8 @@ From a version before 22 December 2026 (database revision 0015 or earlier) to re
 - Message text is erased for good 90 days after Relance stored it, counted from before the upgrade too.
   To keep it longer, set `RELANCE_RETENTION_DAYS` in `.env` **before** you start the new version.
 - Wrong passwords are now counted in the database, so restarting the web service does not reset the limit.
+- With an ntfy topic set, you also get `Relance: intake interrupted, check Signal` after a start or an interruption
+  (see [step 6](#6-set-the-ntfy-topic)).
 - Logs are one JSON object per line and leave out error text. PostgreSQL's log also leaves out ordinary
   errors.
 - `python -m relance.serve` starts a service outside Compose. Do not start one with `uvicorn`, which

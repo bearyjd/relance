@@ -30,7 +30,7 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
 
 | Topic | Decision |
 |---|---|
-| Review rounds | up to three extra rounds for #80, which has merged |
+| Review rounds | up to three extra rounds each for #80 and #95; both have merged |
 
 ## Agent
 
@@ -92,14 +92,15 @@ contacts. Conversation consent controls display, and contact merge and undo only
 A browser write creates a manual note and its vault delivery row in the same transaction. The `vault`
 service (#69) writes it out.
 
-## Run of 22 to 24 December 2026
+## Run of 22 to 25 December 2026
 
 | Decision | Reason |
 |---|---|
 | The webhook sink is not built, and P3-11 is waived for that half | the owner chose vault-only output on 2026-12-15 |
 | Extraction runs only in the simulator, with the in-process `FakeLLM`; a live deployment with the setting refuses to start (#82) | whether text may go to an external provider is still the owner's decision |
 | Reviews were done by fresh Claude agents instead of Codex | that is how this run was set up; the brief allows a fresh agent as fallback reviewer |
-| A pull request with a high finding after three review rounds waits for the owner. #95 still does; #61, #74 and #80 did until they merged | the brief's stop rule |
+| A pull request with a high finding after three review rounds waits for the owner. #61, #74, #80 and #95 did; all have merged | the brief's stop rule |
+| P5-10 stays open although a test now checks the names in the documents | no test can show that a sentence is true, and only the owner can accept that |
 
 ## Commands and relay (#58, #62, #66, #70)
 
@@ -136,6 +137,22 @@ service (#69) writes it out.
 | Corrections stay in their conversation and count only while the item shows that decision | real text must not cross prompts, and an undone decision must not teach |
 | Only an open `fyi` ages out, not a snoozed one | STATE_MACHINES.md draws no such step |
 | Still open clears "maybe done", on the web only | without it the owner could only close or dismiss the item; a new command would widen the grammar |
+
+## Short wait, call limit and time windows (#101, #102, #103)
+
+| Decision | Reason |
+|---|---|
+| A fixed list of English phrases decides what is urgent | local and repeatable, and no model reads the text for it |
+| A VIP counts only as the author of a waiting message; urgent text counts whoever wrote it, you included | DESIGN.md speaks of the text, not the sender |
+| At most one short wait in 10 minutes for a conversation, failed tries included, kept in memory | a stream of urgent messages must still be batched, and a try may have used the model |
+| If the waiting text cannot be read, the normal wait applies | a read failure must not start or block extraction |
+| `crm.vip_waiting` answers yes or no | the worker gets no right to read contacts |
+| One limit for extraction and drafts, 200 calls a day by default | one budget is simpler; the number is a judgment for one person, not a measurement |
+| Every try counts, before the call | the other order could pass the limit after a crash |
+| The limit is checked before work is leased | no message is read while no call is left |
+| A clock that goes back keeps the count, and the replaced day is kept in `later_day` | a wrong clock must not reset the limit |
+| The review window is 720 hours and "Recently closed" 168 hours | PostgreSQL counts days on the calendar of the session's time zone, which any role can set |
+| The call limit, digests, quiet hours and due dates still follow the owner's calendar day | they are meant to |
 
 ## Item rules and order of Today (#94, #96)
 
@@ -175,6 +192,22 @@ service (#69) writes it out.
 | A candidate whose source was edited is left out | the sender may have edited that text away |
 | Highlights, command answers and drafts share one rule for links; email addresses become `[link]` too | two rules had drifted apart |
 
+## Intake notice (#99)
+
+| Decision | Reason |
+|---|---|
+| The gateway sends it after its own start, when the ingest reader leaves, and when signal-cli drops an open subscription while the link alert is held back | in each case messages on their way may be gone, and nothing else says so |
+| It waits for the next full hour (UTC) | the gateway keeps nothing on disk, so only the clock can limit it across restarts |
+| No setting of its own | `RELANCE_NTFY_TOPIC_URL` turns it on |
+
+## Candidate search (#100)
+
+| Decision | Reason |
+|---|---|
+| Candidates are on the search page, not the review page | search posts the term, so it reaches no URL or log |
+| A candidate is found only while the review page would show its text | finding hidden text would disclose it |
+| At most 50, without further pages | the same as items and notes |
+
 ## Worker, vault and logs (#64, #69, #75)
 
 | Decision | Reason |
@@ -190,13 +223,15 @@ service (#69) writes it out.
 | The web service has no `/metrics` | it holds the only published port; Settings shows the counts |
 | Database connection limits live in one place, `relance/db/limits.py` | separate copies had drifted apart |
 
-## Providers and labelling (#59, #63)
+## Providers and labelling (#59, #63, #104)
 
 | Decision | Reason |
 |---|---|
 | Text is redacted unless `RELANCE_LLM_LOCAL=true`, a loopback address and a model not tagged `cloud` | a local address alone does not prove that a model is local |
 | The labelling page needs `RELANCE_LABELLING=true` and its own overlay | it writes message text in the clear |
 | A labelled segment is dropped whole when any source is erased, changed or unreadable | a deletion must reach the copy |
+| The overlay needs `data/labelling.env`, and the app compares where its two mounts come from (#104) | Compose follows a link at `data` itself: the first stops it at most links, the second refuses the rest |
+| A `data` that is its own disk or mount is refused too | the app cannot tell it from a link |
 
 ## WhatsApp (#60, #65, #68, #72, #76)
 
