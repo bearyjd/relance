@@ -26,7 +26,8 @@ P5 = "docs/prp/P5-hardening.md"
 WAIVERS = "docs/reviews/WAIVERS.md"
 Texts = dict[str, str]
 
-SETTING = re.compile(r"\b(?:RELANCE_[A-Z_]+|POSTGRES_PASSWORD)")
+# Names are read to their end, whatever they end in: a cut name could pass as the old one.
+SETTING = re.compile(r"\b(?:RELANCE_\w+|POSTGRES_PASSWORD\w*)")
 # Settings that no owner sets and Compose does not pass, each with its reason.
 INTERNAL = {"RELANCE_HOST_NETNS": "the launcher of the isolated CLI worker sets it itself"}
 # Ticked criteria that no single test can stand for, each with its reason.
@@ -38,15 +39,15 @@ WRITTEN = {"eval/report.json": "`make eval`"}
 TOP = r"relance|tests|scripts|ci|docs|tools|eval|\.github"
 FILES = re.compile(
     rf"(?<![\w./-])(?:(?:{TOP})/[\w./{{}},-]*"  # a path below one of our directories
-    r"|(?:compose(?:\.\w+)?\.yaml|demo\.sh|Containerfile(?:\.llm)?|Makefile|\.env\.example)\b"
-    r"|[A-Z][A-Z_]+\.(?:md|sql)\b)"
+    r"|(?:compose(?:\.[\w-]+)?\.yaml|demo\.sh|Containerfile(?:\.llm)?|Makefile|\.env\.example)\w*"
+    r"|[A-Z][\w-]+\.(?:md|sql)\w*)"
 )
-MODULE = re.compile(r"python3? -m (relance(?:\.\w+)*)")
+MODULE = re.compile(r"python3? -m (relance(?:\.[\w-]+)*)")
 CRITERION = re.compile(r"- \[([ x])\] (P\d-\d\d) \S")
 SECTION = "## Acceptance criteria"
 INTRO = "A ticked criterion names the test on `main` that proves it. An open one gives the reason."
 # A checkbox, or a line that begins with the number of a criterion: only a criterion may have one.
-LOOKS_LIKE_ONE = re.compile(r"\[[ xX]?\](?!\()|^\W*(?:\d+\W+)?P\d-\d\d\b")
+LOOKS_LIKE_ONE = re.compile(r"\[[ xX]?\](?!\()|^\W*(?:\d+\W+)?P\d-\d+\b")
 
 
 @cache
@@ -89,8 +90,8 @@ def functions() -> dict[str, frozenset[str]]:
 
 
 def setting_problems(texts: Texts, composed: str, read: frozenset[str]) -> list[str]:
-    owner = set(re.findall(r"\$\{([A-Z_]+)", composed))
-    passed = set(re.findall(r"(?m)^\s+(RELANCE_[A-Z_]+):", composed))
+    owner = set(re.findall(r"\$\{(\w+)", composed))
+    passed = set(re.findall(r"(?m)^\s+(RELANCE_\w+):", composed))
     named = {name: set(SETTING.findall(text)) for name, text in texts.items()}
     named[".env.example"] = set(SETTING.findall((ROOT / ".env.example").read_text()))
     found = [
@@ -122,8 +123,8 @@ def path_problems(texts: Texts) -> list[str]:
     for document, text in texts.items():
         for match in set(FILES.findall(text)):
             for path in expand(match.rstrip(".,-")):
-                # A bare name such as EVAL.md may stand for the document in docs/.
-                places = (ROOT / path, ROOT / "docs" / path)
+                # A bare name such as EVAL.md may stand for the document in docs/ or docs/prp/.
+                places = (ROOT / path, ROOT / "docs" / path, ROOT / "docs/prp" / path)
                 if path not in WRITTEN and not any(place.exists() for place in places):
                     found.append(f"{document} names {path}, which does not exist")
         for module in set(MODULE.findall(text)):
@@ -240,14 +241,14 @@ def criterion_problems(texts: Texts) -> list[str]:
             found.append(
                 f"{STATUS} does not count {len(done)} of {len(done + left)} for {document}"
             )
-        elif re.findall(r"P\d-\d\d", row[3]) != sorted(left):
+        elif re.findall(r"P\d-\d+", row[3]) != sorted(left):
             found.append(f"{STATUS} does not list the open criteria of {document}")
     return found
 
 
 def revision_problems(texts: Texts) -> list[str]:
     head = ScriptDirectory(str(ROOT / "relance/db/migrations")).get_current_head()
-    places = {STATUS: r"`main` is now at (\d{4})", STEPS: r"\) to revision (\d{4}):"}
+    places = {STATUS: r"`main` is now at (\w+)", STEPS: r"\) to revision (\w+):"}
     return [
         f"{document} does not say that the newest revision is {head}"
         for document, pattern in places.items()
@@ -280,12 +281,18 @@ def test_the_documents_match_the_code() -> None:
     [
         # A setting renamed in the documents, or one the owner can set left out of the steps.
         (STEPS, "RELANCE_RETENTION_DAYS", "RELANCE_BODY_DAYS", "RELANCE_BODY_DAYS, which nothing"),
+        (STEPS, "RELANCE_RETENTION_DAYS", "RELANCE_RETENTION_DAYS2", "DAYS2, which nothing"),
+        (STEPS, "RELANCE_RETENTION_DAYS", "RELANCE_RETENTION_DAYSx", "DAYSx, which nothing"),
+        (STEPS, "POSTGRES_PASSWORD", "POSTGRES_PASSWORD2", "PASSWORD2, which nothing"),
         (STEPS, "RELANCE_RETENTION_DAYS", "it", "RELANCE_RETENTION_DAYS is not in"),
         (DESIGN, "RELANCE_LLM_BASE_URL", "RELANCE_LLM_URL", "RELANCE_LLM_BASE_URL is documented"),
         # Broken files, modules, links and anchors.
         (STEPS, "tests/integration/test_signal_contract.py", "tests/contract.py", "contract.py"),
         (DESIGN, "{ingest,extraction,", "{ingest,extract,", "relance/extract,"),
         (STEPS, "-m relance.web.auth", "-m relance.web.login", "relance.web.login"),
+        (STEPS, "-m relance.web.auth", "-m relance.web.auth-2", "relance.web.auth-2"),
+        (STEPS, "compose.yaml", "compose.yaml2", "compose.yaml2, which"),
+        ("docs/BUILD_BRIEF.md", "P5-hardening.md", "P5-hardened.md", "P5-hardened.md, which"),
         (STEPS, "](STATUS.md)", "](STATE.md)", "links to STATE.md"),
         (STATUS, "](#known-defects-on-main)", "](#defects)", "#defects, which has no such"),
         (DESIGN, "\n## Q5. Identity\n", "\n## STATUS.md\n[x](#q5-identity)\n", "#q5-identity"),
@@ -305,11 +312,14 @@ def test_the_documents_match_the_code() -> None:
         (P5, "\n## PRs\n", "\n## More criteria\n- [ ] New.\n\n## PRs\n", "in its place: - [ ]"),
         (P5, "\n## PRs\n", "\n## PRs\nP5-12 New, not done.\n", "in its place: P5-12 New"),
         (P5, "\n## PRs\n", "\n## PRs\n| **P5-12** | New |\n", "in its place: | **P5-12**"),
+        (P5, "\n## PRs\n", "\n## PRs\nP5-123 New, not done.\n", "in its place: P5-123"),
         (P5, "  - Open: ", "  - Open:\n", "P5-11 is open without a reason"),
         (P5, "- [ ] P5-10", "- [x] P5-10", "does not count 10 of 11"),
         (P5, "- [x] P5-09", "- [x] P5-08", "not numbered from 01"),
         (STATUS, "| P5-10, P5-11 |", "| P5-10 |", "does not list the open criteria"),
+        (STATUS, "| P5-10, P5-11 |", "| P5-101, P5-11 |", "does not list the open criteria"),
         # The revision.
+        (STATUS, "` is now at 00", "` is now at 100", "newest revision"),
         (STATUS, "`main` is now at 00", "`main` is now at 10", "newest revision"),
         (STEPS, ") to revision 00", ") to revision 10", "newest revision"),
     ],
@@ -325,8 +335,11 @@ def test_a_plan_outside_the_phases_is_caught() -> None:
     assert problems(changed) == ["docs/prp/extra.md is not named after a phase"]
 
 
-def test_a_change_of_the_code_is_caught() -> None:
-    name, other = "RELANCE_RETENTION_DAYS", "RELANCE_BODY_DAYS"
+@pytest.mark.parametrize(
+    "other", ["RELANCE_BODY_DAYS", "RELANCE_RETENTION_DAYS2", "RELANCE_RETENTION_DAYSx"]
+)
+def test_a_setting_renamed_in_the_code_is_caught(other: str) -> None:
+    name = "RELANCE_RETENTION_DAYS"
     renamed = settings_read() - {name} | {other}
     composed = compose().replace(name, other)
     for each in (
@@ -335,6 +348,17 @@ def test_a_change_of_the_code_is_caught() -> None:
         problems(documents(), composed=composed, read=renamed),
     ):
         assert any(name in found or other in found for found in each)
+
+
+@pytest.mark.parametrize("name", ["RELANCE_PORT", "RELANCE_NTFY_TOPIC_URL"])
+@pytest.mark.parametrize("end", ["2", "x", "_NEW"])
+def test_a_setting_renamed_only_in_env_is_caught(name: str, end: str) -> None:
+    composed = compose().replace(f"${{{name}", f"${{{name}{end}")
+    assert composed != compose()
+    assert f"{name}{end} is not in {STEPS}" in problems(documents(), composed=composed)
+
+
+def test_a_removed_test_is_caught() -> None:
     file = "tests/integration/test_purge_db.py"
     test = "test_an_interrupted_purge_completes_after_a_restart"
     removed = functions() | {file: functions()[file] - {test}}
