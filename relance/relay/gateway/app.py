@@ -215,6 +215,17 @@ def create_app(
         self_ended = True
         self_wake.set()
 
+    async def link_lost(*, subscribed: bool) -> None:
+        told = False
+        try:
+            if link_health is not None:
+                told = await link_health.unavailable()
+        finally:  # The reader may leave during the alert, which then may not have been sent.
+            # An earlier link alert, such as one for silence, hides this one. What signal-cli had
+            # not handed over is gone all the same. Without a subscription nothing was on its way.
+            if restarts is not None and subscribed and not told:
+                restarts.interrupted()
+
     async def ingest_frames() -> AsyncGenerator[bytes, None]:
         try:
             async with aclosing(adapter.events()) as events:
@@ -236,8 +247,7 @@ def create_app(
                                     pending.cancel()
                                     await asyncio.gather(pending, return_exceptions=True)
                     except StopAsyncIteration:
-                        if link_health is not None:
-                            await link_health.unavailable()
+                        await link_lost(subscribed=True)
                         return
                     if link_health is not None:
                         link_health.received()
@@ -250,12 +260,11 @@ def create_app(
                         hold(frame)
         except (SignalUnavailable, TimeoutError) as error:
             log_event(logger, logging.INFO, "signal_stream_ended", error=type(error))
-            if link_health is not None:
-                await link_health.unavailable()
+            await link_lost(subscribed=not isinstance(error, SignalNotReached))
             return
-        except (asyncio.CancelledError, GeneratorExit):
-            # The reader left, so ingest stopped or lost its database. What it had not stored is
-            # gone. When signal-cli goes away instead, the link alert says so.
+        except BaseException:
+            # The reader left, so ingest stopped or lost its database, or the stream broke here.
+            # What was not stored is gone.
             if restarts is not None:
                 restarts.interrupted()
             raise

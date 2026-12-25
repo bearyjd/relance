@@ -57,11 +57,13 @@ class LinkHealth:
     def received(self) -> None:
         self._incident = False
 
-    async def unavailable(self) -> None:
+    async def unavailable(self) -> bool:
+        """Raise the alert, unless one was raised since the last message. True if it was tried."""
         if not self._endpoint or self._incident:
-            return
+            return False
         self._incident = True
         await publish(self._endpoint, ALERT, "Signal link alert delivery failed")
+        return True
 
 
 class RestartNotice:

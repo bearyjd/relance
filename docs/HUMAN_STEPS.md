@@ -164,7 +164,8 @@ time with `RELANCE_SIGNAL_SILENCE_SECONDS` (default 86400). A quiet account can 
 The timer runs only while ingest is connected.
 
 You also get the fixed text `Relance: intake interrupted, check Signal` after the gateway starts, or
-after ingest stops or loses its database: messages on their way at that moment may be missing from
+after ingest stops or loses its database, or when the link fails and `check Signal link` was already
+sent since the last message: messages on their way at that moment may be missing from
 Relance, so look at Signal itself. It comes at the next full hour (UTC), at most once an hour, and
 only if the gateway is running then. Your own `up -d` causes one too.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).

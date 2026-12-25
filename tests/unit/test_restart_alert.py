@@ -17,7 +17,7 @@ from starlette.types import Message, Scope
 from relance.relay.gateway import link_health
 from relance.relay.gateway.app import GatewayTokens, create_app, from_env
 from relance.relay.gateway.link_health import ALERT, INTERRUPTED, LinkHealth
-from relance.relay.gateway.signal import SignalAdapter, SignalUnavailable
+from relance.relay.gateway.signal import SignalAdapter, SignalNotReached, SignalUnavailable
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
 TOKENS = GatewayTokens("example-ingest-" * 3, "example-self-" * 3, "example-send-" * 3)
@@ -158,15 +158,18 @@ class Link(SignalAdapter):
     def __init__(self) -> None:
         super().__init__(Path("unused"), OWNER)
         self.failed = asyncio.Event()
+        self.reachable = True
 
     async def events(self) -> AsyncIterator[Any]:  # type: ignore[override]
+        if not self.reachable:
+            raise SignalNotReached("Example failure")
         yield "ingest", {"text": "Example"}
         await self.failed.wait()
         raise SignalUnavailable("Example failure")
 
 
 @asynccontextmanager
-async def reading(app: FastAPI) -> AsyncIterator[list[bytes]]:
+async def reading(app: FastAPI, *, message: bool = True) -> AsyncIterator[list[bytes]]:
     """Ingest attached to its stream. It leaves at the end, unless the stream ended first."""
     scope: Scope = {
         "type": "http",
@@ -193,7 +196,7 @@ async def reading(app: FastAPI) -> AsyncIterator[list[bytes]]:
     stream = asyncio.create_task(app(scope, receive, send))
     try:
         async with asyncio.timeout(2):
-            await arrived.wait()
+            await (arrived.wait() if message else asyncio.wait({stream}))
         yield received
     finally:
         leave.set()
@@ -252,6 +255,80 @@ def test_a_failed_link_raises_the_link_alert_alone(
 
     play(run())
     assert [request.content for request in requests] == [NOTICE, ALERT.encode()]
+
+
+@pytest.mark.parametrize("ntfy_answers", [True, False])
+def test_a_link_that_fails_after_a_silence_alert_is_told_once(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, ntfy_answers: bool
+) -> None:
+    status = 200 if ntfy_answers else 500
+    requests = fake_ntfy(monkeypatch, lambda request: httpx2.Response(status))
+
+    async def run() -> None:
+        link = Link()
+        app = create_app(link, TOKENS, LinkHealth(0.05, TOPIC), restart_topic=TOPIC)
+        async with app.router.lifespan_context(app):
+            await clock.advance(HOUR)
+            async with reading(app):
+                while len(requests) < 2:  # The silence alert, which holds back the next one.
+                    await real_sleep(0.01)
+                link.failed.set()
+                await settle()
+            link.reachable = False
+            for _ in range(3):  # signal-cli stays away, so nothing more can be lost.
+                async with reading(app, message=False):
+                    await settle()
+                await clock.advance(HOUR)
+
+    play(run())
+    assert [request.content for request in requests] == [NOTICE, ALERT.encode(), NOTICE]
+
+
+def test_a_reader_leaving_during_the_link_alert_is_told_later(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stall(request: httpx2.Request) -> httpx2.Response:
+        if request.content == ALERT.encode():
+            await asyncio.Event().wait()
+        return httpx2.Response(200)
+
+    requests = fake_ntfy(monkeypatch, stall)
+
+    async def run() -> None:
+        link = Link()
+        app = create_app(link, TOKENS, LinkHealth(60, TOPIC), restart_topic=TOPIC)
+        async with app.router.lifespan_context(app):
+            await clock.advance(HOUR)
+            async with reading(app):
+                link.failed.set()
+                await settle()
+            await clock.advance(HOUR)
+
+    play(run())
+    assert [request.content for request in requests] == [NOTICE, ALERT.encode(), NOTICE]
+
+
+def test_an_unexpected_stream_error_is_told_too(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests = fake_ntfy(monkeypatch)
+
+    class Broken(Link):
+        async def events(self) -> AsyncIterator[Any]:  # type: ignore[override]
+            yield "ingest", {"text": "Example"}
+            raise RuntimeError("Example defect")
+
+    async def run() -> None:
+        app = create_app(Broken(), TOKENS, LinkHealth(60, TOPIC), restart_topic=TOPIC)
+        async with app.router.lifespan_context(app):
+            await clock.advance(HOUR)
+            with pytest.raises(ExceptionGroup):
+                async with reading(app):
+                    await settle()
+            await clock.advance(HOUR)
+
+    play(run())
+    assert [request.content for request in requests] == [NOTICE, NOTICE]
 
 
 def unreachable(request: httpx2.Request) -> httpx2.Response:
