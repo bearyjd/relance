@@ -87,6 +87,9 @@ ones you use every time you run `up`, or they are switched off. Never repeat `co
 
 ## 2. Link the device
 
+**Read [what you risk by linking Signal](RISKS.md) first.** From this step on, this computer can read all your new
+Signal messages, not only the chats you enable, and can send as you.
+
 Install [signal-cli v0.14.11](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
 Set `SIGNAL_STATE` to a private directory outside the checkout, and `SIGNAL_SOCKET_DIR` to the same
 path as `RELANCE_LIVE_SOCKET_DIR`. Then link it as a device:
