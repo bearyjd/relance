@@ -9,14 +9,13 @@ person or conversation, log your security-relevant actions, and make encrypted b
 open loops and drafts replies **only in the simulator**, with a rule-based stand-in for a model. On a
 real account extraction stays off. There, the only item a message creates by itself is "Voice note from" a contact.
 
-**The build has stopped here.** Every roadmap item that does not wait for the owner is merged, except one test for
-the gateway, [#95](https://github.com/bearyjd/relance/pull/95). The definition of done in the brief is not met: three
-acceptance criteria are open, one of them waived in part.
+**The build has stopped here.** Every roadmap item that does not wait for the owner is merged. The
+definition of done in the brief is not met: three acceptance criteria are open, one of them waived in part.
 
 ## Done in this run
 
-Thirty-eight pull requests merged from 22 to 24 December, from #58 to #97: thirty-six with code or tests, below,
-and the documents in #77 and #92. The first sixteen:
+Forty pull requests merged from 22 to 25 December, from #58 to #98: thirty-seven with code or tests, below,
+and the documents in #77, #92 and #98. The first sixteen:
 
 | PR | What it added |
 |---|---|
@@ -49,12 +48,13 @@ Since [#77](https://github.com/bearyjd/relance/pull/77):
 | [#90](https://github.com/bearyjd/relance/pull/90) | `age`-encrypted backups, and a restore into an isolated copy |
 | [#80](https://github.com/bearyjd/relance/pull/80) | Audit log, shown as Activity log. Also closes a hole in every database function: see [below](#a-security-fix-to-know-about) |
 | [#93](https://github.com/bearyjd/relance/pull/93) | Tests for P1-07, P1-13, P2-12 and P2-16 |
+| [#95](https://github.com/bearyjd/relance/pull/95) | A test that the gateway, which holds every message before the allowlist applies, keeps no trace of one. No leak was found |
 | [#94](https://github.com/bearyjd/relance/pull/94) | Voice note items, and "maybe done" from your reaction, both without a model |
 | [#96](https://github.com/bearyjd/relance/pull/96) | Today ordered by the item score |
 | [#97](https://github.com/bearyjd/relance/pull/97) | The notes volume renamed, so that `down -v` removes it |
 
 Reviews in this run were done by fresh Claude agents, not by Codex or any other independent model family.
-A pull request got at most three rounds; the owner allowed up to three more each for #61, #74 and #80. The reports are
+A pull request got at most three rounds; the owner allowed up to three more each for #61, #74, #80 and #95. The reports are
 not in `reviews/`; open findings and accepted limits are listed below and in [WAIVERS](reviews/WAIVERS.md).
 
 | Phase | Criteria with a passing test | Open |
@@ -83,7 +83,6 @@ migrations to it.
 |---|---|---|
 | External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any real model, and so extraction and drafts on a real account |
 | [#13](https://github.com/bearyjd/relance/pull/13), fix for two high-severity gaps in the merge checks | Changes gate files, so only the owner can merge it. Until then both gaps are open on `main` (see [Known defects](#known-defects-on-main)) | No feature, but trust in green checks: merge it before other pull requests |
-| [#95](https://github.com/bearyjd/relance/pull/95), a test that the gateway keeps no trace of messages | Open after three review rounds, with one high finding: the test never let the link fall silent with a message in hand. Later commits, from `c97bc80` on, are meant to close it, and no review of them is recorded on GitHub. No leak was found in the gateway | A review of the later commits, then the merge. Until then P1-07 is proven for ingest and everything after it. For the gateway, tests check only its log, on some paths, and its metrics |
 | Real accounts | Only the owner can link Signal, export a WhatsApp chat or run a bridge: [HUMAN_STEPS](HUMAN_STEPS.md) | Every item under [Untested](#untested-against-real-services) |
 
 Also open: dependency updates [#15](https://github.com/bearyjd/relance/pull/15) and

@@ -469,12 +469,15 @@ All of this runs only in the simulator today.
 
 ## Tests
 
-- **Open, medium:** the replay behind P1-07 feeds ingest directly and skips the gateway, which holds every message in
-  clear before the allowlist applies. For the gateway, `tests/smoke/check_zz_observability.sh` and
-  `test_self_messages_wait_for_the_relay` check its log on some paths, and the first also its metrics. #95 adds the
-  wider test. It is not merged: after three rounds one high finding was left, that it never let the link fall silent
-  with a message in hand. Later commits, from `c97bc80` on, are meant to close it, and no review of them is recorded.
-  No leak was found in the gateway.
+- Closed in #95: the replay behind P1-07 feeds ingest directly and skips the gateway, which holds every message in
+  clear before the allowlist applies. `tests/invariants/test_gateway_keeps_nothing.py` now drives the gateway itself, on its
+  normal and error paths. No leak was found. Its limits:
+  - Files and processes are watched through Python audit events, so a C extension that writes without raising one would
+    not be seen. SQLite is covered.
+  - Network connections other than the ntfy request are not watched.
+  - What the gateway keeps in memory for the relay is by design and is not examined.
+  - That a leak at each branch fails a test was checked once, with instrumentation that is not committed. A branch
+    added to the gateway later needs its own case.
 - **Open, medium:** the `test` job took 14 min 19 s of its 15 minutes on `16f1470`. Runs on 24 December
   took about 7 to 14 minutes. The limit is in a frozen workflow file.
 

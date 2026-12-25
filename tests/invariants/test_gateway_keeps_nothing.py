@@ -697,9 +697,10 @@ def surrounded(answer: Reply, method: str) -> Reply:
     "name,ntfy",
     [
         pytest.param(name, ntfy, id=f"{name}, {setting}" if operation == "events" else name)
-        for name, (operation, *_) in BAD_ANSWERS.items()
+        for name, (operation, _, _, said) in BAD_ANSWERS.items()
         for setting, ntfy in LINK_HEALTH.items()
-        if ntfy is None or operation == "events"  # Nothing else uses link health.
+        # Nothing else uses link health, and a time-out has nothing in it to give away.
+        if ntfy is None or (operation == "events" and said != UNANSWERED)
     ],
 )
 def test_a_bad_answer_fails_without_a_trace(
@@ -729,10 +730,11 @@ def test_a_bad_answer_fails_without_a_trace(
         path = tmp_path / "signal.sock"
         async with daemon(path, script), asyncio.timeout(10):
             adapter = SignalAdapter(path, OWNER)
-            with pytest.raises(SignalUnavailable) as error:
-                await call(adapter)
-            assert str(error.value) == said
-            watch.raised(error.value)
+            if health is None:  # The adapter alone does the same with it.
+                with pytest.raises(SignalUnavailable) as error:
+                    await call(adapter)
+                assert str(error.value) == said
+                watch.raised(error.value)
 
             app = create_app(adapter, TOKENS, health, verify_owner_on_startup=operation == "verify")
             if operation == "verify":
