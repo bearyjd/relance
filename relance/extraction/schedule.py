@@ -10,9 +10,10 @@ INITIAL_RETRY = timedelta(minutes=1)
 MAX_RETRY = timedelta(minutes=30)
 # A wrong match costs one earlier pass, so these stay simple. English only, like the simulator.
 URGENT = re.compile(
-    r"\b(?:urgent(?:ly)?|asap|as soon as possible|emergency|deadline|right away|immediately|tonight"
-    r"|(?:by|before|until|due)\s+(?:on\s+|the\s+)?(?:today|tomorrow|noon|midnight|eod|cob|end\s+of"
-    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|\d{1,2}(?::\d\d|\s?[ap]m)|\d{4}-\d\d-\d\d))\b",
+    r"\b(?:urgent(?:ly)?|asap|as soon as possible|emergency|deadlines?|right away|immediately"
+    r"|tonight|(?:by|before|until|due)\s+(?:on\s+|the\s+)?(?:today|tomorrow|noon|midnight|eod|cob"
+    r"|end\s+of|(?:mon|tues|wednes|thurs|fri|satur|sun)day"
+    r"|\d{1,2}(?:(?::\d\d)?\s?[ap]\.?m|:\d\d)|\d{4}-\d\d-\d\d))\b",
     re.IGNORECASE,
 )
 
