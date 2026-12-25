@@ -128,9 +128,9 @@ class CandidateStore:
                     SELECT id, status FROM knowledge.candidates
                      WHERE NOT source_redacted AND (
                           (status = 'pending' AND updated_at
-                             <= COALESCE(%(now)s::timestamptz, now()) - interval '30 days')
+                             <= COALESCE(%(now)s::timestamptz, now()) - interval '720 hours')
                        OR (status = 'rejected' AND decided_at
-                             <= COALESCE(%(now)s::timestamptz, now()) - interval '30 days'
+                             <= COALESCE(%(now)s::timestamptz, now()) - interval '720 hours'
                           AND (subject <> '' OR body <> '' OR original_subject IS NOT NULL
                                OR original_body IS NOT NULL))
                      )

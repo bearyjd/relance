@@ -33,9 +33,9 @@ CANDIDATES = """
             (extract(epoch FROM candidate.created_at) * 1000000)::bigint, candidate.ref
            ) > (%(after_at)s::bigint, %(after_key)s::bigint))
        AND ((candidate.status = 'pending'
-             AND candidate.updated_at > clock_timestamp() - interval '30 days')
+             AND candidate.updated_at > clock_timestamp() - interval '720 hours')
             OR (candidate.status = 'rejected'
-                AND candidate.decided_at > clock_timestamp() - interval '30 days'))
+                AND candidate.decided_at > clock_timestamp() - interval '720 hours'))
        AND citations.ids IS NOT NULL
        AND NOT EXISTS (
            SELECT 1 FROM knowledge.candidate_source_privacy history
