@@ -1,6 +1,6 @@
 # Status
 
-As of 24 December 2026, `main` at `16f1470`. Every check that runs on `main` passed there. `guard` runs only on
+As of 25 December 2026, `main` at `2e7dfb4`. Every check that runs on `main` passed there. `guard` runs only on
 pull requests.
 
 **In short:** Relance can store Signal conversations you choose, import WhatsApp exports, search them,
@@ -10,12 +10,14 @@ open loops and drafts replies **only in the simulator**, with a rule-based stand
 real account extraction stays off. There, the only item a message creates by itself is "Voice note from" a contact.
 
 **The build has stopped here.** Every roadmap item that does not wait for the owner is merged. The
-definition of done in the brief is not met: three acceptance criteria are open, one of them waived in part.
+definition of done in the brief is not met: three acceptance criteria are open, one of them waived in part. See
+[what needs you](#blocked-needs-the-owner).
 
 ## Done in this run
 
-Forty pull requests merged from 22 to 25 December, from #58 to #98: thirty-seven with code or tests, below,
-and the documents in #77, #92 and #98. The first sixteen:
+Forty-seven pull requests merged from 22 to 25 December, from #58 to #106: forty-three with code or tests, below,
+and the documents in #77, #92, #98 and #106. #106 also added the
+[website](https://bearyjd.github.io/relance/). The first sixteen:
 
 | PR | What it added |
 |---|---|
@@ -52,6 +54,11 @@ Since [#77](https://github.com/bearyjd/relance/pull/77):
 | [#94](https://github.com/bearyjd/relance/pull/94) | Voice note items, and "maybe done" from your reaction, both without a model |
 | [#96](https://github.com/bearyjd/relance/pull/96) | Today ordered by the item score |
 | [#97](https://github.com/bearyjd/relance/pull/97) | The notes volume renamed, so that `down -v` removes it |
+| [#99](https://github.com/bearyjd/relance/pull/99) | An ntfy notice when messages on their way may have been lost |
+| [#100](https://github.com/bearyjd/relance/pull/100) | Search finds pending note candidates |
+| [#101](https://github.com/bearyjd/relance/pull/101), [#102](https://github.com/bearyjd/relance/pull/102) | Simulator only: a 2 minute wait for a VIP or urgent text, and a daily limit on model calls |
+| [#103](https://github.com/bearyjd/relance/pull/103) | The 30 day review window no longer depends on a session's time zone |
+| [#104](https://github.com/bearyjd/relance/pull/104) | The labelling page refuses a `data` that is a link |
 
 Reviews in this run were done by fresh Claude agents, not by Codex or any other independent model family.
 A pull request got at most three rounds; the owner allowed up to three more each for #61, #74, #80 and #95. The reports are
@@ -65,7 +72,8 @@ not in `reviews/`; open findings and accepted limits are listed below and in [WA
 | [P4 WhatsApp](prp/P4-whatsapp.md) | 7 of 7 | none |
 | [P5 Hardening](prp/P5-hardening.md) | 9 of 11 | P5-10, P5-11 |
 
-Each criterion names its test or the reason it is open.
+Each criterion names its test or the reason it is open. `tests/unit/test_docs.py` checks that, this table, and the
+settings, files, links and tests that the documents name. It cannot tell whether a sentence is true.
 
 ### A security fix to know about
 
@@ -83,6 +91,7 @@ migrations to it.
 |---|---|---|
 | External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any real model, and so extraction and drafts on a real account |
 | [#13](https://github.com/bearyjd/relance/pull/13), fix for two high-severity gaps in the merge checks | Changes gate files, so only the owner can merge it. Until then both gaps are open on `main` (see [Known defects](#known-defects-on-main)) | No feature, but trust in green checks: merge it before other pull requests |
+| P5-10 and P5-11 | P5-10 asks that the documents match the code. Names are tested, sentences were only read. P5-11 waits for P5-10 | The definition of done: accept P5-10 as it is, or say what more it needs |
 | Real accounts | Only the owner can link Signal, export a WhatsApp chat or run a bridge: [HUMAN_STEPS](HUMAN_STEPS.md) | Every item under [Untested](#untested-against-real-services) |
 
 Also open: dependency updates [#15](https://github.com/bearyjd/relance/pull/15) and
@@ -97,13 +106,13 @@ None is fixed. The first two are **high**, as #13 rates them; the rest are mediu
 |---|---|
 | **High:** the `invariants` job runs the base branch's tests in an environment built from the pull request's own `pyproject.toml` and `uv.lock` | A pull request can add a package that makes those tests pass. #13 fixes it |
 | **High:** `guard` accepts any change to `Containerfile`, the Compose files or `.env` | A pull request can make the smoke test build and check a stand-in instead of Relance. #13 fixes it |
-| **Medium:** the `test` job took 14 min 19 s on `16f1470`, and its limit is 15 minutes. Runs on 24 December took about 7 to 14 minutes | A slow run fails without a real error and blocks merging. The limit is in a workflow file, so only the owner can raise it: see [Changing a gate](HUMAN_STEPS.md#changing-a-gate) |
-| With `compose.labelling.yaml`, a link at `data` is followed. Only the documented commands stop it | Message text could land outside the checkout. A link at `data/eval` is refused |
+| **Medium:** the `test` job took 14 min 33 s on `14533dc`, and its limit is 15 minutes. Runs on `main` on 24 and 25 December took about 7 to 14.5 minutes | A slow run fails without a real error and blocks merging. The limit is in a workflow file, so only the owner can raise it: see [Changing a gate](HUMAN_STEPS.md#changing-a-gate) |
+| **Medium:** if signal-cli confirms your account but refuses to start receiving, the gateway counts every new try as lost messages (#99) | With an ntfy topic, `Relance: intake interrupted, check Signal` comes every hour until signal-cli is repaired |
+| **Medium:** the short wait knows only a few ways to name a deadline (#101): "by Friday" and "by 5pm", but not "by next week", "by Oct 5" or "this Friday" | Such a message waits the normal 10 minutes. Simulator only |
+| **Medium:** no test fails if urgent text in an older, already processed message shortens the wait (#101) | The code is right today, but a later change could break it unnoticed |
 | `ci/protect-main.sh` does not list the `eval` check | Running it makes `eval` optional. HUMAN_STEPS.md says how to put it back |
 
-Parts of [DESIGN.md](DESIGN.md) that are not built: extraction and drafts with a real model, the daily
-call budget, the shorter wait for VIP or urgent text, search in pending candidates, and an alert when Relance
-restarts. The webhook sink is waived: the owner chose vault-only output.
+Not built from [DESIGN.md](DESIGN.md): extraction and drafts with a real model. The webhook sink is waived: the owner chose vault-only output.
 
 ## Repository
 
@@ -135,7 +144,7 @@ comes first here:
    documentation.
 7. **ntfy**, for both the link alert and the ping.
 8. **Upgrade of a database with real data.** The written steps were run once, from revision 0015 to 0023,
-   on a simulator stack with no conversations stored. `main` is now at 0032. The step that moves notes to the
+   on a simulator stack with no conversations stored. `main` is now at 0035. The step that moves notes to the
    renamed volume was run on its own, with one fictional note.
 9. **Any language model.** Claude, Codex, Ollama and OpenAI-compatible providers were tested with
    responses written by hand. Eval numbers, items and drafts come from the rule-based `FakeLLM` and say

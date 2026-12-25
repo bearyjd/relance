@@ -26,11 +26,11 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [x] P5-08 A test asserts compose uses non-root users, read-only roots, dropped capabilities, `no-new-privileges` and no published port but the UI.
   - Test: `tests/unit/test_compose_hardening.py`: `test_every_service_is_hardened`, `test_removing_any_one_setting_is_caught`. The test lists every exception with its reason, among them two short-lived setup services that run as root (DESIGN, Containers).
 - [x] P5-09 The labelling UI writes valid eval JSONL into `data/eval/` only.
-  - Test: `tests/unit/test_labelling.py`: `test_labelled_file_runs_through_the_eval_script`, `test_a_symlinked_directory_is_never_followed`, `test_a_linked_eval_directory_is_refused_behind_the_overlay_mount`. In a container the app cannot see a link at `data` itself; only the documented commands stop that: `test_the_documented_steps_stop_at_a_linked_directory`.
+  - Test: `tests/unit/test_labelling.py`: `test_labelled_file_runs_through_the_eval_script`, `test_a_symlinked_directory_is_never_followed`, `test_a_linked_eval_directory_is_refused_behind_the_overlay_mount`. In a container Compose follows a link at `data` itself; the overlay stops at most links, and the page refuses the rest: `test_a_data_mount_from_elsewhere_is_left_untouched`, `test_the_overlay_needs_a_file_that_only_the_documented_steps_make`.
 - [ ] P5-10 `HUMAN_STEPS.md`, upgrade notes and the `STATUS.md` list of untested items exist and match the code.
-  - Open: The documents exist. They were read against `main` at `16f1470`, and a script that is not in the repository checked their settings, file names, links and named tests. Apart from a few commands in HUMAN_STEPS.md, no test keeps them in step with the code.
+  - Open: The documents exist. `tests/unit/test_docs.py`: `test_the_documents_match_the_code` keeps their settings, file paths, relative links, named tests and database revision in step with the code. Missing: nothing tests what the sentences say. They were read against the code at `16f1470`, and the parts that changed since then at `e3037a2`. The README, WHY.md, RISKS.md and the website of #106 were not read against the code. The commands for a live stack have never run against a real account. The owner can accept that or ask for more.
 - [ ] P5-11 Every acceptance criterion in P1–P5 is checked or waived with a reason.
-  - Open: Every criterion in P1 to P5 has a named test or a reason, but P5-10 is neither met nor waived. No test checks this.
+  - Open: `tests/unit/test_docs.py`: `test_the_documents_match_the_code` checks that every criterion in P1 to P5 names a test or gives a reason. Missing: P5-10 is neither met nor waived.
 
 ## PRs
 1. `purge`. 2. `retention`. 3. `audit-log`. 4. `backup-restore`. 5. `observability`. 6. `rate-limits`. 7. `compose-hardening`. 8. `labelling-ui`. 9. `docs-and-human-steps`.

@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see [Accepted readings of the brief](#accepted-readings-of-the-brief).
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists what does not exist yet, mainly extraction and drafts with a real model. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see [Accepted readings of the brief](#accepted-readings-of-the-brief).
 
 ## Accepted readings of the brief
 
@@ -28,7 +28,7 @@ Taken literally, four statements in the brief cannot be met. The owner accepted 
 
 ## Components
 
-One image, several entrypoints. Everything except `signal-cli`, `postgres` and `ntfy` is `python -m relance.<module>`.
+One image, several entrypoints. Everything except `signal-cli`, `postgres`, `llm` and `ntfy` starts with `python -m relance.deploy` and its service name.
 
 ```mermaid
 flowchart LR
@@ -60,7 +60,7 @@ flowchart LR
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
 | `web` | UI | reach signal-cli |
 
-Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{fake-signal,corpus}`, `tests/{unit,integration,invariants,contract}`.
+Layout: `relance/{ingest,extraction,crm,knowledge,relay,web,db}`, `tools/{fake-signal,llm-runner}`, `tests/{unit,integration,invariants,smoke}`.
 
 ### Gateway (invariant 1, enforced by shape)
 
@@ -78,7 +78,7 @@ With an ntfy topic set, the gateway then publishes the fixed text `Relance: inta
 
 - **The gateway starts.** What the previous process held is gone. A first start and a planned one look the same to it, so they count too.
 - **The ingest reader leaves the stream**: ingest stopped, or lost its database. Whatever it had not stored is gone, and only the gateway is still there to say so. An unexpected error in the stream counts the same.
-- **signal-cli drops an open subscription while the link alert is held back.** Normally the link alert says so at once, and this one stays silent. But the link alert is sent once until the next message arrives, so after one for silence it would say nothing. Failed attempts to reconnect do not count: nothing was on its way.
+- **signal-cli drops an open subscription while the link alert is held back.** Normally the link alert says so at once, and this one stays silent. But the link alert is sent once until the next message arrives, so after one for silence it would say nothing. Failed attempts to reconnect should not count, because nothing was on its way. One case still does: signal-cli confirms the account but refuses the subscription ([known defect](STATUS.md#known-defects-on-main)).
 
 A restart of the relay, worker or web service loses no incoming message on its way to ingest.
 
@@ -265,7 +265,7 @@ A message is identified by (conversation, author, sent timestamp).
 
 Details, prompt, schema and metrics are in `EVAL.md`.
 
-- **When:** a conversation idle for 10 minutes, or 30 new messages. The wait is 2 minutes if a waiting message is from a VIP or its text sounds urgent or names a deadline.
+- **When:** a conversation idle for 10 minutes, or 30 new messages. The wait is 2 minutes if a waiting message is from a VIP or its text sounds urgent or names a deadline in one of a few forms, such as "by Friday" or "by 5pm".
   Fixed English phrases decide that (`URGENT` in `relance/extraction/schedule.py`), never a model, and
   nothing about the text is stored or logged. The VIP mark is read at each check, so changing it
   affects work that is already waiting. The worker cannot read contacts: `crm.vip_waiting` answers yes or no

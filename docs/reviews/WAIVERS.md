@@ -201,7 +201,7 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   matching bodies again under the conversation lock and suppress disabled or remotely erased
   content. Fresh per-batch consent and transport bounds came with #47.
 - Candidate-origin notes come from the owner's approvals (#55), which check the recorded sources.
-  Search in pending candidates is not built.
+  Search in pending candidates came with #100.
 
 ## Owner contact pages
 
@@ -259,10 +259,10 @@ Risks accepted on purpose, with the reason. Reviews are in this directory.
   engine can exhaust the cleanup deadline before the final check. The launcher logs unconfirmed
   cleanup and the worker still has its independent container lifetime limit.
 
-# Run of 22 to 24 December 2026
+# Run of 22 to 25 December 2026
 
 Reviews in this run were done by fresh Claude agents, not by Codex or another independent model family, with at
-most three rounds per pull request. The owner allowed up to three more each for #61, #74 and #80. Risks marked **open** are
+most three rounds per pull request. The owner allowed up to three more each for #61, #74, #80 and #95. Risks marked **open** are
 findings that were neither fixed nor accepted by the owner. The rest were accepted by the build agent for the
 reason given.
 
@@ -312,6 +312,23 @@ Found in the third review round of #2 and fixed only in #13, which changes gate 
 - The weekly review leaves out candidates with edited sources, so its count can be lower than the review page's.
 - In text without spaces, a link takes the whole run up to the next `。` with it.
 
+## Intake notice (#99)
+
+- **Open, medium:** a refused `subscribeReceive` counts as a dropped subscription, because `signal.py` raises
+  `SignalNotReached` only for failures before it. If signal-cli confirms the account but refuses to start receiving,
+  the notice comes every hour until that is repaired. Reproduced on `e3037a2` with a stand-in daemon.
+- It can come up to an hour late, and an hour whose end finds the gateway down brings none. An endless restart
+  loop sends one an hour.
+- A first start and your own `up -d` cause one, because the gateway cannot tell them from a crash.
+- In live mode nothing is sent while the owner check fails at startup.
+- It is tried once, so a failed delivery loses it. A failed link alert is not made up for by this notice.
+- The ntfy server learns the hour of an interruption.
+
+## Candidate search (#100)
+
+- The rule for which candidates are visible is written in both `relance/web/knowledge_views.py` and
+  `relance/web/search.py`. A test compares them on its own rows, but changing one does not change the other.
+
 ## Worker, vault and logs (#64, #69, #75)
 
 - The worker role can read the encrypted body column, and candidate text: existing cleanup queries need both.
@@ -327,7 +344,7 @@ Found in the third review round of #2 and fixed only in #13, which changes gate 
 - signal-cli's own logs, the fake-signal double and host-side tools do not use the log filter.
 - Error text is dropped even when harmless, and PostgreSQL's log leaves out ordinary errors. Debugging is harder.
 
-## Providers and labelling (#59, #63)
+## Providers and labelling (#59, #63, #104)
 
 - Closed: `tests/unit/test_llm_no_tools.py` sends well-formed Codex tool events, unknown item types and unknown events to `codex_output`, which refuses them (P2-16).
   The events are written by hand to the documented shapes, not captured from the real tool.
@@ -338,8 +355,11 @@ Found in the third review round of #2 and fixed only in #13, which changes gate 
   can take about a minute to reach it while the page is on.
 - A damaged line is kept, with any deleted text in it, until you repair or delete it.
 - Only the 200 newest readable messages of a conversation are offered, and disabling it keeps saved segments.
-- With `compose.labelling.yaml` the container engine follows a link at `data`. The app cannot see that, so only the
-  documented commands stop it. You would have to create the link yourself. #83 closed the same gap at `data/eval`.
+- Closed by #83 and #104: a link at `data/eval` or at `data` is refused.
+  - An older labelling setup must run the documented block once more, or `up` with the overlay stops.
+  - Whoever had a linked or separately mounted `data` must delete the labelled file there: deletions no longer reach it.
+  - On SELinux, Podman would relabel a linked folder that holds a `labelling.env` before the app refuses it. Not tested.
+  - The recorded run used `podman-compose` only. The unit tests check the overlay and the documented block, not Compose.
 - The overlay gives the web service all of `data/`; HUMAN_STEPS.md says to keep nothing else there.
 
 ## WhatsApp (#60, #65, #68, #72, #76)
@@ -389,6 +409,24 @@ All of this runs only in the simulator today.
 - Feedback on an item that cites an expired message is not kept as an example. An undo does not recall a prompt
   that is already running.
 - Still open exists only on the web. A withdrawal sent just before you press it but read later is not flagged.
+
+## Short wait, call limit and time windows (#101, #102, #103)
+
+- **Open, medium:** many deadlines are not recognised. `URGENT` in `relance/extraction/schedule.py` knows "by Friday"
+  and "by 5pm", but not "by next week", "by Oct 5" or "this Friday". They get the normal wait.
+- **Open, medium:** `tests/unit/test_extraction_dispatch.py`:
+  `test_urgent_text_outside_the_waiting_messages_does_not_count` still passes when the check it is named after is
+  removed. The code is right today.
+- The phrases are English only, and "not urgent" matches too: a wrong match costs one early pass.
+- A worker restart forgets the 10 minute limit on short waits. After a clock that was ahead is corrected, a
+  conversation can get only the normal wait until the wrong time has passed.
+- Between 2 and 10 minutes, waiting text is read from ingest again every 10 seconds.
+- A clock that jumps ahead, or moves through several wrong days, can start a new day early and allow extra calls.
+  One that was exactly two days ahead blocks calls for a day more than tomorrow.
+- A crash between counting and calling wastes that call. A restored backup brings back its older count.
+- The CLI runner and `relance/knowledge/proposals.py` count no calls. No service calls a model through them.
+- The test for time windows cannot see a Python `timedelta` in days that is passed to SQL. There was none.
+- In a session zone with summer time, new highlights can wait an hour longer to share a message, once a year.
 
 ## Item rules (#94)
 
@@ -456,8 +494,8 @@ All of this runs only in the simulator today.
 - Refused, failed, expired and rate-limited commands, and sign-ins refused by the limit, leave no entry. Neither do
   sign-out, a dismissed merge suggestion, or decisions on items and candidates, which have their own events.
 - A restore loses the entries made after the backup, and the conversations it disables get none.
-- **Open, low:** some candidate functions count the 30 day review window with `interval '30 days'`, whose length depends
-  on the time zone the caller sets. Seen in the code, not reproduced. A fix needs a migration.
+- Closed by #103: the 30 day review window depended on the time zone that the caller set. It is 720 hours now, and
+  `tests/integration/test_session_time_zone_db.py` refuses such intervals.
 
 ## Notes volume (#97)
 
@@ -478,11 +516,15 @@ All of this runs only in the simulator today.
   - What the gateway keeps in memory for the relay is by design and is not examined.
   - That a leak at each branch fails a test was checked once, with instrumentation that is not committed. A branch
     added to the gateway later needs its own case.
-- **Open, medium:** the `test` job took 14 min 19 s of its 15 minutes on `16f1470`. Runs on 24 December
-  took about 7 to 14 minutes. The limit is in a frozen workflow file.
+- **Open, medium:** the `test` job took 14 min 33 s of its 15 minutes on `14533dc`. Runs on `main` on 24 and
+  25 December took about 7 to 14.5 minutes. The limit is in a frozen workflow file.
 
 ## Accepted in the docs pull requests
 
-- P5-10 and P5-11 stay unticked: no test keeps the documents in step with the code.
+- P5-10 and P5-11 stay unticked. `tests/unit/test_docs.py` keeps settings, paths, links, named tests, the revision
+  and the criteria in step with the code. It cannot tell whether a sentence is true, a test proves its criterion, or a
+  reason is good, and it does not open external links or read the old review reports. Outside the section for
+  criteria it recognises one only by its checkbox or number. It does not read the website, `docs/index.html`, whose
+  status and risk sections must be updated by hand.
 - `ci/protect-main.sh` leaves `eval` out of the required checks. It is a gate file, so HUMAN_STEPS.md tells the
   owner to add it back after running the script.
