@@ -53,7 +53,9 @@ def extract_with(chat: Chat, url: str, provider: LLMProvider) -> int:
         transport = httpx2.ASGITransport(app=create_app(chat.ingest, token))
         reader = IngestReader("http://ingest", token, transport=transport)
         try:
-            extractor = Extractor(url, reader, chat.protector, provider, crm=True, knowledge=True)
+            extractor = Extractor(
+                url, reader, chat.protector, provider, crm=True, knowledge=True, calls=1000
+            )
             return await extractor.run(NOW)
         finally:
             await reader.aclose()
@@ -464,6 +466,7 @@ WRITABLE = {
     "knowledge.candidate_offers",
     "knowledge.candidate_events",
     "core.extraction_pending",  # The work a stored result acknowledges.
+    "core.model_calls",  # A date and a number, counted before the model is asked.
 }
 
 

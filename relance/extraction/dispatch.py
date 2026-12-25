@@ -18,6 +18,7 @@ from relance.db.fields import FieldProtector
 from relance.db.limits import LIMITS
 from relance.logs import log_event
 
+from .budget import DEFAULT_CALLS, BudgetSpent, CallBudget
 from .fake import FakeLLM
 from .leases import Lease, Leases
 from .materialize import ProposalWriter
@@ -25,11 +26,10 @@ from .output import ExtractionOutput
 from .pipeline import ExtractionPipeline
 from .provider import LLMProvider
 from .reader import IngestReader, IngestReadError
-from .schedule import NORMAL_IDLE, is_urgent
+from .schedule import NORMAL_IDLE, TIMEZONE, is_urgent
 from .window import MAX_OPEN_ITEMS, OpenReference, UnavailableWindow, Window, build_window
 
 logger = logging.getLogger(__name__)
-TIMEZONE = "UTC"  # The owner's choice, recorded in docs/DECISIONS.md.
 
 
 class Extractor:
@@ -42,13 +42,15 @@ class Extractor:
         *,
         crm: bool,
         knowledge: bool,
+        calls: int = DEFAULT_CALLS,
     ) -> None:
         self._url = url
         self._ingest = ingest
         self._corrections = CorrectionStore(url, protector)
         self._leases = Leases(url)
         self._writer = ProposalWriter(url)
-        self._pipeline = ExtractionPipeline(provider)
+        self._budget = CallBudget(url, calls)
+        self._pipeline = ExtractionPipeline(provider, before=self._budget.take)
         self._crm = crm
         self._knowledge = knowledge
         self._early: dict[UUID, datetime] = {}  # when each conversation last had a short wait
@@ -57,10 +59,15 @@ class Extractor:
         """Try one segment of each waiting conversation and return how many were stored."""
         self._early = {key: at for key, at in self._early.items() if now - at < NORMAL_IDLE}
         stored = 0
+        if await asyncio.to_thread(self._budget.spent_until) is not None:
+            return stored
         for conversation in await asyncio.to_thread(self._leases.ready):
             lease = await self._claim(conversation, now)
             if lease is not None:
-                stored += await self._segment(lease)
+                try:
+                    stored += await self._segment(lease)
+                except BudgetSpent:
+                    break
         return stored
 
     async def _claim(self, conversation: UUID, now: datetime) -> Lease | None:
@@ -109,6 +116,10 @@ class Extractor:
                 crm_enabled=self._crm,
                 knowledge_enabled=self._knowledge,
             )
+        except BudgetSpent:
+            # Not a failure of this work: it keeps its place and its retry attempts.
+            await asyncio.to_thread(self._leases.release, lease)
+            raise
         except Exception as error:
             # Every failure keeps the work. If this fails too, the lease runs out instead.
             log_event(logger, logging.WARNING, "extraction_segment_failed", error=type(error))
@@ -176,7 +187,13 @@ class Extractor:
 
 
 def simulated(
-    url: str, ingest: IngestReader, protector: FieldProtector, *, crm: bool, knowledge: bool
+    url: str,
+    ingest: IngestReader,
+    protector: FieldProtector,
+    *,
+    crm: bool,
+    knowledge: bool,
+    calls: int = DEFAULT_CALLS,
 ) -> Extractor:
     """The only extractor a service builds: its model is rule-based and stays in the process."""
-    return Extractor(url, ingest, protector, FakeLLM(), crm=crm, knowledge=knowledge)
+    return Extractor(url, ingest, protector, FakeLLM(), crm=crm, knowledge=knowledge, calls=calls)

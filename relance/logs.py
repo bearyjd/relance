@@ -68,6 +68,7 @@ EVENTS = frozenset(
         "ingest_record_rejected",
         "label_recheck_failed",
         "link_alert_failed",
+        "model_calls_used_up",
         "ntfy_publish_failed",
         "restart_alert_failed",
         "self_message_dropped",

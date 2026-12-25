@@ -3,6 +3,7 @@
 import re
 from datetime import UTC, datetime, timedelta
 
+TIMEZONE = "UTC"  # The owner's choice, recorded in docs/DECISIONS.md.
 MAX_BATCH = 30
 NORMAL_IDLE = timedelta(minutes=10)
 PRIORITY_IDLE = timedelta(minutes=2)

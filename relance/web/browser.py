@@ -30,6 +30,7 @@ from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
 from relance.db import audit
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.extraction.budget import CallBudget, daily_calls
 from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
 from relance.extraction.queue import ExtractionQueue
@@ -190,6 +191,7 @@ def create_app(
     purges: Purges | None = None,
     bridge: bool = False,
     queue: ExtractionQueue | None = None,
+    budget: CallBudget | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -958,6 +960,7 @@ def create_app(
                 for row in configured
                 if row["enabled"] and row["id"] in backlog
             ]
+        spent = None if budget is None else await asyncio.to_thread(budget.spent_until)
         return display(
             request,
             "settings.html",
@@ -975,6 +978,8 @@ def create_app(
             discovery_unavailable=unavailable,
             bridge_enabled=bridge,
             waiting=waiting,
+            calls=budget.calls if budget is not None and spent is not None else None,
+            spent=spent and f"{spent:%Y-%m-%d %H:%M %Z}",
         )
 
     @app.get("/audit")
@@ -1369,6 +1374,7 @@ def from_env() -> FastAPI:
         protector=protector,
         bridge=os.environ.get("RELANCE_MATRIX_BRIDGE") == "true",
         queue=ExtractionQueue(database),
+        budget=CallBudget(database, daily_calls()),
         # Off unless the owner asks for it. The file goes under this checkout's data/eval/.
         labelling=Labelling(database, protector, LabelFile(ROOT.resolve().parents[1]))
         if os.environ.get("RELANCE_LABELLING") == "true"

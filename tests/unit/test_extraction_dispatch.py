@@ -59,6 +59,8 @@ class Rig:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, **flags: bool) -> None:
         self.leases, self.corrections, self.writer = MagicMock(), MagicMock(), MagicMock()
         self.corrections.load.return_value = []
+        self.budget = MagicMock()
+        self.budget.spent_until.return_value = None
         self.unreadable: set[UUID] = set()
         self.provider = AsyncMock(wraps=FakeLLM())
         self.connection = MagicMock()
@@ -69,6 +71,7 @@ class Rig:
         self.connect.return_value.__enter__.return_value = self.connection
         monkeypatch.setattr(psycopg, "connect", self.connect)
         monkeypatch.setattr(dispatch, "Leases", lambda _: self.leases)
+        monkeypatch.setattr(dispatch, "CallBudget", lambda *_: self.budget)
         monkeypatch.setattr(dispatch, "CorrectionStore", lambda *_: self.corrections)
         monkeypatch.setattr(dispatch, "ProposalWriter", lambda _: self.writer)
         self.leases.narrow.side_effect = lambda held, count: Lease(

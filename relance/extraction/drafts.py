@@ -16,6 +16,7 @@ from psycopg.rows import class_row
 from relance.db.limits import LIMITS
 from relance.logs import log_event
 
+from .budget import DEFAULT_CALLS, BudgetSpent, CallBudget
 from .fake import FakeLLM
 from .reader import IngestReader
 
@@ -40,8 +41,9 @@ def checked(reply: object) -> str | None:
 
 
 class Drafter:
-    def __init__(self, url: str, ingest: IngestReader) -> None:
+    def __init__(self, url: str, ingest: IngestReader, *, calls: int = DEFAULT_CALLS) -> None:
         self._url = url
+        self._budget = CallBudget(url, calls)
         self._ingest = ingest
         self._model = FakeLLM()
 
@@ -51,6 +53,9 @@ class Drafter:
         for request in requests:
             try:
                 reply = await self._write(request)
+            except BudgetSpent:
+                await asyncio.to_thread(self._refuse, request.id)
+                continue
             except Exception as error:
                 log_event(logger, logging.WARNING, "draft_failed", error=type(error))
                 reply = None
@@ -72,7 +77,12 @@ class Drafter:
         cited = [text for text in texts if text is not None]
         if len(cited) != len(request.sources):
             return None
+        await asyncio.to_thread(self._budget.take)
         return checked(await self._model.draft(request.kind, cited))
+
+    def _refuse(self, request: UUID) -> None:
+        with psycopg.connect(self._url, **LIMITS) as connection:
+            connection.execute("SELECT relay.refuse_draft(%s)", (request,))
 
     def _finish(self, request: UUID, reply: str | None) -> None:
         with psycopg.connect(self._url, **LIMITS) as connection:

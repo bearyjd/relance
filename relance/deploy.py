@@ -122,6 +122,8 @@ GRANTS = (
     "GRANT USAGE ON SCHEMA crm TO relance_web",
     # Settings counts the waiting extraction work of each conversation, and reads nothing else.
     "GRANT SELECT (conversation_id, attempts) ON core.extraction_pending TO relance_web",
+    # Settings also says when today's model calls are used up.
+    "GRANT SELECT (day, calls) ON core.model_calls TO relance_web",
     "GRANT SELECT ON crm.items, crm.item_sources, crm.item_source_privacy TO relance_web",
     "GRANT UPDATE (status, snoozed_until, resolution, dismiss_reason, closed_at, updated_at, "
     "maybe_done) ON crm.items TO relance_web",
@@ -271,6 +273,8 @@ EXTRACTION_GRANTS = (
     ),
     # Whether a waiting message is from a VIP, which shortens its wait.
     ("EXECUTE", "FUNCTION crm.vip_waiting(uuid, uuid[])"),
+    # Every model call is counted here first. The row comes from the migration.
+    ("SELECT (day, calls), UPDATE (day, calls)", "core.model_calls"),
     # Which messages the queue has not collected yet. Events hold no text.
     ("SELECT (seq, message_id)", "ingest.events"),
     (
@@ -297,7 +301,10 @@ EXTRACTION_GRANTS = (
     ("SELECT, INSERT, UPDATE", "knowledge.candidate_extracted_sources"),
     ("SELECT, INSERT", "knowledge.candidate_offers"),
     # Without this no draft can be stored, whatever the relay asks for.
-    ("EXECUTE", "FUNCTION relay.waiting_drafts(), relay.finish_draft(uuid, text)"),
+    (
+        "EXECUTE",
+        "FUNCTION relay.waiting_drafts(), relay.finish_draft(uuid, text), relay.refuse_draft(uuid)",
+    ),
 )
 
 

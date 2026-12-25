@@ -1,5 +1,7 @@
 """Validate each provider's proposals for one conversation window."""
 
+import asyncio
+from collections.abc import Callable
 from copy import deepcopy
 
 from .output import (
@@ -12,8 +14,10 @@ from .provider import ExtractionInput, LLMProvider
 
 
 class ExtractionPipeline:
-    def __init__(self, provider: LLMProvider) -> None:
+    def __init__(self, provider: LLMProvider, *, before: Callable[[], None] | None = None) -> None:
+        """`before` runs ahead of every call, a retry too, and stops the call by raising."""
         self._provider = provider
+        self._before = before
 
     async def extract(
         self, request: ExtractionInput, *, crm_enabled: bool = True, knowledge_enabled: bool = True
@@ -35,6 +39,8 @@ class ExtractionPipeline:
             return await self._attempt(window, crm_enabled)
 
     async def _attempt(self, window: ExtractionInput, crm_enabled: bool) -> ExtractionOutput:
+        if self._before is not None:
+            await asyncio.to_thread(self._before)
         output = await self._provider.extract(deepcopy(window))
         return validate_output(output, window, crm_enabled=crm_enabled)
 

@@ -16,6 +16,7 @@ from fastapi.responses import PlainTextResponse
 
 from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
+from relance.extraction.budget import daily_calls
 from relance.extraction.mode import simulated_extraction
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
@@ -271,21 +272,23 @@ def enabled(name: str) -> bool:
     return value == "true"
 
 
-def extraction_job(url: str, ingest: IngestReader, *, crm: bool, knowledge: bool) -> Job:
+def extraction_job(
+    url: str, ingest: IngestReader, *, crm: bool, knowledge: bool, calls: int
+) -> Job:
     # Imported here, so a worker with extraction disabled loads no code that can run a model.
     from relance.extraction.dispatch import simulated
 
     # The key opens the owner's corrections. Message text comes from ingest already decrypted.
     protector = FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"]))
-    extractor = simulated(url, ingest, protector, crm=crm, knowledge=knowledge)
+    extractor = simulated(url, ingest, protector, crm=crm, knowledge=knowledge, calls=calls)
     # A pass that stored something runs again at once, until no conversation has work left.
     return Job("extract", 10, extractor.run, batch=1)
 
 
-def draft_job(url: str, ingest: IngestReader) -> Job:
+def draft_job(url: str, ingest: IngestReader, *, calls: int) -> Job:
     from relance.extraction.drafts import Drafter  # As above: only a worker that extracts.
 
-    return Job("write_drafts", 5, Drafter(url, ingest).run)
+    return Job("write_drafts", 5, Drafter(url, ingest, calls=calls).run)
 
 
 def from_env() -> FastAPI:
@@ -296,10 +299,11 @@ def from_env() -> FastAPI:
     )
     crm, knowledge = enabled("RELANCE_CRM_ENABLED"), enabled("RELANCE_KNOWLEDGE_ENABLED")
     jobs = build_jobs(url, ingest, crm=crm, knowledge=knowledge, keep_days=retention_days())
+    calls = daily_calls()
     # With both consumers off nothing would use a result, so the work is kept.
     extract = simulated_extraction() and (crm or knowledge)
     if extract:
-        jobs.append(extraction_job(url, ingest, crm=crm, knowledge=knowledge))
+        jobs.append(extraction_job(url, ingest, crm=crm, knowledge=knowledge, calls=calls))
         if crm:
-            jobs.append(draft_job(url, ingest))
+            jobs.append(draft_job(url, ingest, calls=calls))
     return create_app(Worker(jobs), ExtractionQueue(url), ingest, simulated=extract)
