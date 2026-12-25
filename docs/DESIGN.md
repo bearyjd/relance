@@ -400,9 +400,11 @@ disabled ones refuse. The web role has no write access to messages: two database
 
 - Message bodies, attachment filenames and correction examples: AES-256-GCM in the application, key from a podman secret. I chose this over pgcrypto so the key never appears in SQL or Postgres logs.
 - Summaries, notes and names: plaintext, protected by disk encryption, so they can be indexed.
-- **Search:** Postgres full-text over summaries and saved notes. Pending candidate search is
-  deferred with the candidate review lifecycle. The owner browser rechecks source erasure and renders
-  the selected records while holding their conversation locks. Message search scans up to 20,000
+- **Search:** Postgres full-text over summaries, saved notes and pending knowledge candidates. A
+  candidate is found only while the review page would show its text: pending, changed within 30
+  days, in an enabled conversation with knowledge consent, and with no source deleted or edited (retention alone hides nothing). Each
+  kind of result is capped at 50, without further pages. The owner browser rechecks source erasure and
+  renders the selected records while holding their conversation locks. Message search scans up to 20,000
   messages in one enabled conversation, with current consent checked before each batch is decrypted.
   The browser admits two simultaneous searches per worker. A scan skips encrypted bodies over 256
   KiB and indicates the limit in the results. Candidate-origin notes require recorded source links.

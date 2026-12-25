@@ -2,6 +2,7 @@ import secrets
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from relance.ingest.store import IngestStore
@@ -58,3 +59,43 @@ def test_search_requires_owner_and_csrf_and_does_not_redirect_the_query() -> Non
 
         search.render.side_effect = SearchTimedOut
         assert web.post("/search", data=form).json() == {"detail": "Search timed out"}
+
+
+@pytest.mark.parametrize(("ref", "cursor"), [(7, "1000000-6"), (1, "999999-1")])
+def test_a_candidate_result_is_inert_and_its_review_link_starts_at_it(
+    ref: int, cursor: str
+) -> None:
+    store = MagicMock(spec=IngestStore)
+    sessions = MagicMock(spec=Sessions)
+    search = MagicMock(spec=SearchStore)
+    token = secrets.token_urlsafe(32)
+    sessions.active.side_effect = lambda value: value == token
+    sessions.csrf.return_value = "fixture"
+    candidate = {
+        "subject": "<synthetic subject>",
+        "body": "<synthetic body>",
+        "conversation_id": uuid4(),
+        "title": "Fixture",
+        "channel": "signal",
+        "ref": ref,
+        "created_us": 1000000,
+    }
+    search.render.side_effect = lambda term, selected, draw: draw(
+        Matches([], [], [], candidates=[candidate]), []
+    )
+    app = create_app(
+        store,
+        sessions,
+        MagicMock(),
+        ["relance.example.test"],
+        search=search,
+        knowledge_views=MagicMock(),
+    )
+    with TestClient(app, base_url="https://relance.example.test") as web:
+        web.cookies.set(SESSION, token, domain="relance.example.test")
+        page = web.post(
+            "/search", data={"csrf": "fixture", "term": "synthetic", "conversation": ""}
+        )
+    assert "Pending candidates" in page.text and "No matches" not in page.text
+    assert "&lt;synthetic subject&gt;" in page.text and "<synthetic" not in page.text
+    assert f'href="/knowledge?after={cursor}"' in page.text
