@@ -388,7 +388,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0033:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0034:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -569,6 +569,11 @@ With it, `draft 12` in Note to Self answers with a suggested reply; without it, 
 unavailable. A live stack with this file refuses to start. The overlay also gives the
 worker the field key and more database rights. To take both back, run `up -d` without it.
 
+Extraction and drafts together may make 200 model calls a day (UTC). Set `RELANCE_DAILY_MODEL_CALLS` in
+`.env` to a whole number from 10 to 100000 to change that, then run `up -d`; with any other value the
+`worker` and `web` services do not start. When the calls are used up, messages stay queued until the next day,
+Settings says so, and `draft 12` answers that you should ask again tomorrow.
+
 `retention` shows the jobs that erase old text and unsent drafts, and `purge` the job that works through
 purges. The status is `degraded` while a job is failing or
 overdue. If a job stays overdue with no failures, it is hanging: restart the `worker` service.
@@ -619,7 +624,8 @@ relance exec -T worker python -c \
 ```
 
 The gateway's `/healthz` shows the link as `up`, `down` or `unknown` (nothing is asking to receive).
-Settings lists the conversations with queued or failed extraction work.
+Settings lists the conversations with queued or failed extraction work, and says when the daily limit on
+model calls holds them up.
 
 ## Changing a gate
 

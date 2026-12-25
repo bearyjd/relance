@@ -20,6 +20,11 @@ MAX_REPLY = 1000
 def wording(draft: TakenDraft) -> str:
     tag = channel_tag(draft.channel)
     reply = "" if draft.reply is None else clean(draft.reply, MAX_REPLY)
+    if draft.over_budget:
+        return (
+            f"{tag}No draft for item {draft.item.number}: today's model calls are used up. "
+            "Ask again tomorrow."
+        )
     if not reply:
         return f"{tag}No draft for item {draft.item.number}. Check the item, then ask again."
     return f"{tag}Draft for item {draft.item.number}: {reply}"

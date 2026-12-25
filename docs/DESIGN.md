@@ -169,7 +169,7 @@ its own log.
 internal networks; the web service, the only published port, does not. A failed segment is a
 conversation with queued messages for which a provider attempt has failed. Settings lists queued and
 failed segments of enabled conversations; the web role reads only the conversation and attempt count
-of that queue.
+of that queue. It also says when the [daily limit](#daily-limit-on-model-calls) holds them up.
 
 ### Audit log
 
@@ -519,10 +519,36 @@ audit log may keep the IDs of purged conversations and contacts, and the test ch
 | Probed 2026-12-15 | 0 tools, 0 MCP servers | could not read a test file; its code-execution call failed closed |
 
 - **Containment does not rest on flags.** The `llm` container has no database, signal socket, body key or data mount; read-only root; empty working directory on tmpfs; no transcripts on persistent disk.
-- **Limits.** Usage is shared with your own interactive use, and each Codex call carried about 20k tokens of overhead in the probe. Segments are batched, a daily call budget is planned and not built, and a limit error queues work with backoff. A queued segment is shown in Settings, never dropped. Sonnet 5.5 or Haiku 5.5 use less of the Claude limit if Opus proves too much.
+- **Limits.** Usage is shared with your own interactive use, and each Codex call carried about 20k tokens of overhead in the probe. Segments are batched, model calls have a [daily limit](#daily-limit-on-model-calls), and a limit error queues work with backoff. A queued segment is shown in Settings, never dropped. Sonnet 5.5 or Haiku 5.5 use less of the Claude limit if Opus proves too much.
 - **Terms.** Anthropic says subscription sign-in is for [ordinary use of its own apps](https://code.claude.com/docs/en/legal-and-compliance), that developers building services should use API keys, and that it does not stop a user signing in to the unmodified CLI with their own subscription. `claude -p` [currently draws on plan limits](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan). OpenAI calls API keys [the right default for automation](https://learn.chatgpt.com/docs/non-interactive-mode), allows ChatGPT sign-in on trusted private runners, and says not to use it in public-repository CI. A personal service with your own credentials looks permitted to us but is a judgment call that either vendor can change. Anyone else running Relance must sign in with their own accounts. `ollama` is the exit.
 - **Training and retention.** Consumer accounts may be used for training unless you turn it off: [Claude privacy settings](https://claude.ai/settings/data-privacy-controls) (30-day retention when off, 5 years when on) and ChatGPT's "Improve the model for everyone", which [also covers Codex](https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance). Turn both off before linking.
 - **CI never has these credentials.** It uses `FakeLLM`.
+
+### Daily limit on model calls
+
+`RELANCE_DAILY_MODEL_CALLS` (default 200, from 10 to 100000) limits extraction and drafts together. A
+service does not start with any other value.
+
+- **Counting.** `core.model_calls` holds one count and the day it is for. A worker locks that row and commits the call
+  before it asks the model. Every attempt counts: a second try after an invalid answer, a batch split because
+  its answer was full, and a retry after a crash. If the count cannot be committed, no call is made. So a crash
+  can waste a call and never adds one. A restored backup brings back its older count.
+- **Extraction over the limit.** The segment's lease is released. The work keeps its place, its retry time and
+  its attempts, and later passes claim nothing until the next day. Settings gives the limit and the time
+  when it ends. The worker logs `model_calls_used_up` once.
+- **Drafts over the limit.** `draft N` is answered with "No draft for item 12: today's model calls are used up.
+  Ask again tomorrow." Such a request is not kept.
+- **The day** is the calendar day in the owner's time zone (`TIMEZONE` in `relance/extraction/schedule.py`, UTC), so it
+  has 23 or 25 hours where summer time starts or ends. Only a later day starts at zero: a clock that goes back
+  keeps the count. A clock that was far ahead blocks calls until the end of tomorrow at most: the worker's next
+  check saves tomorrow in place of the wrong day. It also keeps the replaced day in `later_day` until a new day
+  starts. If the clock was in fact wrong when it went back, the count still holds once it returns to that day. The
+  two cases look the same when the clock was exactly two days ahead, so calls are then blocked for one day more. A
+  clock that jumps ahead starts a new day early, also when it moves from one wrong day to another.
+- **At least 10** calls, because one segment can need that many: 30, 15, 7, 3 and then 1 message, each asked twice.
+
+Nothing outside the worker's own loops calls a model. A provider added later must take a call from
+`CallBudget` in the same way.
 
 Claude Code's structured-output option adds `StructuredOutput` to the session's
 tool list. Relance's Claude adapter keeps the required empty tool list by asking
@@ -589,7 +615,8 @@ setting, and without it the worker has no right to store a draft.
 2. **Writing.** The worker reads the messages the item cites through `IngestReader` and gives only those
    to `FakeLLM`. The database stores the reply, once, if the request still stands.
 3. **Sending.** The relay deletes the row, takes its text and records the outbound message in one
-   transaction, then posts to Note to Self. Links become `[link]`. If there is no draft it says so.
+   transaction, then posts to Note to Self. Links become `[link]`. If there is no draft it says so, and
+   why if the [daily limit](#daily-limit-on-model-calls) is reached.
 
 - **A request stands** for 5 minutes, while consent, the item and every message behind it are unchanged.
   An edit, an erasure, retention, `done`, or turning the conversation off and on again ends it. Both the

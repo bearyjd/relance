@@ -82,6 +82,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     "relay.outbound": "message types and times",
     "public.alembic_version": "the schema version",
     "core.extraction_cursor": "counters",
+    "core.model_calls": "counters",
     "ingest.bridge_cursor": "a position in the homeserver's stream, for all rooms together",
     "ingest.identities": {"channel", "kind"},
     "ingest.conversations": {"channel", "type"},

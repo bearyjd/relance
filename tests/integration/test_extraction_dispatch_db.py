@@ -81,7 +81,15 @@ def role(database_url: str) -> Iterator[str]:
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
 
 
-def step(chat: Chat, url: str, model: Model, *, crm: bool = True, knowledge: bool = True) -> int:
+def step(
+    chat: Chat,
+    url: str,
+    model: Model,
+    *,
+    crm: bool = True,
+    knowledge: bool = True,
+    calls: int = 1000,
+) -> int:
     """Collect everything, let the idle time pass, and run the extraction job once."""
 
     async def once() -> int:
@@ -92,7 +100,9 @@ def step(chat: Chat, url: str, model: Model, *, crm: bool = True, knowledge: boo
             while await collect_events(chat.queue, reader):
                 pass
             idle(chat)
-            extractor = Extractor(url, reader, chat.protector, model, crm=crm, knowledge=knowledge)
+            extractor = Extractor(
+                url, reader, chat.protector, model, crm=crm, knowledge=knowledge, calls=calls
+            )
             return await extractor.run(NOW)
         finally:
             await reader.aclose()
@@ -526,8 +536,8 @@ def test_every_extraction_connection_has_the_shared_limits(
 
     monkeypatch.setattr(psycopg, "connect", record)
     assert step(chat, role, model) == 1
-    # Ready, claim, open items, corrections and commit.
-    assert len(settings) == 5
+    # Calls left, ready, claim, open items, corrections, count and commit.
+    assert len(settings) == 7
     for used in settings:
         assert {name: used.get(name) for name in LIMITS} == {
             name: str(value) for name, value in LIMITS.items()
@@ -544,6 +554,7 @@ REVOKED = (
     "SELECT 1 FROM ingest.conversations",
     "SELECT 1 FROM ingest.events",
     "SELECT crm.vip_waiting(gen_random_uuid(), '{}')",
+    "UPDATE core.model_calls SET day = day, later_day = later_day",
 )
 
 
@@ -572,6 +583,8 @@ def test_the_extraction_grants_are_narrow_and_removable(database_url: str, role:
         "SELECT 1 FROM core.settings",
         "SELECT 1 FROM core.web_sessions",
         "SELECT 1 FROM relay.outbound",
+        "DELETE FROM core.model_calls",
+        "INSERT INTO core.model_calls DEFAULT VALUES",
         "DELETE FROM crm.items",
         "DELETE FROM knowledge.candidates",
         "UPDATE crm.items SET conversation_id = gen_random_uuid()",

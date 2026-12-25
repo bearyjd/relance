@@ -42,6 +42,7 @@
 {% if waiting is not none %}
 <h2>Waiting for extraction</h2>
 <p>Queued messages are kept until extraction handles them. Nothing is sent to a provider.</p>
+{% if spent %}<p role="status">Today's limit of {{ calls }} model calls is reached. Queued messages wait, and no draft is written, until {{ spent }}.</p>{% endif %}
 {% if waiting %}
 <ul class="rows">
 {% for row in waiting %}
