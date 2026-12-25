@@ -1,21 +1,22 @@
 # Status
 
-As of 24 December 2026, `main` at `5be3a82`. All required checks on that commit passed.
+As of 24 December 2026, `main` at `16f1470`. Every check that runs on `main` passed there. `guard` runs only on
+pull requests.
 
 **In short:** Relance can store Signal conversations you choose, import WhatsApp exports, search them,
 keep notes, run commands from Note to Self, send highlights there, erase old message text, purge a
-person or conversation, and make encrypted backups. **It has only ever run on fictional data.** It finds
+person or conversation, log your security-relevant actions, and make encrypted backups. **It has only ever run on fictional data.** It finds
 open loops and drafts replies **only in the simulator**, with a rule-based stand-in for a model. On a
-real account extraction stays off, so no items or note candidates are created from messages there.
+real account extraction stays off. There, the only item a message creates by itself is "Voice note from" a contact.
 
-**The build has stopped here.** Everything on the roadmap is merged except the audit log (#80). What is left needs
-the owner. The definition of done in the brief is not met: four acceptance criteria are open, one of
-them waived in part.
+**The build has stopped here.** Every roadmap item that does not wait for the owner is merged, except one test for
+the gateway, [#95](https://github.com/bearyjd/relance/pull/95). The definition of done in the brief is not met: three
+acceptance criteria are open, one of them waived in part.
 
 ## Done in this run
 
-Thirty-two pull requests merged from 22 to 24 December: sixteen up to #76, the documents in #77, and fifteen since.
-The first sixteen:
+Thirty-eight pull requests merged from 22 to 24 December, from #58 to #97: thirty-six with code or tests, below,
+and the documents in #77 and #92. The first sixteen:
 
 | PR | What it added |
 |---|---|
@@ -46,14 +47,19 @@ Since [#77](https://github.com/bearyjd/relance/pull/77):
 | [#74](https://github.com/bearyjd/relance/pull/74), [#91](https://github.com/bearyjd/relance/pull/91) | Purge of a contact or conversation |
 | [#81](https://github.com/bearyjd/relance/pull/81) | Hardened Compose services, with a test for each setting |
 | [#90](https://github.com/bearyjd/relance/pull/90) | `age`-encrypted backups, and a restore into an isolated copy |
+| [#80](https://github.com/bearyjd/relance/pull/80) | Audit log, shown as Activity log. Also closes a hole in every database function: see [below](#a-security-fix-to-know-about) |
+| [#93](https://github.com/bearyjd/relance/pull/93) | Tests for P1-07, P1-13, P2-12 and P2-16 |
+| [#94](https://github.com/bearyjd/relance/pull/94) | Voice note items, and "maybe done" from your reaction, both without a model |
+| [#96](https://github.com/bearyjd/relance/pull/96) | Today ordered by the item score |
+| [#97](https://github.com/bearyjd/relance/pull/97) | The notes volume renamed, so that `down -v` removes it |
 
 Reviews in this run were done by fresh Claude agents, not by Codex or any other independent model family.
-A pull request got at most three rounds; the owner allowed three more each for #61 and #74. The reports are
+A pull request got at most three rounds; the owner allowed up to three more each for #61, #74 and #80. The reports are
 not in `reviews/`; open findings and accepted limits are listed below and in [WAIVERS](reviews/WAIVERS.md).
 
 | Phase | Criteria with a passing test | Open |
 |---|---|---|
-| [P1 Ingest](prp/P1-ingest.md) | 15 of 16 | P1-09 |
+| [P1 Ingest](prp/P1-ingest.md) | 16 of 16 | none |
 | [P2 CRM and knowledge](prp/P2-crm-knowledge.md) | 18 of 18 | none |
 | [P3 Relay and commands](prp/P3-relay-commands.md) | 11 of 12 | P3-11, waived in part |
 | [P4 WhatsApp](prp/P4-whatsapp.md) | 7 of 7 | none |
@@ -61,13 +67,23 @@ not in `reviews/`; open findings and accepted limits are listed below and in [WA
 
 Each criterion names its test or the reason it is open.
 
+### A security fix to know about
+
+Until migration 0031 (#80), a service that had been taken over could run its own code as the owner of the
+database. PostgreSQL looks among temporary objects first unless a function says otherwise, and none did. In a test
+on the branch of #80, the web role created a temporary type called `uuid`, called the purge function, and so
+deleted the new audit log. This needs SQL access as a service role; no web page is known to give it. Every
+database function now looks at temporary objects last, and
+`tests/integration/test_audit_db.py`: `test_every_function_looks_for_temporary_objects_last` holds later
+migrations to it.
+
 ## Blocked: needs the owner
 
 | What | State | Waiting on it |
 |---|---|---|
 | External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any real model, and so extraction and drafts on a real account |
 | [#13](https://github.com/bearyjd/relance/pull/13), fix for two high-severity gaps in the merge checks | Changes gate files, so only the owner can merge it. Until then both gaps are open on `main` (see [Known defects](#known-defects-on-main)) | No feature, but trust in green checks: merge it before other pull requests |
-| [#80](https://github.com/bearyjd/relance/pull/80), audit log | Open as a draft, parked after three review rounds. Its head `9881c9a` of 24 December merges cleanly with `main`, moves its migration to revision 0031, records purge requests, and changes the test behind the last high finding. All its GitHub checks passed. No review of that head is recorded on GitHub, so the finding is not closed: see [WAIVERS](reviews/WAIVERS.md#audit-log-80-not-merged) | The audit log. `core.audit_log` exists and nothing writes to it |
+| [#95](https://github.com/bearyjd/relance/pull/95), a test that the gateway keeps no trace of messages | Open after three review rounds, with one high finding: the test never let the link fall silent with a message in hand. Later commits, from `c97bc80` on, are meant to close it, and no review of them is recorded on GitHub. No leak was found in the gateway | A review of the later commits, then the merge. Until then P1-07 is proven for ingest and everything after it. For the gateway, tests check only its log, on some paths, and its metrics |
 | Real accounts | Only the owner can link Signal, export a WhatsApp chat or run a bridge: [HUMAN_STEPS](HUMAN_STEPS.md) | Every item under [Untested](#untested-against-real-services) |
 
 Also open: dependency updates [#15](https://github.com/bearyjd/relance/pull/15) and
@@ -82,15 +98,13 @@ None is fixed. The first two are **high**, as #13 rates them; the rest are mediu
 |---|---|
 | **High:** the `invariants` job runs the base branch's tests in an environment built from the pull request's own `pyproject.toml` and `uv.lock` | A pull request can add a package that makes those tests pass. #13 fixes it |
 | **High:** `guard` accepts any change to `Containerfile`, the Compose files or `.env` | A pull request can make the smoke test build and check a stand-in instead of Relance. #13 fixes it |
-| **Medium:** `podman compose down -v` leaves the `vault` volume (seen with podman-compose 1.5.0) | Notes stay on disk as plain text. podman takes `vault` for the existing `vault-db`, so the volume never gets the project's label. HUMAN_STEPS.md gives the extra command; renaming the volume would fix it |
-| Nothing stores an item's score: `relance/crm/scoring.py` is not called | Today shows the oldest item first instead of the order DESIGN.md describes |
+| **Medium:** the `test` job took 14 min 19 s on `16f1470`, and its limit is 15 minutes. Runs on 24 December took about 7 to 14 minutes | A slow run fails without a real error and blocks merging. The limit is in a workflow file, so only the owner can raise it: see [Changing a gate](HUMAN_STEPS.md#changing-a-gate) |
 | With `compose.labelling.yaml`, a link at `data` is followed. Only the documented commands stop it | Message text could land outside the checkout. A link at `data/eval` is refused |
 | `ci/protect-main.sh` does not list the `eval` check | Running it makes `eval` optional. HUMAN_STEPS.md says how to put it back |
 
 Parts of [DESIGN.md](DESIGN.md) that are not built: extraction and drafts with a real model, the daily
-call budget, the shorter wait for VIP or urgent text, the item score, the voice note item, "maybe done" from
-a reaction, search in pending candidates, an alert when Relance restarts, and the audit log. The webhook
-sink is waived: the owner chose vault-only output.
+call budget, the shorter wait for VIP or urgent text, search in pending candidates, and an alert when Relance
+restarts. The webhook sink is waived: the owner chose vault-only output.
 
 ## Repository
 
@@ -122,7 +136,8 @@ comes first here:
    documentation.
 7. **ntfy**, for both the link alert and the ping.
 8. **Upgrade of a database with real data.** The written steps were run once, from revision 0015 to 0023,
-   on a simulator stack with no conversations stored. `main` is now at 0030.
+   on a simulator stack with no conversations stored. `main` is now at 0032. The step that moves notes to the
+   renamed volume was run on its own, with one fictional note.
 9. **Any language model.** Claude, Codex, Ollama and OpenAI-compatible providers were tested with
    responses written by hand. Eval numbers, items and drafts come from the rule-based `FakeLLM` and say
    nothing about real quality.
