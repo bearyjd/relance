@@ -1,10 +1,16 @@
 # Optional: turns on the labelling page. See docs/HUMAN_STEPS.md before using it.
 services:
   web:
+    # Empty, made by the steps in docs/HUMAN_STEPS.md. Compose stops when it is missing, before it
+    # creates the source of a mount: a link at data that points nowhere gets no folder there.
+    env_file: ./data/labelling.env
     environment:
       RELANCE_LABELLING: "true"
+      RELANCE_LABELLING_ANCHOR: /run/relance/labelling-anchor
     volumes:
       # The parent, not data/eval: a bind source that is a link is followed before the container
-      # starts, while a link inside the mount reaches the app, which refuses it. A link at data
-      # itself is still followed, so the steps in docs/HUMAN_STEPS.md check for it first.
+      # starts, while a link inside the mount reaches the app, which refuses it.
       - ./data:/app/data:Z
+      # A link at data is followed too. This file marks where the checkout really is, and the app
+      # writes nothing unless the directory above is the data beside it. Never read: no relabel.
+      - ./compose.labelling.yaml:/run/relance/labelling-anchor:ro

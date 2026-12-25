@@ -207,22 +207,35 @@ the container user and adds the overlay:
 if [ -L data ] || [ -L data/eval ]; then
   echo "Stopped: data and data/eval must be real directories, not links" >&2
 else
-  mkdir -p data/eval && chmod o+rx data &&
+  mkdir -p data/eval && touch data/labelling.env && chmod o+rx data &&
     podman unshare chown -R 10001:10001 data/eval &&
     relance -f compose.labelling.yaml up -d
 fi
 ```
 
-`data` and `data/eval` must be real directories, not links, for example into a synced folder. The
-page refuses a link at `data/eval`. It cannot see one at `data`: Compose follows that link before
-the container starts, and message text would be written where it points. Only the check above stops
-that, so run the whole block again for any later `up` with this overlay, not its last line alone. The
-overlay gives the web service all of `data`, so keep nothing else there. If either was a link before,
-deletions no longer reach a file written through it: delete `labelled.jsonl` where the link points.
+`data` and `data/eval` must be real directories, not links, for example into a synced folder. A link
+at `data` meets two checks:
 
-If you turned the page on before the overlay mounted all of `data`, run the whole block before your
-next `up` with it. The container user now has to enter `data`, which may be private to you. Without
-that, `/label` cannot open the set, and deletions and retention no longer reach it.
+- Compose needs the empty file `data/labelling.env`, which the block makes. Where it is missing, as
+  behind most links, Compose stops with "does not exist" before it creates or mounts anything there.
+- Compose follows any other link before the container starts, so the overlay also mounts its own file,
+  and the page compares where the two mounts really come from. It also refuses a `data` that is a
+  separate disk, dataset or mount of its own, and a linked `compose.labelling.yaml`.
+
+The page refuses a link at `data/eval` too. When it refuses, `/label` answers "Relance storage
+unavailable" and the web log repeats `label_recheck_failed`. The overlay gives the web service all of
+`data`, so keep nothing else there.
+
+Still run the whole block for any later `up` with this overlay, not its last line alone: the `chown`
+would follow a link, and on a system with SELinux Podman relabels a folder that `data` links to, if it
+holds a `labelling.env`, before the page can refuse it. If `data` or `data/eval` was a link before, or
+`data` is now refused, deletions no longer reach a file written there: delete `labelled.jsonl` where it
+really is.
+
+If you turned the page on with an older version, run the whole block before your next `up` with the
+overlay. Compose now needs `data/labelling.env`, and the container user has to enter `data`, which may
+be private to you. Without that, `/label` cannot open the set, and deletions and retention no longer
+reach it.
 
 Open `/label`, pick a conversation, mark the first and last message of a segment,
 and fill in what extraction should produce. When you are done, restart without the
@@ -370,7 +383,8 @@ database. There is no release yet, so you upgrade from `main`.
 
 4. Check the worker as shown under [Background worker](#background-worker), then sign in.
 5. If you use the labelling page, run the whole block in [step 7](#7-label-your-evaluation-set) again.
-   The `up` above leaves the page off, and the overlay now needs `data` opened to the container user.
+   The `up` above leaves the page off, and the overlay now needs `data` opened to the container user
+   and the file `data/labelling.env`.
 
 Never add `-v` to `down` on the live stack: it deletes the database and the key. To delete everything on
 purpose, run the block below. Its second line is for a stack that may still have the old `vault` volume,

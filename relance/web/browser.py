@@ -1376,7 +1376,15 @@ def from_env() -> FastAPI:
         queue=ExtractionQueue(database),
         budget=CallBudget(database, daily_calls()),
         # Off unless the owner asks for it. The file goes under this checkout's data/eval/.
-        labelling=Labelling(database, protector, LabelFile(ROOT.resolve().parents[1]))
+        # The overlay names its anchor mount, which shows a link at data from inside.
+        labelling=Labelling(
+            database,
+            protector,
+            LabelFile(
+                ROOT.resolve().parents[1],
+                Path(anchor) if (anchor := os.environ.get("RELANCE_LABELLING_ANCHOR")) else None,
+            ),
+        )
         if os.environ.get("RELANCE_LABELLING") == "true"
         else None,
     )
