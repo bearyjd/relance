@@ -297,6 +297,12 @@ def test_the_overlay_mounts_its_own_file_as_the_anchor_it_names() -> None:
     assert overlay_mount() == ("./data", "/app/data")
 
 
+def test_the_overlay_needs_a_file_that_only_the_documented_steps_make() -> None:
+    """podman-compose reads env_file first, and only then creates a missing mount source."""
+    text = (ROOT / "compose.labelling.yaml").read_text()
+    assert "    env_file: ./data/labelling.env\n" in text
+
+
 def labelling_commands() -> str:
     """The shell block in HUMAN_STEPS.md that turns the labelling page on."""
     text = (ROOT / "docs" / "HUMAN_STEPS.md").read_text()
@@ -336,6 +342,7 @@ def test_the_documented_steps_stop_at_a_linked_directory(
             "relance -f compose.labelling.yaml up -d",
         ]
         assert (checkout / "data" / "eval").is_dir()
+        assert (checkout / "data" / "labelling.env").read_bytes() == b""
         assert (checkout / "data").stat().st_mode & 0o005 == 0o005
 
 

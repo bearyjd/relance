@@ -33,9 +33,9 @@ Document = dict[str, Any]
 # Keys a service may use. Anything else (privileged, pid, devices, volumes_from, sysctls and so
 # on) is refused until someone has looked at it.
 SERVICE_KEYS = frozenset(
-    "build cap_add cap_drop command cpus depends_on entrypoint environment healthcheck image "
-    "mem_limit network_mode networks pids_limit ports profiles read_only restart security_opt "
-    "tmpfs user volumes".split()
+    "build cap_add cap_drop command cpus depends_on entrypoint env_file environment healthcheck "
+    "image mem_limit network_mode networks pids_limit ports profiles read_only restart "
+    "security_opt tmpfs user volumes".split()
 )
 
 # Exceptions, each with its reason.
@@ -74,6 +74,13 @@ WRITABLE_MOUNTS = {
             "web-db ingest-db worker-db relay-db vault-db backup-db"
         ).split()
     },
+}
+# Files on the host that Compose reads settings from: (service, file), with a reason as above.
+ENV_FILES = {
+    ("web", "./data/labelling.env"): (
+        LABELLING,
+        "empty; its absence stops Compose before it creates the target of a dangling link at data",
+    ),
 }
 HOST_PATHS = {
     (
@@ -272,6 +279,9 @@ def mount_problems(
             yield f"writable mount {target}"
         if source not in volumes and not allowed(HOST_PATHS, key, layers):
             yield f"mounts a host path at {target}"
+    # The one string form only: a list or a mapping is refused.
+    if "env_file" in service and not allowed(ENV_FILES, (name, str(service["env_file"])), layers):
+        yield "reads settings from a host file"
 
 
 def network_problems(
@@ -367,6 +377,8 @@ def test_every_exception_is_still_needed() -> None:
         mounts = document["services"][key[0]]["volumes"]
         assert key[1:] in [split_mount(mount)[:2] for mount in mounts], key
         assert key[1] not in document["volumes"]
+    for (name, file), (layer, _) in ENV_FILES.items():
+        assert found[layer][0]["services"][name]["env_file"] == file
     for (name, network), (layer, _) in OUTBOUND.items():
         document = found[layer][0]
         assert network in document["services"][name]["networks"]
@@ -482,6 +494,8 @@ def test_removing_any_one_setting_is_caught() -> None:
         {"volumes": ["pgdata:/backups"]},
         {"volumes": [{"type": "bind", "source": "notes", "target": "/v", "read_only": True}]},
         {"networks": ["frontend"]},
+        {"env_file": "./data/labelling.env"},
+        {"env_file": [{"path": ".env"}]},
         {"tmpfs": [TEMPORARY, "/app"]},
         {"tmpfs": "/app"},
     ],
