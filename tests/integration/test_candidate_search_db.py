@@ -15,6 +15,7 @@ from psycopg.rows import DictRow, dict_row
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
+from relance.extraction.redactions import DerivedRedactions, SourceEvent
 from relance.ingest.retention import expire_bodies
 from relance.ingest.store import IngestStore
 from relance.knowledge.candidates import Action, CandidateStore
@@ -124,6 +125,9 @@ def test_search_finds_only_pending_candidates_the_review_page_shows(
             "edited",
             "deleted",
             "redacted",
+            "retracted",
+            "lapsed",
+            "withdrawn",
             "uncited",
         )
         for name in ("kept", *hidden):
@@ -163,6 +167,20 @@ def test_search_finds_only_pending_candidates_the_review_page_shows(
                 "remoteDelete": {"targetTimestamp": offsets["deleted"]},
             },
         )
+        # A delete for everyone, then the worker's redaction, which retracts the candidate.
+        envelope(
+            main,
+            dataMessage={
+                "timestamp": offsets["retracted"] + 1,
+                "remoteDelete": {"targetTimestamp": offsets["retracted"]},
+            },
+        )
+        DerivedRedactions(url).apply(SourceEvent("message.erased", main, sources["retracted"]))
+        assert status("retracted") == "retracted"
+        # Fresh rows with intact sources, so that only the status filter can hide them.
+        for name, final in (("lapsed", "expired"), ("withdrawn", "retracted")):
+            sql("UPDATE knowledge.candidates SET status = %s WHERE id = %s", final, keys[name][0])
+            assert status(name) == final and name not in found()
         sql(
             "UPDATE knowledge.candidates SET source_redacted = true WHERE id = %s",
             keys["redacted"][0],
