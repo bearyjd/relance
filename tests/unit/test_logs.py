@@ -226,4 +226,4 @@ def test_serve_binds_the_fixed_port_without_access_logs(monkeypatch: pytest.Monk
 
 def test_every_publish_failure_has_an_event_of_its_own() -> None:
     assert set(FAILURES.values()) <= EVENTS
-    assert len(set(FAILURES.values())) == len(FAILURES) == 2
+    assert len(set(FAILURES.values())) == len(FAILURES) == 3

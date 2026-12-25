@@ -161,7 +161,13 @@ Set `RELANCE_NTFY_TOPIC_URL` in `.env` to your HTTPS topic URL, then run your `u
 a topic with access control: its server sees when an alert is sent. You get the fixed text
 `Relance: check Signal link` once when the link fails or no message arrives for a day. Change that
 time with `RELANCE_SIGNAL_SILENCE_SECONDS` (default 86400). A quiet account can cause an alert.
-The timer runs only while ingest is connected, so a database outage raises no alert.
+The timer runs only while ingest is connected.
+
+You also get the fixed text `Relance: intake interrupted, check Signal` after the gateway starts, or
+after ingest stops or loses its database, or when the link fails and `check Signal link` was already
+sent since the last message: messages on their way at that moment may be missing from
+Relance, so look at Signal itself. It comes at the next full hour (UTC), at most once an hour, and
+only if the gateway is running then. Your own `up -d` causes one too.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
 ### Getting notified of highlights

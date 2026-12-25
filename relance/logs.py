@@ -68,6 +68,7 @@ EVENTS = frozenset(
         "label_recheck_failed",
         "link_alert_failed",
         "ntfy_publish_failed",
+        "restart_alert_failed",
         "self_message_dropped",
         "self_message_waiting",
         "self_stream_interrupted",

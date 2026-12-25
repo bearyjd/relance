@@ -23,7 +23,7 @@ from relance.json_wire import decode_wire
 from relance.logs import log_event
 from relance.metrics import Sample, exposition
 
-from .link_health import PING, LinkHealth, publish
+from .link_health import PING, LinkHealth, RestartNotice, publish
 from .signal import (
     LINK_STATES,
     MAX_TEXT,
@@ -132,7 +132,10 @@ def create_app(
     *,
     verify_owner_on_startup: bool = False,
     ping_topic: str = "",
+    restart_topic: str = "",
 ) -> FastAPI:
+    restarts = RestartNotice(restart_topic) if restart_topic else None
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         if verify_owner_on_startup:
@@ -142,7 +145,14 @@ def create_app(
                 # The server reports a failed startup only as text, which is never written.
                 log_event(logger, logging.ERROR, "signal_owner_unverified", error=type(error))
                 raise
-        yield
+        # A task of its own, so neither the wait nor the ntfy server holds up a message.
+        notices = asyncio.create_task(restarts.run()) if restarts is not None else None
+        try:
+            yield
+        finally:
+            if notices is not None:
+                notices.cancel()
+                await asyncio.gather(notices, return_exceptions=True)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     ingest_open = False
@@ -205,6 +215,17 @@ def create_app(
         self_ended = True
         self_wake.set()
 
+    async def link_lost(*, subscribed: bool) -> None:
+        told = False
+        try:
+            if link_health is not None:
+                told = await link_health.unavailable()
+        finally:  # The reader may leave during the alert, which then may not have been sent.
+            # An earlier link alert, such as one for silence, hides this one. What signal-cli had
+            # not handed over is gone all the same. Without a subscription nothing was on its way.
+            if restarts is not None and subscribed and not told:
+                restarts.interrupted()
+
     async def ingest_frames() -> AsyncGenerator[bytes, None]:
         try:
             async with aclosing(adapter.events()) as events:
@@ -226,8 +247,7 @@ def create_app(
                                     pending.cancel()
                                     await asyncio.gather(pending, return_exceptions=True)
                     except StopAsyncIteration:
-                        if link_health is not None:
-                            await link_health.unavailable()
+                        await link_lost(subscribed=True)
                         return
                     if link_health is not None:
                         link_health.received()
@@ -240,9 +260,14 @@ def create_app(
                         hold(frame)
         except (SignalUnavailable, TimeoutError) as error:
             log_event(logger, logging.INFO, "signal_stream_ended", error=type(error))
-            if link_health is not None:
-                await link_health.unavailable()
+            await link_lost(subscribed=not isinstance(error, SignalNotReached))
             return
+        except BaseException:
+            # The reader left, so ingest stopped or lost its database, or the stream broke here.
+            # What was not stored is gone.
+            if restarts is not None:
+                restarts.interrupted()
+            raise
 
     async def self_frames() -> AsyncGenerator[bytes, None]:
         while True:
@@ -307,4 +332,5 @@ def from_env() -> FastAPI:
         health if topic else None,
         verify_owner_on_startup=mode == "live",
         ping_topic=topic if pings == "true" else "",
+        restart_topic=topic,
     )
