@@ -23,7 +23,7 @@ from relance.json_wire import decode_wire
 from relance.logs import log_event
 from relance.metrics import Sample, exposition
 
-from .link_health import PING, LinkHealth, publish
+from .link_health import PING, LinkHealth, RestartNotice, publish
 from .signal import (
     LINK_STATES,
     MAX_TEXT,
@@ -132,7 +132,10 @@ def create_app(
     *,
     verify_owner_on_startup: bool = False,
     ping_topic: str = "",
+    restart_topic: str = "",
 ) -> FastAPI:
+    restarts = RestartNotice(restart_topic) if restart_topic else None
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         if verify_owner_on_startup:
@@ -142,7 +145,14 @@ def create_app(
                 # The server reports a failed startup only as text, which is never written.
                 log_event(logger, logging.ERROR, "signal_owner_unverified", error=type(error))
                 raise
-        yield
+        # A task of its own, so neither the wait nor the ntfy server holds up a message.
+        notices = asyncio.create_task(restarts.run()) if restarts is not None else None
+        try:
+            yield
+        finally:
+            if notices is not None:
+                notices.cancel()
+                await asyncio.gather(notices, return_exceptions=True)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     ingest_open = False
@@ -243,6 +253,12 @@ def create_app(
             if link_health is not None:
                 await link_health.unavailable()
             return
+        except (asyncio.CancelledError, GeneratorExit):
+            # The reader left, so ingest stopped or lost its database. What it had not stored is
+            # gone. When signal-cli goes away instead, the link alert says so.
+            if restarts is not None:
+                restarts.interrupted()
+            raise
 
     async def self_frames() -> AsyncGenerator[bytes, None]:
         while True:
@@ -307,4 +323,5 @@ def from_env() -> FastAPI:
         health if topic else None,
         verify_owner_on_startup=mode == "live",
         ping_topic=topic if pings == "true" else "",
+        restart_topic=topic,
     )

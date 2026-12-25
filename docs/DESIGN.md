@@ -72,7 +72,16 @@ Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{f
 
 ### Delivery guarantee
 
-signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight. An ntfy alert on restart, so you know to glance at Signal, is planned and not built.
+signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight.
+
+With an ntfy topic set, the gateway then publishes the fixed text `Relance: intake interrupted, check Signal`, so you know to glance at Signal. Two events count:
+
+- **The gateway starts.** What the previous process held is gone. A first start and a planned one look the same to it, so they count too.
+- **The ingest reader leaves the stream**: ingest stopped, or lost its database. Whatever it had not stored is gone, and only the gateway is still there to say so.
+
+If signal-cli goes away, the link alert already says so. A restart of the relay, worker or web service loses no incoming message on its way to ingest.
+
+The gateway keeps nothing on disk, so it cannot remember an earlier alert. The clock bounds them instead: an alert waits for the next full hour (UTC), and only the gateway running at that moment sends it. However often anything restarts, there is at most one an hour. The cost is a delay of up to an hour, and no alert for an hour whose end finds the gateway down. It is sent beside the message stream and tried once, so a slow or failing ntfy server holds up nothing.
 
 ### Splitting consumers
 
