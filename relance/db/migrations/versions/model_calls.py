@@ -15,7 +15,9 @@ def upgrade() -> None:
         CREATE TABLE core.model_calls (
             id     boolean PRIMARY KEY DEFAULT true CHECK (id),
             day    date NOT NULL DEFAULT '2000-01-01',
-            calls  integer NOT NULL DEFAULT 0 CHECK (calls >= 0)
+            calls  integer NOT NULL DEFAULT 0 CHECK (calls >= 0),
+            -- The day that was replaced when the clock went back, until a new day starts.
+            later_day date CHECK (later_day > day)
         )
     """)
     op.execute("INSERT INTO core.model_calls DEFAULT VALUES")

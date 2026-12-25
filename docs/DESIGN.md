@@ -529,7 +529,7 @@ audit log may keep the IDs of purged conversations and contacts, and the test ch
 `RELANCE_DAILY_MODEL_CALLS` (default 200, from 10 to 100000) limits extraction and drafts together. A
 service does not start with any other value.
 
-- **Counting.** `core.model_calls` holds one day and one count. A worker locks that row and commits the call
+- **Counting.** `core.model_calls` holds one count and the day it is for. A worker locks that row and commits the call
   before it asks the model. Every attempt counts: a second try after an invalid answer, a batch split because
   its answer was full, and a retry after a crash. If the count cannot be committed, no call is made. So a crash
   can waste a call and never adds one. A restored backup brings back its older count.
@@ -541,7 +541,10 @@ service does not start with any other value.
 - **The day** is the calendar day in the owner's time zone (`TIMEZONE` in `relance/extraction/schedule.py`, UTC), so it
   has 23 or 25 hours where summer time starts or ends. Only a later day starts at zero: a clock that goes back
   keeps the count. A clock that was far ahead blocks calls until the end of tomorrow at most: the worker's next
-  check saves tomorrow in place of the wrong day. A clock that jumps ahead starts a new day early.
+  check saves tomorrow in place of the wrong day. It also keeps the replaced day in `later_day` until a new day
+  starts. If the clock was in fact wrong when it went back, the count still holds once it returns to that day. The
+  two cases look the same when the clock was exactly two days ahead, so calls are then blocked for one day more. A
+  clock that jumps ahead starts a new day early, also when it moves from one wrong day to another.
 - **At least 10** calls, because one segment can need that many: 30, 15, 7, 3 and then 1 message, each asked twice.
 
 Nothing outside the worker's own loops calls a model. A provider added later must take a call from

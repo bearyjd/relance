@@ -554,7 +554,7 @@ REVOKED = (
     "SELECT 1 FROM ingest.conversations",
     "SELECT 1 FROM ingest.events",
     "SELECT crm.vip_waiting(gen_random_uuid(), '{}')",
-    "UPDATE core.model_calls SET day = day",
+    "UPDATE core.model_calls SET day = day, later_day = later_day",
 )
 
 

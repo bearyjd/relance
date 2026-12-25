@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -37,16 +38,29 @@ def daily_calls() -> int:
     return int(value)
 
 
-def current(day: date, calls: int, today: date) -> tuple[date, int]:
-    """Return the day a stored count belongs to now, and the count.
+class Count(NamedTuple):
+    """The stored row: calls made on a day, and the day it replaced when the clock went back."""
+
+    day: date
+    calls: int
+    later_day: date | None = None
+
+
+def current(count: Count, today: date) -> Count:
+    """Return the count as it applies today.
 
     Only a later day starts at zero. A clock that went back, or a worker that read it just before
-    midnight, keeps the count. A day far ahead comes from a wrong clock: its count then holds
-    until the end of tomorrow at most.
+    midnight, keeps the count. A day after tomorrow may come from a clock that was ahead, so the
+    count then holds for tomorrow at most. Or the clock is wrong now: the replaced day is kept, so
+    that the count still holds when the clock returns to it.
     """
+    day, calls, later_day = count
     if day < today:
-        return today, 0
-    return min(day, today + timedelta(days=1)), calls
+        return Count(today, calls if later_day == today else 0)
+    tomorrow = today + timedelta(days=1)
+    if day > tomorrow:
+        return Count(tomorrow, calls, max(day, later_day or day))
+    return count
 
 
 class CallBudget:
@@ -75,13 +89,17 @@ class CallBudget:
         on every day and the limit would hold until the wrong day came.
         """
         connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
-        row = connection.execute("SELECT day, calls FROM core.model_calls FOR UPDATE").fetchone()
+        row = connection.execute(
+            "SELECT day, calls, later_day FROM core.model_calls FOR UPDATE"
+        ).fetchone()
         if row is None:
             raise RuntimeError("The model call count is not initialized")
-        settled = current(row[0], row[1], self._today())
-        if settled != (row[0], row[1]):
-            connection.execute("UPDATE core.model_calls SET day = %s, calls = %s", settled)
-        return settled[1]
+        settled = current(Count(*row), self._today())
+        if settled != row:
+            connection.execute(
+                "UPDATE core.model_calls SET day = %s, calls = %s, later_day = %s", settled
+            )
+        return settled.calls
 
     def take(self) -> None:
         """Commit one call. Only if this returns may the model be called, and only once.
@@ -106,10 +124,15 @@ class CallBudget:
     def spent_until(self) -> datetime | None:
         """When calls are allowed again, or None if one is allowed now. Read only, for Settings."""
         with psycopg.connect(self._url, **LIMITS) as connection:
-            row = connection.execute("SELECT day, calls FROM core.model_calls").fetchone()
+            row = connection.execute(
+                "SELECT day, calls, later_day FROM core.model_calls"
+            ).fetchone()
         if row is None:
             raise RuntimeError("The model call count is not initialized")
-        day, used = current(row[0], row[1], self._today())
-        if used < self.calls:
+        count = current(Count(*row), self._today())
+        if count.calls < self.calls:
             return None
-        return datetime.combine(day + timedelta(days=1), time(), self._zone)
+        end = count.day + timedelta(days=1)
+        if end == count.later_day:  # The count holds for that day too.
+            end += timedelta(days=1)
+        return datetime.combine(end, time(), self._zone)

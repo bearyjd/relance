@@ -193,6 +193,33 @@ def test_queued_work_waits_visibly_and_resumes_the_next_day(
     assert len(chat.items()) == 2
 
 
+@pytest.mark.parametrize("back", [1, 2, 3, 20_000])
+def test_a_clock_that_goes_back_and_returns_does_not_reset_the_count(
+    database_url: str, role: str, web: str, back: int
+) -> None:
+    chat, today = Chat(database_url), datetime.now(UTC)
+    now = today
+    calls = CallBudget(role, 3, clock=lambda: now)
+    settings = CallBudget(web, 3, clock=lambda: now)
+    calls.take()
+    now = today - timedelta(days=back)
+    assert calls.available()
+    calls.take()  # A call made while the clock is wrong counts for the same real day.
+    now = today
+    calls.take()
+    for _ in range(2):  # The clock can do so more than once.
+        for days in (back, back + 5, 0):
+            now = today - timedelta(days=days)
+            assert not calls.available()
+            with pytest.raises(BudgetSpent):
+                calls.take()
+    end = datetime.combine(today.date() + timedelta(days=1), datetime.min.time(), UTC)
+    assert settings.spent_until() == end and counted(chat) == 3
+    now = today + timedelta(days=1)
+    calls.take()
+    assert counted(chat) == 1
+
+
 def test_a_corrected_clock_blocks_extraction_until_the_end_of_tomorrow_at_most(
     database_url: str, role: str, web: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

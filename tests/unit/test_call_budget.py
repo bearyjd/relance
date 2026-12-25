@@ -14,7 +14,7 @@ from test_drafts import snapshot as draft_snapshot
 from test_extraction_dispatch import NOW, Rig, lease
 
 from relance.extraction import budget
-from relance.extraction.budget import BudgetSpent, CallBudget, current, daily_calls
+from relance.extraction.budget import BudgetSpent, CallBudget, Count, current, daily_calls
 from relance.extraction.drafts import Drafter, Request
 from relance.extraction.fake import FakeLLM
 from relance.relay.drafts import wording
@@ -44,38 +44,48 @@ def test_an_invalid_limit_stops_the_service(monkeypatch: pytest.MonkeyPatch, val
 
 
 @pytest.mark.parametrize(
-    "days,expected",
+    "day,later_day,expected",
     [
-        (-400, (0, 0)),
-        (-1, (0, 0)),
-        (0, (0, 7)),
-        (1, (1, 7)),  # A worker that read its clock just before midnight.
-        (400, (1, 7)),  # A clock that was far ahead does not block the days until then.
+        (-400, None, (0, 0, None)),
+        (-1, None, (0, 0, None)),
+        (0, None, (0, 7, None)),
+        (1, None, (1, 7, None)),  # A worker that read its clock just before midnight.
+        (400, None, (1, 7, 400)),  # A clock that was far ahead does not block the days until then.
+        (400, 500, (1, 7, 500)),  # The clock went back twice.
+        (1, 400, (1, 7, 400)),
+        (-400, 0, (0, 7, None)),  # The clock went back and has returned.
+        (-1, 0, (0, 7, None)),
+        (-1, 400, (0, 0, None)),  # The clock had been ahead, and tomorrow is over.
+        (-400, -1, (0, 0, None)),  # The clock returned after the day ended.
     ],
 )
-def test_only_a_later_day_starts_at_zero(days: int, expected: tuple[int, int]) -> None:
-    ahead, calls = expected
-    assert current(TODAY + timedelta(days=days), 7, TODAY) == (
-        TODAY + timedelta(days=ahead),
-        calls,
-    )
+def test_only_a_later_day_starts_at_zero(
+    day: int, later_day: int | None, expected: tuple[int, int, int | None]
+) -> None:
+    def on(days: int | None) -> date | None:
+        return None if days is None else TODAY + timedelta(days=days)
+
+    stored = Count(TODAY + timedelta(days=day), 7, on(later_day))
+    assert current(stored, TODAY) == (on(expected[0]), expected[1], on(expected[2]))
 
 
 class Row:
     """The one database row, without a database."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.value: tuple[date, int] | None = (date(2000, 1, 1), 0)
+        self.value: tuple[date, int, date | None] | None = (date(2000, 1, 1), 0, None)
         connect = MagicMock()
         connect.return_value.__enter__.return_value.execute = self.execute
         connect.return_value.__exit__.return_value = False
         monkeypatch.setattr("relance.extraction.budget.psycopg.connect", connect)
 
-    def execute(self, query: str, params: tuple[date, int] | tuple[int] | None = None) -> MagicMock:
+    def execute(
+        self, query: str, params: tuple[date, int, date | None] | tuple[int] | None = None
+    ) -> MagicMock:
         if params is not None:
             assert query.startswith("UPDATE core.model_calls")
             assert self.value is not None
-            self.value = params if len(params) == 2 else (self.value[0], *params)
+            self.value = params if len(params) == 3 else (self.value[0], *params, self.value[2])
         return MagicMock(fetchone=lambda: self.value)
 
 
@@ -93,7 +103,7 @@ def test_the_day_is_the_one_of_the_time_zone_however_long_it_is(
     row, now = Row(monkeypatch), start
     calls = CallBudget("unused", 1, zone=BERLIN, clock=lambda: now)
     calls.take()
-    assert row.value == ((start.astimezone(BERLIN)).date(), 1)
+    assert row.value == ((start.astimezone(BERLIN)).date(), 1, None)
     end = start + timedelta(hours=hours)
     # Every hour of the day is over the limit, the repeated one too.
     for hour in range(hours):
@@ -121,7 +131,7 @@ def test_the_last_call_is_logged_once(
         with pytest.raises(BudgetSpent):
             calls.take()
     assert caplog.text.count("model_calls_used_up") == 1
-    assert row.value == (NOW.date(), 2)
+    assert row.value == (NOW.date(), 2, None)
     row.value = None  # Without a count nothing may be called.
     with pytest.raises(RuntimeError, match="not initialized"):
         calls.take()
@@ -133,15 +143,31 @@ def test_the_last_call_is_logged_once(
 def test_the_check_before_leasing_saves_a_corrected_day(monkeypatch: pytest.MonkeyPatch) -> None:
     row, now = Row(monkeypatch), NOW
     calls = CallBudget("unused", 10, clock=lambda: now)
-    row.value = (NOW.date() + timedelta(days=400), 10)  # Used up while the clock was far ahead.
+    ahead = NOW.date() + timedelta(days=400)
+    row.value = Count(ahead, 10)  # Used up while the clock was far ahead.
     for days in (0, 1):
         now = NOW + timedelta(days=days)
         assert not calls.available()
-        assert row.value == (NOW.date() + timedelta(days=1), 10)
+        assert row.value == (NOW.date() + timedelta(days=1), 10, ahead)
         assert calls.spent_until() == datetime(2026, 2, 5, tzinfo=UTC)
     now = NOW + timedelta(days=2)
     assert calls.available()
-    assert row.value == (now.date(), 0)
+    assert row.value == (now.date(), 0, None)
+
+
+def test_a_clock_two_days_ahead_blocks_as_long_as_settings_says(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row, now = Row(monkeypatch), NOW
+    calls = CallBudget("unused", 10, clock=lambda: now)
+    row.value = (NOW.date() + timedelta(days=2), 10, None)
+    for days in (0, 1, 2):
+        now = NOW + timedelta(days=days)
+        for _ in range(2):  # Before and after the worker saves the day.
+            assert calls.spent_until() == datetime(2026, 2, 6, tzinfo=UTC)
+            assert not calls.available()
+    now = NOW + timedelta(days=3)
+    assert calls.spent_until() is None and calls.available()
 
 
 def test_a_segment_over_the_limit_is_released_and_ends_the_pass(
