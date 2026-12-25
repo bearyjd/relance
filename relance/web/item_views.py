@@ -110,7 +110,7 @@ class ItemViews:
                     OR (%(view)s = 'waiting-on-them' AND item.kind = 'waiting_on_them'
                         AND item.status IN ('open', 'snoozed'))
                     OR (%(view)s = 'recently-closed' AND item.status IN ('done', 'dismissed')
-                        AND item.closed_at >= %(now)s - interval '7 days')
+                        AND item.closed_at >= %(now)s - interval '168 hours')
                  )
                  ORDER BY CASE WHEN %(view)s = 'recently-closed' THEN item.closed_at END DESC,
                           item.created_at, item.ref

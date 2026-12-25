@@ -4,7 +4,7 @@ import asyncio
 import select
 from collections.abc import Sequence
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from uuid import UUID
 
@@ -407,11 +407,17 @@ def _match(
 
 
 def _cutoff(connection: Connection) -> datetime:
-    clock = connection.execute("SELECT clock_timestamp() - interval '30 days' AS cutoff").fetchone()
+    """Read when the review window started, in UTC.
+
+    Python compares two times of one zone by their wall clock, which repeats an hour.
+    """
+    clock = connection.execute(
+        "SELECT clock_timestamp() - interval '720 hours' AS cutoff"
+    ).fetchone()
     if clock is None:
         raise RuntimeError("Could not read the knowledge review clock")
     cutoff: datetime = clock["cutoff"]
-    return cutoff
+    return cutoff.astimezone(UTC)
 
 
 def _lapsed(

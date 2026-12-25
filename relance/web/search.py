@@ -327,7 +327,7 @@ class SearchStore:
               FROM knowledge.candidates k JOIN ingest.conversations c ON c.id = k.conversation_id
              WHERE c.enabled AND c.knowledge_enabled AND NOT k.source_redacted
                AND k.status = 'pending'
-               AND k.updated_at > clock_timestamp() - interval '30 days'
+               AND k.updated_at > clock_timestamp() - interval '720 hours'
                AND (%(scope)s::uuid IS NULL OR c.id = %(scope)s)
                AND (%(ids)s::uuid[] IS NULL OR k.id = ANY(%(ids)s))
                AND (%(visible)s::uuid[] IS NULL OR c.id = ANY(%(visible)s))

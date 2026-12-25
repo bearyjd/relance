@@ -1,8 +1,9 @@
 """Check SQL parameter boundaries and the fail-closed writer behavior."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import psycopg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -328,3 +329,33 @@ def test_snapshot_distinguishes_oversized_sources_and_keeps_the_quote_in_scope()
     assert result["knowledge_generation"] == 2
     assert result["quote_targets"] == {fresh: earlier}
     assert scope.fetchone.call_count == 1
+
+
+def test_a_clock_change_in_the_session_zone_does_not_move_the_context_limit() -> None:
+    store, connection, protector = setup()
+    fresh = uuid4()
+    captured = datetime(2026, 11, 2, 12, tzinfo=UTC)  # New York repeated an hour the day before.
+    settings, scope, new, context, quote = (MagicMock() for _ in range(5))
+    scope.fetchone.return_value = {
+        "channel": "signal",
+        "type": "direct",
+        "knowledge_enabled": True,
+        "captured_at": captured.astimezone(ZoneInfo("America/New_York")),
+        "knowledge_generation": 2,
+    }
+    new.fetchall.return_value = [
+        {
+            "id": fresh,
+            "sent_ts_ms": 2,
+            "sent_at": captured,
+            "quote_author_key": None,
+            "quote_ts_ms": None,
+            "body_enc": protector.protect("message", fresh, "Synthetic"),
+            "key_version": protector.key_version,
+        }
+    ]
+    context.fetchall.return_value = quote.fetchall.return_value = []
+    connection.execute.side_effect = [settings, scope, new, context, quote]
+    assert store.extraction_window(uuid4(), [fresh]) is not None
+    oldest = connection.execute.call_args_list[3].args[1][-1]
+    assert captured - oldest.astimezone(UTC) == timedelta(hours=72)
