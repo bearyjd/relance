@@ -26,6 +26,12 @@ One line each, with a reason. Personal values (names, numbers, conversation titl
 | Withdrawals (P2-04, #88) | no withdrawal the model reports closes an item by itself; it sets "maybe done" and the owner decides |
 | Review rounds | three extra rounds each for #61 and #74; both have merged |
 
+## Owner, 2026-12-24
+
+| Topic | Decision |
+|---|---|
+| Review rounds | up to three extra rounds for #80, which has merged |
+
 ## Agent
 
 | Decision | Reason |
@@ -93,7 +99,7 @@ service (#69) writes it out.
 | The webhook sink is not built, and P3-11 is waived for that half | the owner chose vault-only output on 2026-12-15 |
 | Extraction runs only in the simulator, with the in-process `FakeLLM`; a live deployment with the setting refuses to start (#82) | whether text may go to an external provider is still the owner's decision |
 | Reviews were done by fresh Claude agents instead of Codex | that is how this run was set up; the brief allows a fresh agent as fallback reviewer |
-| A pull request with a high finding after three review rounds waits for the owner. #80 still does, as no review of its later fix is recorded; #61 and #74 did until they merged | the brief's stop rule |
+| A pull request with a high finding after three review rounds waits for the owner. #95 still does; #61, #74 and #80 did until they merged | the brief's stop rule |
 
 ## Commands and relay (#58, #62, #66, #70)
 
@@ -130,6 +136,19 @@ service (#69) writes it out.
 | Corrections stay in their conversation and count only while the item shows that decision | real text must not cross prompts, and an undone decision must not teach |
 | Only an open `fyi` ages out, not a snoozed one | STATE_MACHINES.md draws no such step |
 | Still open clears "maybe done", on the web only | without it the owner could only close or dismiss the item; a new command would widen the grammar |
+
+## Item rules and order of Today (#94, #96)
+
+| Decision | Reason |
+|---|---|
+| Both item rules run in the transaction that collects events, through two functions that take only IDs | each event counts once, and the worker needs no new table right |
+| Removing the reaction leaves a mark that is already set | the mark may also rest on a message; Still open clears it |
+| Only an `ask` is marked, by 👍 in any skin tone, ✅ or ✔️ | a thumbs up seldom answers a question |
+| A reaction older than an edit, or than the owner's last Still open, undo or reopen, does not count | it answered other text or an earlier state |
+| Voice note items stay out of model prompts | they hold a name the sender chose, and prompts name nobody |
+| The score is worked out when Today is read, and `crm.items.score` stays unused | it changes with time, VIP marks and edits, so a stored value would go stale |
+| Today reads every open item and is cut after sorting | an urgent new item must not fall behind older ones |
+| The digest and the other highlights do not use the score | the brief wants the digest oldest first, with what is due today on top |
 
 ## Drafts and demo (#84, #86)
 
@@ -212,9 +231,22 @@ service (#69) writes it out.
 | A restored copy is isolated, with every conversation disabled, until the owner releases it | deletions made after the backup are back in it |
 | Backups are named by a random database ID | an empty database must not rotate away the backups of a lost one |
 
-## Containers (#81, #91)
+## Audit log (#80)
+
+| Decision | Reason |
+|---|---|
+| Every database function has `search_path = pg_catalog, pg_temp`, set by migration 0031 on all existing ones, helpers included | without `pg_temp` in the list PostgreSQL looks there first, so a planted type ran a service's code as the database owner |
+| A test reads the setting of every function from the catalogue | a later migration that leaves it out must fail |
+| An entry is written in the transaction of its action, a purge request inside the database function | neither can exist without the other |
+| Constraints allow a fixed list of actions, a random ID, and named counts or flags | a free field could hold a name or a number |
+| Entries outlive a purge, by ID only | the log should show that a purge was asked for |
+| The relay can only record a verb, and no service can write, change or delete a row directly | least privilege |
+| At most 20 failed sign-ins a day for known browsers, 20 for all others, and the newest 1,000 are kept | strangers can cause them, and must not fill the table or push out real ones |
+
+## Containers (#81, #91, #97)
 
 | Decision | Reason |
 |---|---|
 | Every exception to the hardening is listed in the test with its exact mount and reason | a new service or setting fails until someone looks at it |
 | Memory limits: 1 GiB for `web`, and for `ingest` with the bridge | the largest export and a long bridge gap came close to 512 MiB |
+| The notes volume is called `notes`, and moving old notes is a documented command, not code | podman takes `vault` for `vault-db`; a one-time step does not justify a service that mounts both |

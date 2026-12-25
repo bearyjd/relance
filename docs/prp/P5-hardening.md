@@ -28,9 +28,9 @@ A ticked criterion names the test on `main` that proves it. An open one gives th
 - [x] P5-09 The labelling UI writes valid eval JSONL into `data/eval/` only.
   - Test: `tests/unit/test_labelling.py`: `test_labelled_file_runs_through_the_eval_script`, `test_a_symlinked_directory_is_never_followed`, `test_a_linked_eval_directory_is_refused_behind_the_overlay_mount`. In a container the app cannot see a link at `data` itself; only the documented commands stop that: `test_the_documented_steps_stop_at_a_linked_directory`.
 - [ ] P5-10 `HUMAN_STEPS.md`, upgrade notes and the `STATUS.md` list of untested items exist and match the code.
-  - Open: The documents exist and were checked by hand against `main` at `5be3a82`. Apart from a few commands in HUMAN_STEPS.md, no test keeps them in step with the code.
+  - Open: The documents exist. They were read against `main` at `16f1470`, and a script that is not in the repository checked their settings, file names, links and named tests. Apart from a few commands in HUMAN_STEPS.md, no test keeps them in step with the code.
 - [ ] P5-11 Every acceptance criterion in P1–P5 is checked or waived with a reason.
-  - Open: Every criterion in P1 to P5 has a named test or a reason, but P1-09 and P5-10 are neither met nor waived. No test checks this.
+  - Open: Every criterion in P1 to P5 has a named test or a reason, but P5-10 is neither met nor waived. No test checks this.
 
 ## PRs
 1. `purge`. 2. `retention`. 3. `audit-log`. 4. `backup-restore`. 5. `observability`. 6. `rate-limits`. 7. `compose-hardening`. 8. `labelling-ui`. 9. `docs-and-human-steps`.
