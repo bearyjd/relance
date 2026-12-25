@@ -187,7 +187,7 @@ def test_a_symlinked_directory_is_never_followed(tmp_path: Path, linked: str) ->
 
 
 def overlay_mount() -> tuple[str, str]:
-    """The labelling overlay's one bind mount: the host path and where the container sees it."""
+    """The overlay's writable bind mount: the host path and where the container sees it."""
     text = (ROOT / "compose.labelling.yaml").read_text()
     ((source, target),) = re.findall(r"^\s*- (\./[^:\s]+):([^:\s]+):Z$", text, re.MULTILINE)
     return source, target
@@ -213,6 +213,88 @@ def test_a_linked_eval_directory_is_refused_behind_the_overlay_mount(
     with pytest.raises(LabelFileError), LabelFile(container).locked() as directory:
         directory.write([Line.of({"id": "seg"})])
     assert list(outside.iterdir()) == []
+
+
+ANCHOR = "/run/relance/labelling-anchor"
+CHECKOUT = "/home/fixture/relance"
+MARKER = f"{CHECKOUT}/compose.labelling.yaml"
+
+
+def mount_table(tmp_path: Path, data: str | None, anchor: str | None, device: str = "8:1") -> Path:
+    """A mountinfo file as the web container sees it, with these two sources."""
+    lines = ["600 500 0:99 / / ro,relatime - overlay overlay ro"]
+    if data:
+        lines.append(f"601 600 {device} {data} {tmp_path}/data rw,relatime - ext4 /dev/sda1 rw")
+    if anchor:
+        lines.append(f"602 600 8:1 {anchor} {ANCHOR} ro,relatime master:1 - ext4 /dev/sda1 rw")
+    table = tmp_path / "mountinfo"
+    table.write_text("\n".join(lines) + "\n")
+    return table
+
+
+@pytest.mark.parametrize("replaced", ["", "//deleted"])
+def test_the_checkouts_own_data_directory_is_used_behind_the_overlay(
+    tmp_path: Path, replaced: str
+) -> None:
+    table = mount_table(tmp_path, f"{CHECKOUT}/data", MARKER + replaced)
+    with LabelFile(tmp_path, Path(ANCHOR), table).locked() as directory:
+        directory.write([Line.of({"id": "seg"})])
+    assert (tmp_path / "data" / "eval" / "labelled.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("data", "anchor", "device"),
+    [
+        pytest.param("/home/fixture/synced", MARKER, "8:1", id="linked"),
+        pytest.param("/home/fixture/synced/data", MARKER, "8:1", id="linked-to-another-data"),
+        pytest.param(CHECKOUT, MARKER, "8:1", id="linked-to-the-checkout"),
+        pytest.param(f"{CHECKOUT}/data", MARKER, "8:2", id="other-filesystem"),
+        pytest.param(
+            f"{CHECKOUT}/data", "/home/fixture/dotfiles/x.yaml", "8:1", id="linked-anchor"
+        ),
+        pytest.param(None, MARKER, "8:1", id="data-not-mounted"),
+        pytest.param(f"{CHECKOUT}/data", None, "8:1", id="anchor-not-mounted"),
+    ],
+)
+def test_a_data_mount_from_elsewhere_is_left_untouched(
+    tmp_path: Path, data: str | None, anchor: str | None, device: str
+) -> None:
+    # What the link points at already holds a set and the leftover of a killed write.
+    mounted = tmp_path / "data"
+    (mounted / "eval").mkdir(parents=True)
+    for name in ("labelled.jsonl", ".labelled.jsonl.leftover"):
+        (mounted / "eval" / name).write_text("kept")
+    before = sorted(mounted.rglob("*"))
+    table = mount_table(tmp_path, data, anchor, device)
+
+    with pytest.raises(LabelFileError), LabelFile(tmp_path, Path(ANCHOR), table).locked():
+        pytest.fail("the directory was opened")
+
+    assert sorted(mounted.rglob("*")) == before
+
+
+def test_a_refused_mount_is_not_given_an_eval_directory(tmp_path: Path) -> None:
+    (tmp_path / "data").mkdir()
+    table = mount_table(tmp_path, "/home/fixture/synced", MARKER)
+    with pytest.raises(LabelFileError), LabelFile(tmp_path, Path(ANCHOR), table).locked():
+        pytest.fail("the directory was opened")
+    assert list((tmp_path / "data").iterdir()) == []
+
+
+def test_an_unreadable_mount_table_refuses_the_directory(tmp_path: Path) -> None:
+    store = LabelFile(tmp_path, Path(ANCHOR), tmp_path / "absent")
+    with pytest.raises(LabelFileError) as refused, store.locked():
+        pytest.fail("the directory was opened")
+    assert str(tmp_path) not in str(refused.value)
+    assert not (tmp_path / "data").exists()
+
+
+def test_the_overlay_mounts_its_own_file_as_the_anchor_it_names() -> None:
+    text = (ROOT / "compose.labelling.yaml").read_text()
+    assert f"RELANCE_LABELLING_ANCHOR: {ANCHOR}\n" in text
+    # Beside data, and not relabelled: the app compares the two sources.
+    assert f"- ./compose.labelling.yaml:{ANCHOR}:ro\n" in text
+    assert overlay_mount() == ("./data", "/app/data")
 
 
 def labelling_commands() -> str:
@@ -552,6 +634,7 @@ def test_only_the_literal_setting_turns_labelling_on(
         "RELANCE_WEB_HOSTS": "testserver",
     }.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.delenv("RELANCE_LABELLING_ANCHOR", raising=False)
     if setting is None:
         monkeypatch.delenv("RELANCE_LABELLING", raising=False)
     else:
@@ -571,6 +654,11 @@ def test_only_the_literal_setting_turns_labelling_on(
     assert client.get("/label").status_code == (200 if setting == "true" else 404)
     if setting == "true":
         assert labelling.call_args.args[2]._root == ROOT
+        # On the host there is no mount to compare: the app opens data without following links.
+        assert labelling.call_args.args[2]._anchor is None
+        monkeypatch.setenv("RELANCE_LABELLING_ANCHOR", ANCHOR)
+        browser.from_env()
+        assert labelling.call_args.args[2]._anchor == Path(ANCHOR)
     else:
         labelling.assert_not_called()
 

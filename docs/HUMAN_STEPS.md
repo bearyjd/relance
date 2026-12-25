@@ -214,11 +214,18 @@ fi
 ```
 
 `data` and `data/eval` must be real directories, not links, for example into a synced folder. The
-page refuses a link at `data/eval`. It cannot see one at `data`: Compose follows that link before
-the container starts, and message text would be written where it points. Only the check above stops
-that, so run the whole block again for any later `up` with this overlay, not its last line alone. The
-overlay gives the web service all of `data`, so keep nothing else there. If either was a link before,
-deletions no longer reach a file written through it: delete `labelled.jsonl` where the link points.
+page refuses both. Compose follows a link at `data` before the container starts, so the overlay also
+mounts its own file, and the page compares where the two mounts really come from. It also refuses a
+`data` that is a separate disk, dataset or mount of its own, and a linked `compose.labelling.yaml`.
+When it refuses, `/label` answers "Relance storage unavailable" and the web log repeats
+`label_recheck_failed`. The overlay gives the web service all of `data`, so keep nothing else there.
+
+Still run the whole block for any later `up` with this overlay, not its last line alone. The page
+cannot undo what Compose and Podman do before it starts: for a `data` link that points nowhere,
+`podman-compose` creates an empty folder at its target, and on a system with SELinux the engine
+relabels whatever the link points to. The last line's `chown` also follows a link. If `data` or
+`data/eval` was a link before, or `data` is now refused, deletions no longer reach a file written
+there: delete `labelled.jsonl` where it really is.
 
 If you turned the page on before the overlay mounted all of `data`, run the whole block before your
 next `up` with it. The container user now has to enter `data`, which may be private to you. Without

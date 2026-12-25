@@ -212,7 +212,7 @@ with its exact mount source and its reason. What stays writable or privileged:
 | `migrate` | root with the same three; writes the field key volume | it creates the field key in a root-owned volume and reads the 0400 database passwords. It reaches only the database network |
 | `vault`, `fake-signal` | write the vault volume and the simulator socket volume | that is their output |
 | `gateway`, `web`, and `ingest` with the bridge | a network that is not internal | the ntfy ping, the published UI port (loopback only, the only published port), the owner's homeserver |
-| overlays | host paths: the live signal-cli socket, the Matrix token, `data` (writable, for the eval set in `data/eval`), the backup directory (writable for `backup` only) | they live outside Compose |
+| overlays | host paths: the live signal-cli socket, the Matrix token, `data` (writable, for the eval set in `data/eval`) and, beside it, the labelling overlay's own file, read only, so that the app can refuse a `data` that is a link, the backup directory (writable for `backup` only) | they live outside Compose |
 
 ## Q1. Signal access
 

@@ -87,6 +87,10 @@ HOST_PATHS = {
         "/run/relance/matrix-token",
     ): (BRIDGE, "the owner's access token"),
     ("web", "./data", "/app/data"): (LABELLING, "the eval set stays in the checkout"),
+    ("web", "./compose.labelling.yaml", "/run/relance/labelling-anchor"): (
+        LABELLING,
+        "read only, to show from inside that data is the checkout's own directory",
+    ),
     ("backup", BACKUP_DIR, "/run/relance/backups"): (
         BACKUP,
         "outside the volumes, so that removing the stack or its disk leaves the backups",
