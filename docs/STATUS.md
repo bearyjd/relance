@@ -1,6 +1,6 @@
 # Status
 
-As of 25 December 2026, `main` at `e3037a2`. Every check that runs on `main` passed there. `guard` runs only on
+As of 25 December 2026, `main` at `2e7dfb4`. Every check that runs on `main` passed there. `guard` runs only on
 pull requests.
 
 **In short:** Relance can store Signal conversations you choose, import WhatsApp exports, search them,
@@ -15,8 +15,9 @@ definition of done in the brief is not met: three acceptance criteria are open, 
 
 ## Done in this run
 
-Forty-six pull requests merged from 22 to 25 December, from #58 to #104: forty-three with code or tests, below,
-and the documents in #77, #92 and #98. The first sixteen:
+Forty-seven pull requests merged from 22 to 25 December, from #58 to #106: forty-three with code or tests, below,
+and the documents in #77, #92, #98 and #106. #106 also added the
+[website](https://bearyjd.github.io/relance/). The first sixteen:
 
 | PR | What it added |
 |---|---|

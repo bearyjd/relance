@@ -524,6 +524,7 @@ All of this runs only in the simulator today.
 - P5-10 and P5-11 stay unticked. `tests/unit/test_docs.py` keeps settings, paths, links, named tests, the revision
   and the criteria in step with the code. It cannot tell whether a sentence is true, a test proves its criterion, or a
   reason is good, and it does not open external links or read the old review reports. Outside the section for
-  criteria it recognises one only by its checkbox or number.
+  criteria it recognises one only by its checkbox or number. It does not read the website, `docs/index.html`, whose
+  status and risk sections must be updated by hand.
 - `ci/protect-main.sh` leaves `eval` out of the required checks. It is a gate file, so HUMAN_STEPS.md tells the
   owner to add it back after running the script.

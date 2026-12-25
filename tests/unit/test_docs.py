@@ -3,9 +3,9 @@
 Checked: settings, file paths, relative links and anchors, named tests, the database revision, and
 that every criterion in docs/prp/ is ticked with a named test or gives a reason. Not checked:
 whether the prose is true, whether a named test proves its criterion, whether a reason is a good
-one, and external links. Outside its section a criterion is recognised only by a checkbox or its
-number. The review reports in docs/reviews/ are left out, because they describe the code of their
-day.
+one, external links, and the website in docs/index.html. Outside its section a criterion is
+recognised only by a checkbox or its number. The review reports in docs/reviews/ are left out,
+because they describe the code of their day.
 """
 
 import re
