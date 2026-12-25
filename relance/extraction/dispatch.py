@@ -7,6 +7,7 @@ which is safe only because the simulated model never leaves the process.
 import asyncio
 import logging
 from datetime import datetime
+from functools import partial
 from uuid import UUID
 
 import psycopg
@@ -23,7 +24,8 @@ from .materialize import ProposalWriter
 from .output import ExtractionOutput
 from .pipeline import ExtractionPipeline
 from .provider import LLMProvider
-from .reader import IngestReader
+from .reader import IngestReader, IngestReadError
+from .schedule import NORMAL_IDLE, is_urgent
 from .window import MAX_OPEN_ITEMS, OpenReference, UnavailableWindow, Window, build_window
 
 logger = logging.getLogger(__name__)
@@ -49,17 +51,49 @@ class Extractor:
         self._pipeline = ExtractionPipeline(provider)
         self._crm = crm
         self._knowledge = knowledge
+        self._early: dict[UUID, datetime] = {}  # when each conversation last had a short wait
 
-    async def run(self, _: datetime) -> int:
+    async def run(self, now: datetime) -> int:
         """Try one segment of each waiting conversation and return how many were stored."""
+        self._early = {key: at for key, at in self._early.items() if now - at < NORMAL_IDLE}
         stored = 0
         for conversation in await asyncio.to_thread(self._leases.ready):
-            lease = await asyncio.to_thread(
-                self._leases.claim, conversation, crm=self._crm, knowledge=self._knowledge
-            )
+            lease = await self._claim(conversation, now)
             if lease is not None:
                 stored += await self._segment(lease)
         return stored
+
+    async def _claim(self, conversation: UUID, now: datetime) -> Lease | None:
+        """Lease work after the normal wait, or after the short one for a VIP or urgent text.
+
+        A conversation gets one short wait in each normal one, so urgent messages that keep
+        coming are still batched. A failed attempt counts, as it may have used the model.
+        """
+        claim = partial(self._leases.claim, conversation, crm=self._crm, knowledge=self._knowledge)
+        lease = await asyncio.to_thread(claim)
+        if lease is not None or conversation in self._early:
+            return lease
+        early = await asyncio.to_thread(
+            self._leases.early, conversation, crm=self._crm, knowledge=self._knowledge
+        )
+        if early is None or not (early.vip or await self._urgent(conversation, early.messages)):
+            return None
+        # Whatever arrived or was edited since then starts the short wait again.
+        lease = await asyncio.to_thread(claim, priority=True)
+        if lease is not None:
+            self._early[conversation] = now
+        return lease
+
+    async def _urgent(self, conversation: UUID, messages: frozenset[UUID]) -> bool:
+        """Look for urgent words in the waiting messages. If they cannot be read, just wait."""
+        try:
+            snapshot = await self._ingest.snapshot(conversation, set(messages))
+        except IngestReadError as error:
+            log_event(logger, logging.WARNING, "extraction_urgency_unread", error=type(error))
+            return False
+        return snapshot is not None and any(
+            row.id in messages and is_urgent(row.text or "") for row in snapshot.messages
+        )
 
     async def _segment(self, lease: Lease) -> bool:
         try:

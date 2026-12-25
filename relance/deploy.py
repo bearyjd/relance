@@ -269,6 +269,8 @@ EXTRACTION_GRANTS = (
         "SELECT (from_me, author_key, sent_at, sent_ts_ms, quote_lost, erased_reason)",
         "ingest.messages",
     ),
+    # Whether a waiting message is from a VIP, which shortens its wait.
+    ("EXECUTE", "FUNCTION crm.vip_waiting(uuid, uuid[])"),
     # Which messages the queue has not collected yet. Events hold no text.
     ("SELECT (seq, message_id)", "ingest.events"),
     (

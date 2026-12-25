@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from relance.extraction.schedule import eligible_at, retry_at
+from relance.extraction.schedule import eligible_at, is_urgent, retry_at
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 
@@ -25,3 +25,46 @@ def test_retry_uses_an_aware_utc_clock_and_caps_unbounded_failure_counts() -> No
         retry_at(now=NOW.replace(tzinfo=None), failures=1)
     with pytest.raises(ValueError, match="failed attempt"):
         retry_at(now=NOW, failures=0)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "This is URGENT",
+        "Please reply asap",
+        "Call me as soon as possible",
+        "Could you send the sample map by Friday?",
+        "I'll post it before the end of the week",
+        "It is due tomorrow",
+        "Can you ring by 5pm",
+        "Needed by 14:30",
+        "Can you ring by 5:30pm",
+        "Send it before 11:00am please",
+        "It is due 9:15 PM",
+        "Could you reply by 5 p.m. today",
+        "We have two deadlines",
+        "The form is due on 2026-02-05",
+        "Could you check it tonight",
+    ],
+)
+def test_deadline_like_text_is_urgent(text: str) -> None:
+    assert is_urgent(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "Good morning",
+        "Could you send the sample map?",
+        "The surgent brand is nice",
+        "We walked by the river on Friday",
+        "How was today",
+        "The table was booked by 5 people",
+        "We passed it before 10 ambulances came",
+        "[voice note]",
+        "by" + " " * 50_000,
+    ],
+)
+def test_ordinary_text_is_not_urgent(text: str) -> None:
+    assert not is_urgent(text)

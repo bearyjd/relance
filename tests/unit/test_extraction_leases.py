@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from relance.db.limits import LIMITS
-from relance.extraction.leases import Lease, Leases, Work
+from relance.extraction.leases import Early, Lease, Leases, Work
 
 NOW = datetime(2026, 2, 3, tzinfo=UTC)
 
@@ -134,3 +134,38 @@ def test_ready_conversations_are_listed_through_a_bounded_connection(
     monkeypatch.setattr("relance.extraction.leases.psycopg.connect", connect)
     assert Leases("unused").ready() == [scope]
     assert LIMITS.items() <= connect.call_args.kwargs.items()
+
+
+def test_early_work_names_the_messages_and_the_vip_mark_without_leasing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = MagicMock()
+    connection = manager.__enter__.return_value
+    monkeypatch.setattr(Leases, "_connect", lambda _: manager)
+    leases, scope, message = Leases("unused"), uuid4(), uuid4()
+
+    def look(waited: timedelta, vip: bool = False) -> Early | None:
+        job = {"message_id": message, "event_seq": 1, "last_activity_at": NOW - waited}
+        connection.execute.side_effect = [
+            response(row={"seq": 1}),
+            response(row={"stamp": NOW}),
+            response(row={"version": "41"}),
+            response(rows=[job]),
+            response(row={"vip": vip}),
+        ]
+        return leases.early(scope)
+
+    assert look(timedelta(seconds=119)) is None
+    assert look(timedelta(minutes=2)) == Early(frozenset({message}), vip=False)
+    assert look(timedelta(minutes=2), vip=True) == Early(frozenset({message}), vip=True)
+    statements = [call.args[0] for call in connection.execute.call_args_list]
+    assert not any("UPDATE core" in statement for statement in statements)
+
+    connection.execute.reset_mock()
+    connection.execute.side_effect = [
+        response(row={"seq": 1}),
+        response(row={"stamp": NOW}),
+        response(),
+    ]
+    assert leases.early(scope) is None  # Disabled, so its work is not even looked at.
+    assert connection.execute.call_count == 3

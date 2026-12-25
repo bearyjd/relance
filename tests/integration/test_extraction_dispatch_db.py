@@ -543,6 +543,7 @@ REVOKED = (
     "SELECT author_key FROM ingest.messages",
     "SELECT 1 FROM ingest.conversations",
     "SELECT 1 FROM ingest.events",
+    "SELECT crm.vip_waiting(gen_random_uuid(), '{}')",
 )
 
 
