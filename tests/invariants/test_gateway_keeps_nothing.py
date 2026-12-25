@@ -132,6 +132,7 @@ class Watch:
         global WRITTEN
         # Only now: pytest opens its own capture files between a fixture and its test.
         WRITTEN = []
+        gc.freeze()  # Only what the scenario leaves behind needs collecting, which is much faster.
         try:
             with warnings.catch_warnings(record=True) as warned:
                 warnings.simplefilter("always")
@@ -140,6 +141,7 @@ class Watch:
             self.said.extend(str(warning.message) for warning in warned)
             self.clean()
         finally:
+            gc.unfreeze()
             WRITTEN = None
 
     def clean(self) -> None:
@@ -713,7 +715,7 @@ def test_a_bad_answer_fails_without_a_trace(
         script.answers[method] = answer
     health = health_for(monkeypatch, watch, ntfy)
     if said == UNANSWERED:
-        monkeypatch.setattr(signal, "TIMEOUT", 0.5)
+        monkeypatch.setattr(signal, "TIMEOUT", 0.25)
 
     async def call(adapter: SignalAdapter) -> None:
         if operation == "verify":
@@ -851,7 +853,7 @@ def test_a_subscription_that_closes_badly_leaves_no_trace(
     name: str, tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A bad message ends the stream while others are held and Signal then fails to unsubscribe."""
-    monkeypatch.setattr(signal, "TIMEOUT", 0.5)
+    monkeypatch.setattr(signal, "TIMEOUT", 0.25)
     frames = [*BAD_FRAMES["other account"][0], notification(FRAME)]
     opened = around(ANSWERS["subscribeReceive"], before=frames)
     script = answering("subscribeReceive", opened)
@@ -1104,7 +1106,7 @@ async def refused_a_second_reader(
 def test_a_reader_that_goes_away_leaves_no_trace(
     tmp_path: Path, watch: Watch, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(signal, "TIMEOUT", 0.5)
+    monkeypatch.setattr(signal, "TIMEOUT", 0.25)
 
     def early(request_id: int) -> list[bytes]:
         # Two that are dropped, and one for the self queue, so that it is not empty either.
