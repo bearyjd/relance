@@ -1,5 +1,6 @@
 """Timing rules for one conversation's extraction work."""
 
+import re
 from datetime import UTC, datetime, timedelta
 
 MAX_BATCH = 30
@@ -7,6 +8,18 @@ NORMAL_IDLE = timedelta(minutes=10)
 PRIORITY_IDLE = timedelta(minutes=2)
 INITIAL_RETRY = timedelta(minutes=1)
 MAX_RETRY = timedelta(minutes=30)
+# A wrong match costs one earlier pass, so these stay simple. English only, like the simulator.
+URGENT = re.compile(
+    r"\b(?:urgent(?:ly)?|asap|as soon as possible|emergency|deadline|right away|immediately|tonight"
+    r"|(?:by|before|until|due)\s+(?:on\s+|the\s+)?(?:today|tomorrow|noon|midnight|eod|cob|end\s+of"
+    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|\d{1,2}(?::\d\d|\s?[ap]m)|\d{4}-\d\d-\d\d))\b",
+    re.IGNORECASE,
+)
+
+
+def is_urgent(text: str) -> bool:
+    """Tell whether a message sounds urgent or names a deadline, by fixed phrases only."""
+    return URGENT.search(text) is not None
 
 
 def eligible_at(*, count: int, last_event: datetime, priority: bool) -> datetime:

@@ -265,7 +265,13 @@ A message is identified by (conversation, author, sent timestamp).
 
 Details, prompt, schema and metrics are in `EVAL.md`.
 
-- **When:** a conversation idle for 10 minutes, or 30 new messages. VIP or deadline-like text is to shorten the wait to 2 minutes; the worker does not do that yet.
+- **When:** a conversation idle for 10 minutes, or 30 new messages. The wait is 2 minutes if a waiting message is from a VIP or its text sounds urgent or names a deadline.
+  Fixed English phrases decide that (`URGENT` in `relance/extraction/schedule.py`), never a model, and
+  nothing about the text is stored or logged. The VIP mark is read at each check, so changing it
+  affects work that is already waiting. The worker cannot read contacts: `crm.vip_waiting` answers yes or no
+  for messages that wait in an enabled conversation. If the waiting text cannot be read, the normal wait applies.
+  A conversation gets the short wait at most once in 10 minutes, so a stream of urgent
+  messages is still batched. The worker keeps that in memory, and a restart forgets it.
   The durable cursor advances only with its pending-work and redaction transaction. Its input is the
   ingest feed, where a transaction lock serializes sequence assignment through commit. The initial
   cursor replays all visible events since zero. A restored deployment must preserve the matching
