@@ -517,12 +517,13 @@ All of this runs only in the simulator today.
   - That a leak at each branch fails a test was checked once, with instrumentation that is not committed. A branch
     added to the gateway later needs its own case.
 - **Open, medium:** the `test` job took 14 min 33 s of its 15 minutes on `14533dc`. Runs on `main` on 24 and
-  25 December took about 8 to 14.5 minutes. The limit is in a frozen workflow file.
+  25 December took about 7 to 14.5 minutes. The limit is in a frozen workflow file.
 
 ## Accepted in the docs pull requests
 
 - P5-10 and P5-11 stay unticked. `tests/unit/test_docs.py` keeps settings, paths, links, named tests, the revision
   and the criteria in step with the code. It cannot tell whether a sentence is true, a test proves its criterion, or a
-  reason is good, and it does not open external links or read the old review reports.
+  reason is good, and it does not open external links or read the old review reports. Outside the section for
+  criteria it recognises one only by its checkbox or number.
 - `ci/protect-main.sh` leaves `eval` out of the required checks. It is a gate file, so HUMAN_STEPS.md tells the
   owner to add it back after running the script.

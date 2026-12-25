@@ -3,8 +3,9 @@
 Checked: settings, file paths, relative links and anchors, named tests, the database revision, and
 that every criterion in docs/prp/ is ticked with a named test or gives a reason. Not checked:
 whether the prose is true, whether a named test proves its criterion, whether a reason is a good
-one, and external links. The review reports in docs/reviews/ are left out, because they describe
-the code of their day.
+one, and external links. Outside its section a criterion is recognised only by a checkbox or its
+number. The review reports in docs/reviews/ are left out, because they describe the code of their
+day.
 """
 
 import re
@@ -42,6 +43,10 @@ FILES = re.compile(
 )
 MODULE = re.compile(r"python3? -m (relance(?:\.\w+)*)")
 CRITERION = re.compile(r"- \[([ x])\] (P\d-\d\d) \S")
+SECTION = "## Acceptance criteria"
+INTRO = "A ticked criterion names the test on `main` that proves it. An open one gives the reason."
+# A checkbox, or a line that begins with the number of a criterion: only a criterion may have one.
+LOOKS_LIKE_ONE = re.compile(r"\[[ xX]?\](?!\()|^\W*(?:\d+\W+)?P\d-\d\d\b")
 
 
 @cache
@@ -179,18 +184,41 @@ def named_test_problems(texts: Texts, tests: dict[str, frozenset[str]]) -> list[
     return found
 
 
+def criteria(text: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return each criterion with its indented note, and the lines that are neither."""
+    entries: list[tuple[str, str]] = []
+    stray: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            inside = line == SECTION
+        elif inside and line.startswith(("- ", "* ", "+ ")):
+            entries.append((line, ""))
+            continue
+        elif inside and line not in ("", INTRO) and not (entries and line.startswith("  ")):
+            stray.append(line)
+            continue
+        if LOOKS_LIKE_ONE.search(line):
+            stray.append(line)
+        elif inside and entries:
+            head, note = entries[-1]
+            entries[-1] = head, f"{note}{line}\n"
+    return entries, stray
+
+
 def criterion_problems(texts: Texts) -> list[str]:
     found = []
     for document, text in texts.items():
         phase = re.match(r"docs/prp/(P\d)", document)
         if phase is None:
+            if document.startswith("docs/prp/"):
+                found.append(f"{document} is not named after a phase")
             continue
-        section = text.partition("\n## Acceptance criteria\n")[2].partition("\n## ")[0]
-        _, *entries = re.split(r"(?m)^(?=[-*+] )", section)
+        entries, stray = criteria(text)
+        found += [f"{document}: not a criterion in its place: {line}" for line in stray]
         done: list[str] = []
         left: list[str] = []
-        for entry in entries:
-            head, _, note = entry.partition("\n")
+        for head, note in entries:
             match = CRITERION.match(head)
             if match is None or not match[2].startswith(phase[1]):
                 found.append(f"{document}: not a criterion: {head}")
@@ -268,6 +296,15 @@ def test_the_documents_match_the_code() -> None:
         (P5, "\n## PRs\n", "\n- [ ] P5-12 New.\n\n## PRs\n", "P5-12 is open without a reason"),
         (P5, "\n## PRs\n", "\n- [x] P5-12 New.\n\n## PRs\n", "P5-12 is ticked without"),
         (P5, "\n## PRs\n", "\n* New.\n\n## PRs\n", "not a criterion: * New."),
+        # Criteria written in another form or place, which must not pass unread.
+        (P5, "\n## PRs\n", "1. [ ] P5-12 New.\n\n## PRs\n", "in its place: 1. [ ] P5-12"),
+        (P5, "\n## PRs\n", "  - [ ] P5-12 New.\n\n## PRs\n", "in its place:   - [ ] P5-12"),
+        (P5, "\n## PRs\n", "  - P5-12 New.\n\n## PRs\n", "in its place:   - P5-12"),
+        (P5, "\n## PRs\n", "\nNew, not done.\n\n## PRs\n", "in its place: New, not done."),
+        (P5, "\n## PRs\n", "\n## PRs\n- [ ] P5-12 New.\n", "in its place: - [ ] P5-12"),
+        (P5, "\n## PRs\n", "\n## More criteria\n- [ ] New.\n\n## PRs\n", "in its place: - [ ]"),
+        (P5, "\n## PRs\n", "\n## PRs\nP5-12 New, not done.\n", "in its place: P5-12 New"),
+        (P5, "\n## PRs\n", "\n## PRs\n| **P5-12** | New |\n", "in its place: | **P5-12**"),
         (P5, "  - Open: ", "  - Open:\n", "P5-11 is open without a reason"),
         (P5, "- [ ] P5-10", "- [x] P5-10", "does not count 10 of 11"),
         (P5, "- [x] P5-09", "- [x] P5-08", "not numbered from 01"),
@@ -281,6 +318,11 @@ def test_a_wrong_document_is_caught(document: str, old: str, new: str, problem: 
     assert old in documents()[document]
     changed = documents() | {document: documents()[document].replace(old, new)}
     assert any(problem in found for found in problems(changed))
+
+
+def test_a_plan_outside_the_phases_is_caught() -> None:
+    changed = documents() | {"docs/prp/extra.md": "- [ ] New.\n"}
+    assert problems(changed) == ["docs/prp/extra.md is not named after a phase"]
 
 
 def test_a_change_of_the_code_is_caught() -> None:
