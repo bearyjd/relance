@@ -412,8 +412,8 @@ All of this runs only in the simulator today.
 
 ## Short wait, call limit and time windows (#101, #102, #103)
 
-- **Open, medium:** many deadlines are not recognised. `URGENT` in `relance/extraction/schedule.py` knows "by Friday"
-  and "by 5pm", but not "by next week", "by Oct 5" or "this Friday". They get the normal wait.
+- `URGENT` in `relance/extraction/schedule.py` knows fixed forms of a deadline, such as "by Friday", "this Friday",
+  "by next week", "by Oct 5" and "by 5pm". Others, such as "by Fri", "in two days" or "by March", get the normal wait.
 - **Open, medium:** `tests/unit/test_extraction_dispatch.py`:
   `test_urgent_text_outside_the_waiting_messages_does_not_count` still passes when the check it is named after is
   removed. The code is right today.

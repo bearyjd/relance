@@ -265,7 +265,7 @@ A message is identified by (conversation, author, sent timestamp).
 
 Details, prompt, schema and metrics are in `EVAL.md`.
 
-- **When:** a conversation idle for 10 minutes, or 30 new messages. The wait is 2 minutes if a waiting message is from a VIP or its text sounds urgent or names a deadline in one of a few forms, such as "by Friday" or "by 5pm".
+- **When:** a conversation idle for 10 minutes, or 30 new messages. The wait is 2 minutes if a waiting message is from a VIP or its text sounds urgent or names a deadline in one of a few forms, such as "by Friday", "this Friday", "by next week", "by Oct 5" or "by 5pm".
   Fixed English phrases decide that (`URGENT` in `relance/extraction/schedule.py`), never a model, and
   nothing about the text is stored or logged. The VIP mark is read at each check, so changing it
   affects work that is already waiting. The worker cannot read contacts: `crm.vip_waiting` answers yes or no
