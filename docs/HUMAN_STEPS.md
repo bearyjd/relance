@@ -9,8 +9,6 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 | Decision | Why it matters |
 |---|---|
 | May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction and drafts stay off on a real account until you decide. No setting turns them on there |
-| [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
-| The `test` check has a limit of 15 minutes and has taken more than 14 | A slow run fails for no real reason and blocks merging. Raising `timeout-minutes` for `test` in `.github/workflows/ci.yml` is a [gate change](#changing-a-gate) |
 | Is P5-10, documents that match the code, met? A test checks the names in them. The sentences were only read | The definition of done stays unmet until you accept this or say what is missing |
 | Does "90 days" count from when Relance stored a message, as built, or from when it was sent? | An imported old chat is kept 90 days from the import |
 
@@ -654,7 +652,7 @@ model calls holds them up.
 
 ## Changing a gate
 
-Workflows, `ci/`, scanner settings and existing invariant tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
+Workflows, `ci/`, scanner settings, `Containerfile`, `compose.yaml`, `.env` and existing invariant and smoke tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
 
 That script does not list `eval`, so running it removes `eval` from the required checks. Add it back in the same settings page.
 

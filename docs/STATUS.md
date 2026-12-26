@@ -1,6 +1,6 @@
 # Status
 
-As of 25 December 2026, `main` at `2e7dfb4`. Every check that runs on `main` passed there. `guard` runs only on
+As of 26 December 2026, `main` at `d764c47`. Every check that runs on `main` passed there. `guard` runs only on
 pull requests.
 
 **In short:** Relance can store Signal conversations you choose, import WhatsApp exports, search them,
@@ -11,7 +11,7 @@ real account extraction stays off. There, the only item a message creates by its
 
 **The build has stopped here.** Every roadmap item that does not wait for the owner is merged. The
 definition of done in the brief is not met: three acceptance criteria are open, one of them waived in part. See
-[what needs you](#blocked-needs-the-owner).
+[what needs you](#blocked-needs-the-owner) and the [known defects](#known-defects-on-main).
 
 ## Done in this run
 
@@ -60,6 +60,16 @@ Since [#77](https://github.com/bearyjd/relance/pull/77):
 | [#103](https://github.com/bearyjd/relance/pull/103) | The 30 day review window no longer depends on a session's time zone |
 | [#104](https://github.com/bearyjd/relance/pull/104) | The labelling page refuses a `data` that is a link |
 
+After that run, on 26 December:
+
+| PR | What it changed |
+|---|---|
+| [#13](https://github.com/bearyjd/relance/pull/13) | Merged by the owner: closes two high-severity gaps in the merge checks, and gives the `test` job 25 minutes instead of 15 |
+| [#107](https://github.com/bearyjd/relance/pull/107) | A refused subscription no longer counts as lost messages |
+| [#108](https://github.com/bearyjd/relance/pull/108) | Simulator only: more ways to name a deadline end the wait early |
+| [#109](https://github.com/bearyjd/relance/pull/109) | Tests for the short wait and for document paths that start with `./` |
+| [#15](https://github.com/bearyjd/relance/pull/15), [#73](https://github.com/bearyjd/relance/pull/73) | Dependency updates |
+
 Reviews in this run were done by fresh Claude agents, not by Codex or any other independent model family.
 A pull request got at most three rounds; the owner allowed up to three more each for #61, #74, #80 and #95. The reports are
 not in `reviews/`; open findings and accepted limits are listed below and in [WAIVERS](reviews/WAIVERS.md).
@@ -90,23 +100,16 @@ migrations to it.
 | What | State | Waiting on it |
 |---|---|---|
 | External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any real model, and so extraction and drafts on a real account |
-| [#13](https://github.com/bearyjd/relance/pull/13), fix for two high-severity gaps in the merge checks | Changes gate files, so only the owner can merge it. Until then both gaps are open on `main` (see [Known defects](#known-defects-on-main)) | No feature, but trust in green checks: merge it before other pull requests |
 | P5-10 and P5-11 | P5-10 asks that the documents match the code. Names are tested, sentences were only read. P5-11 waits for P5-10 | The definition of done: accept P5-10 as it is, or say what more it needs |
 | Real accounts | Only the owner can link Signal, export a WhatsApp chat or run a bridge: [HUMAN_STEPS](HUMAN_STEPS.md) | Every item under [Untested](#untested-against-real-services) |
 
-Also open: dependency updates [#15](https://github.com/bearyjd/relance/pull/15) and
-[#73](https://github.com/bearyjd/relance/pull/73), and [#17](https://github.com/bearyjd/relance/pull/17),
-an older docs change that this page replaces.
-
 ## Known defects on `main`
 
-None is fixed. The first two are **high**, as #13 rates them; the rest are medium or lower.
+Two are known. Both are in gate files, so only the owner can fix them.
 
 | Defect | Effect |
 |---|---|
-| **High:** the `invariants` job runs the base branch's tests in an environment built from the pull request's own `pyproject.toml` and `uv.lock` | A pull request can add a package that makes those tests pass. #13 fixes it |
-| **High:** `guard` accepts any change to `Containerfile`, the Compose files or `.env` | A pull request can make the smoke test build and check a stand-in instead of Relance. #13 fixes it |
-| **Medium:** the `test` job took 14 min 33 s on `14533dc`, and its limit is 15 minutes. Runs on `main` on 24 and 25 December took about 7 to 14.5 minutes | A slow run fails without a real error and blocks merging. The limit is in a workflow file, so only the owner can raise it: see [Changing a gate](HUMAN_STEPS.md#changing-a-gate) |
+| **Medium:** `guard` does not protect `compose.backup.yaml` and `compose.extraction.yaml`, which the smoke test also runs | A pull request can make the backup or extraction smoke check test a stand-in. #13 closed this for `Containerfile` and `compose.yaml` only |
 | `ci/protect-main.sh` does not list the `eval` check | Running it makes `eval` optional. HUMAN_STEPS.md says how to put it back |
 
 Not built from [DESIGN.md](DESIGN.md): extraction and drafts with a real model. The webhook sink is waived: the owner chose vault-only output.

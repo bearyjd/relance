@@ -272,12 +272,12 @@ reason given.
 
 ## Merge checks (#13)
 
-Found in the third review round of #2 and fixed only in #13, which changes gate files and so waits for the owner.
+Found in the third review round of #2. Fixed in #13, merged by the owner on 26 December 2026, except for the last point:
 
-- **Open, high:** the `invariants` job in `ci.yml` runs `uv sync` with the pull request's own `pyproject.toml` and
-  `uv.lock` before it runs the base branch's tests, so an added package can make them pass.
-- **Open, high:** `ci/guard.py` does not treat `Containerfile`, Compose files or `.env` as gate files, so a pull
-  request can have the smoke test check a stand-in service.
+- The `invariants` job runs the base branch's tests in the base branch's own environment.
+- `ci/guard.py` treats `Containerfile`, `compose.yaml`, its override and `.env` as gate files. Only a moved pin passes.
+- **Open, medium:** `Containerfile.llm` and the other Compose files are not on its list. The smoke test also runs
+  `compose.backup.yaml` and `compose.extraction.yaml`, so a pull request can still make those checks test a stand-in.
 
 ## Commands and relay (#58, #62, #66, #70)
 
@@ -512,8 +512,7 @@ All of this runs only in the simulator today.
   - What the gateway keeps in memory for the relay is by design and is not examined.
   - That a leak at each branch fails a test was checked once, with instrumentation that is not committed. A branch
     added to the gateway later needs its own case.
-- **Open, medium:** the `test` job took 14 min 33 s of its 15 minutes on `14533dc`. Runs on `main` on 24 and
-  25 December took about 7 to 14.5 minutes. The limit is in a frozen workflow file.
+- Closed in #13: the `test` job came close to its limit of 15 minutes. The limit is now 25.
 
 ## Accepted in the docs pull requests
 
