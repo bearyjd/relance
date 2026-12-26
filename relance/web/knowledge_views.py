@@ -33,16 +33,17 @@ CANDIDATES = """
             (extract(epoch FROM candidate.created_at) * 1000000)::bigint, candidate.ref
            ) > (%(after_at)s::bigint, %(after_key)s::bigint))
        AND ((candidate.status = 'pending'
-             AND candidate.updated_at > clock_timestamp() - interval '30 days')
+             AND candidate.updated_at > clock_timestamp() - interval '720 hours')
             OR (candidate.status = 'rejected'
-                AND candidate.decided_at > clock_timestamp() - interval '30 days'))
+                AND candidate.decided_at > clock_timestamp() - interval '720 hours'))
        AND citations.ids IS NOT NULL
        AND NOT EXISTS (
            SELECT 1 FROM knowledge.candidate_source_privacy history
              LEFT JOIN ingest.messages source ON source.id = history.message_id
               AND source.conversation_id = candidate.conversation_id
             WHERE history.candidate_id = candidate.id
-              AND (source.id IS NULL OR source.body_enc IS NULL)
+              AND (source.id IS NULL OR (source.body_enc IS NULL
+                   AND source.erased_reason IS DISTINCT FROM 'retention'))
        )
      ORDER BY candidate.created_at, candidate.ref
      LIMIT %(limit)s
@@ -66,7 +67,8 @@ NOTES = """
                   LEFT JOIN ingest.messages source ON source.id = history.message_id
                    AND source.conversation_id = note.conversation_id
                  WHERE history.candidate_id = note.candidate_id
-                   AND (source.id IS NULL OR source.body_enc IS NULL)
+                   AND (source.id IS NULL OR (source.body_enc IS NULL
+                   AND source.erased_reason IS DISTINCT FROM 'retention'))
             )))
      ORDER BY note.created_at DESC, note.id DESC
      LIMIT %(limit)s
@@ -111,7 +113,7 @@ def _scope(connection: Connection, *, knowledge: bool) -> list[DictRow]:
     if isolation is None or isolation["transaction_isolation"] != "read committed":
         raise RuntimeError("Knowledge pages require read committed isolation")
     return connection.execute(
-        "SELECT id, title, knowledge_enabled FROM ingest.conversations "
+        "SELECT id, title, channel, knowledge_enabled FROM ingest.conversations "
         "WHERE enabled AND (knowledge_enabled OR NOT %s) ORDER BY id FOR SHARE",
         (knowledge,),
     ).fetchall()
@@ -131,6 +133,7 @@ class KnowledgeViews:
             raise ValueError("Unknown candidate list")
         scope = _scope(connection, knowledge=True)
         titles = {row["id"]: row["title"] for row in scope}
+        channels = {row["id"]: row["channel"] for row in scope}
         rows = connection.execute(
             CANDIDATES,
             {
@@ -143,6 +146,7 @@ class KnowledgeViews:
         ).fetchall()
         for row in rows:
             row["title"] = titles[row["conversation_id"]]
+            row["channel"] = channels[row["conversation_id"]]
             if not row["current"]:
                 # A source edit may have removed text the candidate repeats. Show only that it
                 # is waiting for a fresh extraction.
@@ -160,6 +164,7 @@ class KnowledgeViews:
         """Draw up to LIMIT notes, newest first, starting after the ``after`` key."""
         scope = _scope(connection, knowledge=False)
         titles = {row["id"]: row["title"] for row in scope}
+        channels = {row["id"]: row["channel"] for row in scope}
         consented = [row["id"] for row in scope if row["knowledge_enabled"]]
         rows = connection.execute(
             NOTES,
@@ -173,4 +178,5 @@ class KnowledgeViews:
         ).fetchall()
         for row in rows:
             row["title"] = titles.get(row["conversation_id"])
+            row["channel"] = channels.get(row["conversation_id"])
         return draw(rows[:LIMIT], len(rows) > LIMIT)

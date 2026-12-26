@@ -1,11 +1,13 @@
 """Resolve Signal identities by ACI and support explicit, reversible contact merges."""
 
 import re
+from contextlib import nullcontext
 from uuid import UUID, uuid4
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
+from relance.db import audit
 from relance.db.fields import FieldProtector
 
 E164 = re.compile(r"\+[1-9][0-9]{7,14}\Z")
@@ -92,10 +94,16 @@ class ContactBook:
             options="-c statement_timeout=5000",
         )
 
-    def merge(self, source: UUID, target: UUID) -> int:
+    def merge(
+        self,
+        source: UUID,
+        target: UUID,
+        *,
+        transaction: psycopg.Connection[DictRow] | None = None,
+    ) -> int:
         if source == target:
             raise ContactConflict("Select two distinct contacts")
-        with self._connect() as connection:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             lock_contacts(connection, source, target)
             moved = connection.execute(
                 "UPDATE ingest.identities SET contact_id = %s WHERE contact_id = %s RETURNING id",
@@ -103,18 +111,22 @@ class ContactBook:
             ).fetchall()
             if not moved:
                 raise ContactConflict("The source contact has no identities")
-            audit = connection.execute(
+            entry = connection.execute(
                 "INSERT INTO ingest.merge_log (source_contact_id, target_contact_id, "
                 "moved_identity_ids) "
                 "VALUES (%s, %s, %s) RETURNING id",
                 (source, target, [row["id"] for row in moved]),
             ).fetchone()
-            if audit is None:
+            if entry is None:
                 raise ContactConflict("The contact merge could not be recorded")
-            return int(audit["id"])
+            merge_id = int(entry["id"])
+            audit.append(connection, "contact.merged", target, merge=merge_id)
+            return merge_id
 
-    def undo(self, merge_id: int) -> None:
-        with self._connect() as connection:
+    def undo(
+        self, merge_id: int, *, transaction: psycopg.Connection[DictRow] | None = None
+    ) -> None:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             entry = connection.execute(
                 "SELECT source_contact_id, target_contact_id, moved_identity_ids "
                 "FROM ingest.merge_log WHERE id = %s AND undone_at IS NULL FOR UPDATE",
@@ -143,3 +155,4 @@ class ContactBook:
                 "UPDATE ingest.merge_log SET undone_at = now() WHERE id = %s",
                 (merge_id,),
             )
+            audit.append(connection, "contact.merge_undone", target, merge=merge_id)

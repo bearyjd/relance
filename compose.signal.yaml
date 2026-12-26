@@ -17,6 +17,15 @@ services:
   ingest:
     environment:
       RELANCE_DEPLOY_MODE: live
+  worker:
+    environment:
+      RELANCE_DEPLOY_MODE: live
+  vault:
+    environment:
+      RELANCE_DEPLOY_MODE: live
+  relay:
+    environment:
+      RELANCE_DEPLOY_MODE: live
   web:
     environment:
       RELANCE_DEPLOY_MODE: live

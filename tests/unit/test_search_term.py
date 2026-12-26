@@ -37,7 +37,7 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
     derived = MagicMock()
     derived.fetchall.return_value = []
     monkeypatch.setattr(search_module, "_remaining", lambda *_: None)
-    connection.execute.side_effect = [derived] * 5
+    connection.execute.side_effect = [derived] * 7
     assert search.render("synthetic", None, lambda result, _: result).messages == []
     connection.cursor.assert_not_called()
     connection.execute.side_effect = [denied]
@@ -63,9 +63,11 @@ def test_search_only_opens_message_stream_for_an_enabled_explicit_scope(
         eligible,
         derived,
         derived,
+        derived,
         eligible,
         selected,
         visible,
+        derived,
         derived,
         derived,
         selected,

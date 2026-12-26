@@ -6,11 +6,11 @@ Transitions not listed here are rejected in code. Every transition writes an eve
 
 ```mermaid
 stateDiagram-v2
-  [*] --> open: extracted, confidence >= 0.4
+  [*] --> open: extracted, confidence >= 0.4, or a voice note (system)
   open --> snoozed: snooze (user)
   snoozed --> open: wake time reached (system)
   snoozed --> open: unsnooze (user)
-  open --> done: done (user) or auto-resolve (pipeline)
+  open --> done: done (user), auto-resolve (pipeline) or aged out (system)
   snoozed --> done: done (user) or auto-resolve (pipeline)
   open --> dismissed: not-a-task or wrong (user)
   snoozed --> dismissed: not-a-task or wrong (user)
@@ -19,11 +19,27 @@ stateDiagram-v2
 ```
 
 - `resolution` on `done`: `user`, `auto`, `withdrawn`, `aged_out` (an `fyi` after 7 days).
-- `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections.
+  The pipeline no longer closes an item as `withdrawn`. Rows closed that way earlier keep it.
+- `dismiss_reason`: `not_a_task`, `wrong`. Both feed corrections, as does `done` by the user. A correction
+  counts only while the item shows that decision, so `undo` and `reopen` take it out of later prompts.
 - The pipeline never dismisses, never reopens a `done` or `dismissed` item, and never snoozes.
+  It never closes an item on evidence sent before the owner last reopened it or kept it open. That
+  holds for every message it cites, so adding a new one does not renew an old reply.
+- A withdrawal ("never mind, I sorted it") never closes an item, whoever wrote it. It only sets
+  `maybe_done`, and the owner decides.
+- Pipeline events that keep the status: `merge_sources`, `refresh` (an edited source replaced the
+  text), `maybe_done` and `maybe_withdrawn` (both set the `maybe_done` flag).
+- Your 👍 or ✅ on a message that an `ask` cites also sets the flag, as a `maybe_done` event by `system`.
+  It never changes the status, and removing the reaction does not clear the flag.
+- The owner confirms the flag with `done`, or clears it with `still_open`, a user event that keeps
+  the status of an open or snoozed item. The same evidence does not set it again.
 - `maybe_done` and `source_redacted` are flags, not states. A redacted open item stays open with "source deleted" in place of its summary.
+- The worker ages out an open `fyi` 7 days after it was created or last changed, so an undone or
+  woken one gets another 7 days. It leaves a snoozed `fyi` alone until it wakes.
+- The worker skips an item or candidate that another transaction has locked and looks again on
+  its next run, so an owner action in progress always wins.
 - Auto-closed items stay in "Recently closed" for 7 days with one-click undo.
-- Purge removes the item and its events.
+- Purge removes the item with its events and corrections.
 
 ## Knowledge candidate
 
@@ -50,13 +66,20 @@ stateDiagram-v2
   was erased no longer blocks approval of matching text. Approval checks the candidate
   revision the owner saw and the exact revisions of its linked messages. The transaction holds
   the conversation row through this check and the write. Ingest mutations take the same row
-  exclusively, including remote erasures and edits. Future retention and purge writers must use
-  the same ordering before changing the source rows.
-- A pending candidate older than 30 days cannot be approved or edited. Candidates created before
+  exclusively, including remote erasures, edits, retention and purges.
+- A pending candidate older than 30 days cannot be approved or edited. The 30 days are 720 hours, so
+  every check and view uses the same cutoff in any database time zone. Candidates created before
   source versions were recorded need fresh extraction before approval.
 - `retracted` erases subject and body, redacts the note and queues a `retract` per sink.
-- Retention ageing out a body does **not** retract: the sender did not ask for that.
-- `rejected` text is kept 30 days so it is not proposed again.
+- The vault service rechecks consent and sources before each `upsert` and holds it as pending while
+  either check fails. A `retract` always runs and wins over an `upsert` of the same note.
+  A restore queues a `sweep`, which belongs to no note: it removes the files of notes the restored database does not know.
+- Retention ageing out a body does **not** retract: the sender did not ask for that. The candidate can
+  still be decided, a rejection still blocks matching text, and the note stays. If the sender deletes
+  the message later, the candidate and note are retracted as usual.
+- `rejected` text is kept 30 days so it is not proposed again. The writer that commits leased
+  extraction work also refuses other wording of the same kind from the same unchanged messages, with
+  no time limit, because that check needs only message revisions.
 - Manual notes (`note <text>`, web) skip the candidate machine.
 
 ### Knowledge dispatch and consent

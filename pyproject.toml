@@ -14,16 +14,21 @@ dependencies = [
     "httpx2>=2.18.1",
     "jinja2>=3.1.6",
     "psycopg[binary]>=3.3.10",
+    "pyrage>=1.4.0",
     "uvicorn>=0.57.0",
 ]
 
 [dependency-groups]
 dev = [
     "bandit>=1.9.4",
+    "markdown-it-py>=4.3.0",
     "mypy>=2.4.1",
+    "pyrage-stubs>=1.4.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+    "pyyaml>=6.0.5",
     "ruff>=0.17.7",
+    "types-pyyaml>=6.0.12.20261220",
 ]
 
 [tool.uv]

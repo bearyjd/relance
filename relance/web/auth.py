@@ -7,6 +7,7 @@ import hmac
 import os
 import secrets
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import psycopg
@@ -14,7 +15,15 @@ from argon2 import PasswordHasher, Type, extract_parameters
 from argon2.exceptions import InvalidHashError, VerificationError
 from psycopg.rows import DictRow, dict_row
 
+from relance.db import audit
+from relance.db.limits import LIMITS
+from relance.db.rate import admit, utc_now
+
 LIFETIME = 12 * 60 * 60
+# The longest a browser keeps a cookie. Each successful login renews it.
+DEVICE_LIFETIME = 400 * 24 * 60 * 60
+LOGIN_FAILURES = 5
+LOGIN_WINDOW = timedelta(seconds=60)
 
 
 class InactiveSession(RuntimeError):
@@ -22,7 +31,13 @@ class InactiveSession(RuntimeError):
 
 
 class Sessions:
-    def __init__(self, database_url: str, password_hash: str) -> None:
+    def __init__(
+        self,
+        database_url: str,
+        password_hash: str,
+        *,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
         try:
             if extract_parameters(password_hash).type != Type.ID:
                 raise InvalidHashError
@@ -31,6 +46,43 @@ class Sessions:
         self._database_url = database_url
         self._password_hash = password_hash
         self._hasher = PasswordHasher()
+        self._clock = clock
+
+    def device_token(self) -> str:
+        """Marks a browser that has signed in before. It grants nothing but its own limit."""
+        return self._digest(b"device", "")
+
+    def take_attempt(self, *, known_device: bool) -> bool:
+        """Count one password attempt before it is checked, or refuse it.
+
+        Committed first, so a restart or a crash during the check cannot win the attempt back.
+        Browsers that never signed in share a separate limit, so a stranger who keeps theirs
+        full does not shut out the owner's browser.
+        """
+        bucket = "known" if known_device else "unknown"
+        with psycopg.connect(self._database_url, **LIMITS) as connection:
+            row = connection.execute(
+                "SELECT attempts FROM core.login_attempts WHERE bucket = %s FOR UPDATE",
+                (bucket,),
+            ).fetchone()
+            if row is None:
+                return False
+            # Read after the lock, so a wait cannot date this attempt before the ones ahead.
+            attempts, allowed = admit(
+                row[0], self._clock(), limit=LOGIN_FAILURES, window=LOGIN_WINDOW
+            )
+            connection.execute(
+                "UPDATE core.login_attempts SET attempts = %s WHERE bucket = %s",
+                (attempts, bucket),
+            )
+        return allowed
+
+    def clear_attempts(self, *, known_device: bool) -> None:
+        with psycopg.connect(self._database_url, **LIMITS) as connection:
+            connection.execute(
+                "UPDATE core.login_attempts SET attempts = '{}' WHERE bucket = %s",
+                ("known" if known_device else "unknown",),
+            )
 
     def password_matches(self, password: str) -> bool:
         try:
@@ -48,7 +100,12 @@ class Sessions:
     def csrf(self, token: str) -> str:
         return self._digest(b"csrf", token)
 
-    def create(self) -> str:
+    def record_failure(self, *, known_device: bool) -> None:
+        with psycopg.connect(self._database_url, **LIMITS) as connection:
+            audit.append(connection, "login.failed", known_browser=known_device)
+
+    def create(self, *, known_device: bool = False) -> str:
+        """Start a session for a checked password. It never exists without its audit entry."""
         token = secrets.token_urlsafe(32)
         with psycopg.connect(self._database_url, connect_timeout=3) as connection:
             connection.execute(
@@ -56,6 +113,7 @@ class Sessions:
                 "VALUES (%s, now() + %s * interval '1 second')",
                 (self._digest(b"session", token), LIFETIME),
             )
+            audit.append(connection, "login.succeeded", known_browser=known_device)
         return token
 
     def active(self, token: str) -> bool:
@@ -78,6 +136,7 @@ class Sessions:
                 connection.execute(
                     "SELECT token_sha256, expires_at, revoked_at FROM core.web_sessions LIMIT 0"
                 )
+                connection.execute("SELECT bucket, attempts FROM core.login_attempts LIMIT 0")
         except psycopg.Error:
             return False
         return True

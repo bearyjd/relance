@@ -12,6 +12,8 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
+from relance.db.limits import LIMITS
+
 Status = Literal["open", "snoozed", "done", "dismissed"]
 Actor = Literal["user", "pipeline", "system"]
 Resolution = Literal["user", "auto", "withdrawn", "aged_out"]
@@ -70,11 +72,29 @@ RULES = {
     Action.DONE: Rule(ACTIVE, "done", "user", resolution="user"),
     Action.AUTO_DONE: Rule(ACTIVE, "done", "pipeline", resolution="auto"),
     Action.WITHDRAWN: Rule(ACTIVE, "done", "pipeline", resolution="withdrawn"),
-    Action.AGED_OUT: Rule(ACTIVE, "done", "system", resolution="aged_out"),
+    Action.AGED_OUT: Rule(OPEN, "done", "system", resolution="aged_out"),
     Action.NOT_A_TASK: Rule(ACTIVE, "dismissed", "user", dismiss_reason="not_a_task"),
     Action.WRONG: Rule(ACTIVE, "dismissed", "user", dismiss_reason="wrong"),
     Action.REOPEN: Rule(frozenset({"done"}), "open", "user"),
     Action.UNDO: Rule(frozenset({"done", "dismissed"}), "open", "user"),
+}
+
+FYI_LIFETIME = timedelta(days=7)
+# Owner snoozes win over ageing, and an item that was reopened, woken or otherwise changed gets
+# another full period. Rows held by an owner action are skipped and picked up on a later run.
+DUE = {
+    Action.WAKE: """
+        SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, closed_at
+          FROM crm.items
+         WHERE status = 'snoozed' AND snoozed_until <= %s
+         ORDER BY snoozed_until, id LIMIT %s FOR UPDATE SKIP LOCKED
+    """,
+    Action.AGED_OUT: """
+        SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, closed_at
+          FROM crm.items
+         WHERE status = 'open' AND kind = 'fyi' AND GREATEST(created_at, updated_at) <= %s
+         ORDER BY updated_at, id LIMIT %s FOR UPDATE SKIP LOCKED
+    """,
 }
 
 
@@ -99,8 +119,9 @@ def plan_transition(
         raise InvalidTransition("Only snoozing takes an end time")
     if action == Action.WAKE and (state.snoozed_until is None or now < state.snoozed_until):
         raise InvalidTransition("The snooze window has not elapsed")
+    # In UTC, because Python adds days to the wall clock of the zone the database session uses.
     if action == Action.AGED_OUT and (
-        state.kind != "fyi" or now < state.created_at + timedelta(days=7)
+        state.kind != "fyi" or now < state.created_at.astimezone(UTC) + FYI_LIFETIME
     ):
         raise InvalidTransition("Only an FYI at least seven days old can age out")
     return ItemState(
@@ -138,6 +159,81 @@ def source_revisions(connection: psycopg.Connection[DictRow], ids: list[UUID]) -
     }
 
 
+def record_transition(
+    connection: psycopg.Connection[DictRow],
+    item: UUID,
+    state: ItemState,
+    action: Action,
+    *,
+    until: datetime | None = None,
+    now: datetime | None = None,
+) -> ItemState:
+    """Write a permitted transition and its event while the caller holds the item row lock."""
+    # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
+    now = now or datetime.now(UTC)
+    updated = plan_transition(state, action, now, until=until)
+    connection.execute(
+        "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
+        "dismiss_reason = %s, closed_at = %s, "
+        "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
+        (
+            updated.status,
+            updated.snoozed_until,
+            updated.resolution,
+            updated.dismiss_reason,
+            updated.closed_at,
+            now,
+            item,
+        ),
+    )
+    connection.execute(
+        "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (item, rule_for(action).actor, action.value, state.status, updated.status, now),
+    )
+    return updated
+
+
+def _lock_reviewed(
+    connection: psycopg.Connection[DictRow],
+    conversation: UUID,
+    ref: int,
+    *,
+    enabled_only: bool,
+    expected_updated_at: datetime | None,
+    expected_sources: str | None,
+) -> DictRow:
+    """Lock an item for an owner decision, or refuse if it changed since the owner saw it."""
+    if expected_sources is not None:
+        isolation = connection.execute("SHOW transaction_isolation").fetchone()
+        if isolation is None or isolation["transaction_isolation"] != "read committed":
+            raise InvalidTransition("Item review requires read committed isolation")
+    if enabled_only:
+        enabled = connection.execute(
+            "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
+            (conversation,),
+        ).fetchone()
+        if enabled is None:
+            raise ItemNotFound("No item matches this conversation and reference")
+    row = connection.execute(
+        "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
+        "closed_at, updated_at, maybe_done FROM crm.items "
+        "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
+        (conversation, ref),
+    ).fetchone()
+    if row is None:
+        raise ItemNotFound("No item matches this conversation and reference")
+    revision = row.pop("updated_at")
+    if expected_updated_at is not None and revision != expected_updated_at:
+        raise InvalidTransition("The item changed since its review")
+    if (
+        expected_sources is not None
+        and source_revisions(connection, [row["id"]]).get(row["id"]) != expected_sources
+    ):
+        raise InvalidTransition("The item sources changed since its review")
+    return row
+
+
 class ItemStore:
     def __init__(self, url: str) -> None:
         self._url = url
@@ -159,63 +255,64 @@ class ItemStore:
         context = (
             nullcontext(transaction)
             if transaction is not None
-            else psycopg.connect(
-                self._url,
-                row_factory=dict_row,
-                connect_timeout=3,
-                options="-c statement_timeout=5000",
-            )
+            else psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         )
         with context as connection:
-            if expected_sources is not None:
-                isolation = connection.execute("SHOW transaction_isolation").fetchone()
-                if isolation is None or isolation["transaction_isolation"] != "read committed":
-                    raise InvalidTransition("Item review requires read committed isolation")
-            if transaction is not None:
-                enabled = connection.execute(
-                    "SELECT 1 FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
-                    (conversation,),
-                ).fetchone()
-                if enabled is None:
-                    raise ItemNotFound("No item matches this conversation and reference")
-            row = connection.execute(
-                "SELECT id, status, kind, created_at, snoozed_until, resolution, dismiss_reason, "
-                "closed_at, updated_at FROM crm.items "
-                "WHERE conversation_id = %s AND ref = %s FOR UPDATE",
-                (conversation, ref),
-            ).fetchone()
-            if row is None:
-                raise ItemNotFound("No item matches this conversation and reference")
+            row = _lock_reviewed(
+                connection,
+                conversation,
+                ref,
+                enabled_only=transaction is not None,
+                expected_updated_at=expected_updated_at,
+                expected_sources=expected_sources,
+            )
             item = row.pop("id")
-            revision = row.pop("updated_at")
-            if expected_updated_at is not None and revision != expected_updated_at:
-                raise InvalidTransition("The item changed since its review")
-            if (
-                expected_sources is not None
-                and source_revisions(connection, [item]).get(item) != expected_sources
-            ):
-                raise InvalidTransition("The item sources changed since its review")
-            state = ItemState(**row)
-            # Take the clock after acquiring the lock so a delayed action cannot backdate the event.
-            now = datetime.now(UTC)
-            updated = plan_transition(state, action, now, until=until)
-            connection.execute(
-                "UPDATE crm.items SET status = %s, snoozed_until = %s, resolution = %s, "
-                "dismiss_reason = %s, closed_at = %s, "
-                "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
-                (
-                    updated.status,
-                    updated.snoozed_until,
-                    updated.resolution,
-                    updated.dismiss_reason,
-                    updated.closed_at,
-                    now,
-                    item,
-                ),
-            )
-            connection.execute(
-                "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
-                (item, rule.actor, action.value, state.status, updated.status, now),
-            )
-            return updated
+            del row["maybe_done"]
+            return record_transition(connection, item, ItemState(**row), action, until=until)
+
+    def keep_open(
+        self,
+        conversation: UUID,
+        ref: int,
+        *,
+        transaction: psycopg.Connection[DictRow],
+        expected_updated_at: datetime,
+        expected_sources: str,
+    ) -> None:
+        """Clear "maybe done" because the owner says the item still stands. Its state stays."""
+        row = _lock_reviewed(
+            transaction,
+            conversation,
+            ref,
+            enabled_only=True,
+            expected_updated_at=expected_updated_at,
+            expected_sources=expected_sources,
+        )
+        if not row["maybe_done"] or row["status"] not in ACTIVE:
+            raise InvalidTransition("Only an active item marked maybe done can be kept open")
+        now = datetime.now(UTC)
+        transaction.execute(
+            "UPDATE crm.items SET maybe_done = false, "
+            "updated_at = GREATEST(%s, updated_at + interval '1 microsecond') WHERE id = %s",
+            (now, row["id"]),
+        )
+        transaction.execute(
+            "INSERT INTO crm.item_events (item_id, actor, event, from_status, to_status, at) "
+            "VALUES (%s, 'user', 'still_open', %s, %s, %s)",
+            (row["id"], row["status"], row["status"], now),
+        )
+
+    def apply_due(self, action: Action, *, now: datetime, limit: int = 100) -> int:
+        """Apply one time-based system transition to a batch of items that have reached it."""
+        if action not in DUE:
+            raise InvalidTransition("Only waking and ageing out run on a schedule")
+        if now.utcoffset() is None or type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("Scheduled transitions need an aware time and a bounded batch")
+        cutoff = now.astimezone(UTC) - FYI_LIFETIME if action == Action.AGED_OUT else now
+        with psycopg.connect(self._url, row_factory=dict_row, **LIMITS) as connection:
+            rows = connection.execute(DUE[action], (cutoff, limit)).fetchall()
+            for row in rows:
+                item = row.pop("id")
+                state = ItemState(**row)
+                record_transition(connection, item, state, action, now=now)
+            return len(rows)

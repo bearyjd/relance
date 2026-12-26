@@ -2,12 +2,15 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
+
+from relance.db.limits import LIMITS
 
 Status = Literal["pending", "approved", "rejected", "expired", "retracted"]
 MAX_SUBJECT = 200
@@ -89,12 +92,7 @@ class CandidateStore:
         context = (
             nullcontext(transaction)
             if transaction is not None
-            else psycopg.connect(
-                self._url,
-                row_factory=dict_row,
-                connect_timeout=3,
-                options="-c statement_timeout=5000",
-            )
+            else psycopg.connect(self._url, row_factory=dict_row, **LIMITS)
         )
         content = text.normalized() if text is not None else None
         with context as connection, connection.transaction():
@@ -118,37 +116,40 @@ class CandidateStore:
             raise InvalidDecision(row["refusal"], code=row["code"])
         return Decision(row["status"], row["note_id"])
 
-    def expire(self, *, limit: int = 100) -> int:
+    def expire(self, *, limit: int = 100, now: datetime | None = None) -> int:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("Invalid candidate expiry batch size")
-        with psycopg.connect(
-            self._url, connect_timeout=3, options="-c statement_timeout=5000"
-        ) as txn:
+        if now is not None and now.utcoffset() is None:
+            raise ValueError("Candidate expiry needs an aware time")
+        with psycopg.connect(self._url, **LIMITS) as txn:
             return txn.execute(
                 """
                 WITH due AS (
                     SELECT id, status FROM knowledge.candidates
                      WHERE NOT source_redacted AND (
-                          (status = 'pending' AND updated_at <= now() - interval '30 days')
-                       OR (status = 'rejected' AND decided_at <= now() - interval '30 days'
+                          (status = 'pending' AND updated_at
+                             <= COALESCE(%(now)s::timestamptz, now()) - interval '720 hours')
+                       OR (status = 'rejected' AND decided_at
+                             <= COALESCE(%(now)s::timestamptz, now()) - interval '720 hours'
                           AND (subject <> '' OR body <> '' OR original_subject IS NOT NULL
                                OR original_body IS NOT NULL))
                      )
-                     ORDER BY updated_at, id LIMIT %s FOR UPDATE SKIP LOCKED
+                     ORDER BY updated_at, id LIMIT %(limit)s FOR UPDATE SKIP LOCKED
                 ), expired AS (
                     UPDATE knowledge.candidates candidate
                        SET status = CASE WHEN due.status = 'pending'
                                          THEN 'expired' ELSE 'rejected' END,
                            subject = '', body = '', original_subject = NULL, original_body = NULL,
-                           updated_at = now(), revision = revision + 1
+                           updated_at = COALESCE(%(now)s::timestamptz, now()),
+                           revision = revision + 1
                       FROM due WHERE candidate.id = due.id
                     RETURNING candidate.id, due.status AS previous, candidate.status
                 )
                 INSERT INTO knowledge.candidate_events
-                    (candidate_id, actor, event, from_status, to_status)
+                    (candidate_id, actor, event, from_status, to_status, at)
                 SELECT id, 'system',
                        CASE WHEN previous = 'pending' THEN 'expire' ELSE 'retention_trimmed' END,
-                       previous, status FROM expired
+                       previous, status, COALESCE(%(now)s::timestamptz, now()) FROM expired
                 """,
-                (limit,),
+                {"limit": limit, "now": now},
             ).rowcount

@@ -7,6 +7,8 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow
 
+from relance.db import audit
+
 Connection = psycopg.Connection[DictRow]
 
 
@@ -67,7 +69,7 @@ class Contacts:
         connection.execute("SELECT ingest.web_lock_contacts(%s)", ([contact],))
         scope = connection.execute(
             """
-            SELECT conversation.id, conversation.title
+            SELECT conversation.id, conversation.title, conversation.channel
               FROM ingest.conversations conversation
              WHERE conversation.enabled AND EXISTS (
                 SELECT 1 FROM ingest.identities identity
@@ -91,7 +93,7 @@ class Contacts:
             raise ContactUnavailable
         notes = connection.execute(
             """
-            SELECT subject, body FROM knowledge.notes
+            SELECT subject, body, conversation_id FROM knowledge.notes
              WHERE contact_id = %s AND origin IN ('web', 'command') AND NOT source_redacted
                AND (conversation_id IS NULL OR conversation_id = ANY(%s))
              ORDER BY created_at DESC, id LIMIT 50
@@ -100,7 +102,7 @@ class Contacts:
         ).fetchall()
         items = connection.execute(
             """
-            SELECT item.ref, item.kind, item.summary, item.status, conversation.title,
+            SELECT item.ref, item.kind, item.channel, item.summary, item.status, conversation.title,
                    conversation.id AS conversation_id
               FROM crm.items item
               JOIN ingest.identities identity ON identity.id = item.identity_id
@@ -118,6 +120,9 @@ class Contacts:
             """,
             (contact, [row["id"] for row in scope]),
         ).fetchall()
+        channels = {row["id"]: row["channel"] for row in scope}
+        for note in notes:
+            note["channel"] = channels.get(note.pop("conversation_id", None))
         return draw(ContactPage(person, sorted(scope, key=lambda row: row["title"]), notes, items))
 
     def contact_for_item(self, connection: Connection, ref: int) -> UUID:
@@ -160,6 +165,7 @@ class Contacts:
         ).fetchone()
         if updated is None or not updated["updated"]:
             raise ContactUnavailable
+        audit.append(connection, "contact.vip_set", contact, vip=vip)
 
     def note(
         self, connection: Connection, contact: UUID, scope: UUID, subject: str, body: str

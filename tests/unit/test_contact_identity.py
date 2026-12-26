@@ -53,7 +53,10 @@ def test_merge_moves_existing_ids_and_records_them_for_undo() -> None:
     cursor.fetchall.side_effect = [[{"id": source}, {"id": target}], [{"id": identity}]]
     cursor.fetchone.return_value = {"id": 15}
     assert book.merge(source, target) == 15
-    assert connection.execute.call_args.args[1] == (source, target, [identity])
+    recorded, audited = connection.execute.call_args_list[-2:]
+    assert recorded.args[1] == (source, target, [identity])
+    action, subject, detail = audited.args[1]
+    assert (action, subject, detail.obj) == ("contact.merged", target, {"merge": 15})
 
     cursor.fetchall.side_effect = [[{"id": source}, {"id": target}], [{"id": identity}]]
     cursor.fetchone.side_effect = [
@@ -65,7 +68,10 @@ def test_merge_moves_existing_ids_and_records_them_for_undo() -> None:
         None,
     ]
     book.undo(15)
-    assert connection.execute.call_args.args[1] == (15,)
+    recorded, audited = connection.execute.call_args_list[-2:]
+    assert recorded.args[1] == (15,)
+    action, subject, detail = audited.args[1]
+    assert (action, subject, detail.obj) == ("contact.merge_undone", target, {"merge": 15})
 
 
 def test_undo_refuses_incomplete_reversal() -> None:

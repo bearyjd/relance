@@ -89,7 +89,10 @@ async def remove_worker(
             if result.exit_code != 0 or absence.exit_code != 1:
                 raise runner.RunnerError("Worker removal could not be confirmed")
     except (OSError, runner.RunnerError, TimeoutError):
-        LOG.warning("Could not confirm isolated worker removal")
+        LOG.warning(
+            "Could not confirm isolated worker removal",
+            extra={"event": "worker_removal_unconfirmed"},
+        )
 
 
 class PodmanTransport:

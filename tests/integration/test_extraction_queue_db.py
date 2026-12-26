@@ -191,15 +191,22 @@ def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: 
     owner = UUID("00000000-0000-4000-8000-000000000001")
     ingest = IngestStore(empty_database, FieldProtector(secrets.token_bytes(32)), owner)
     sender = str(uuid4())
-    conversation = ingest.enable(sender, "direct", "Synthetic existing conversation")
-    sent = 1760000000000
-    removed = ingest.ingest(
-        {"sourceUuid": sender, "dataMessage": {"timestamp": sent, "message": "Old fixture"}}
-    )
-    surviving = ingest.ingest(
-        {"sourceUuid": sender, "dataMessage": {"timestamp": sent + 1, "message": "Current fixture"}}
-    )
-    assert removed is not None and surviving is not None
+    # Written as that schema stored them: the current writers need a newer one.
+    conversation, removed, surviving = uuid4(), uuid4(), uuid4()
+    with psycopg.connect(empty_database, row_factory=dict_row) as connection:
+        connection.execute(
+            "INSERT INTO ingest.conversations (id, channel, external_id, type, title, enabled, "
+            "enabled_at) VALUES (%s, 'signal', %s, 'direct', 'Synthetic', true, now())",
+            (conversation, sender),
+        )
+        for stamp, message in enumerate((removed, surviving), start=1760000000000):
+            connection.execute(
+                "INSERT INTO ingest.messages (id, conversation_id, channel, from_me, author_key, "
+                "sent_ts_ms, sent_at, kind, body_enc, writer_revision) "
+                "VALUES (%s, %s, 'signal', true, 'me', %s, %s, 'text', 'fixture', 4)",
+                (message, conversation, stamp, NOW),
+            )
+            append_event(connection, "message.created", conversation, message)
     item = uuid4()
     with psycopg.connect(empty_database) as connection:
         connection.execute(
@@ -208,15 +215,13 @@ def test_first_collection_replays_a_populated_upgrade_from_0005(empty_database: 
             (item, conversation),
         )
         connection.execute("INSERT INTO crm.item_sources VALUES (%s, %s)", (item, removed))
-    ingest.ingest(
-        {
-            "sourceUuid": sender,
-            "dataMessage": {
-                "timestamp": sent + 2,
-                "remoteDelete": {"targetTimestamp": sent, "timestamp": sent + 2},
-            },
-        }
-    )
+    with psycopg.connect(empty_database, row_factory=dict_row) as connection:
+        connection.execute(
+            "UPDATE ingest.messages SET body_enc = NULL, erased_at = now(), "
+            "erased_reason = 'remote' WHERE id = %s",
+            (removed,),
+        )
+        append_event(connection, "message.erased", conversation, removed)
     migrate(empty_database)
     queue = ExtractionQueue(empty_database)
     rows = ingest.events(0, 100)

@@ -72,6 +72,13 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
         finally:
             await reader.aclose()
 
+    def show(status: str, reason: str | None = None) -> None:
+        with psycopg.connect(url) as connection:
+            connection.execute(
+                "UPDATE crm.items SET status = %s, dismiss_reason = %s WHERE id = %s",
+                (status, reason, item),
+            )
+
     def bind_fixture_classification(connection: psycopg.Connection[DictRow]) -> None:
         connection.execute(
             "DELETE FROM crm.item_classification_sources WHERE item_id = %s", (item,)
@@ -122,7 +129,10 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
                 == "question"
             )
             assert b"Synthetic answer" not in blobs["right_enc"]
-        assert corrections.load(conversation) == [
+        # The example holds only while the item shows that decision.
+        assert corrections.load(conversation) == []
+        show("dismissed", "wrong")
+        assert [row.example for row in corrections.load(conversation)] == [
             CorrectionExample(
                 action="wrong",
                 excerpt=original,
@@ -130,6 +140,7 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
                 corrected="Synthetic answer",
             )
         ]
+        show("open")
         sessions = Sessions(url, PasswordHasher().hash(secrets.token_urlsafe(20)))
         session = sessions.create()
         digest = sessions._digest(b"session", session)
@@ -168,6 +179,8 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
             )
             assert not corrections.record(oversize, conversation, ref, "wrong", "Long excerpt")
             oversize.rollback()
+        show("dismissed", "wrong")
+        assert len(corrections.load(conversation)) == 1
         assert corrections.load(elsewhere) == []
         assert ingest.disable(conversation)
         assert corrections.load(conversation) == []
@@ -202,6 +215,7 @@ def test_corrections_are_encrypted_and_hidden_after_disable_or_remote_erasure(
             assert corrections.record(
                 rebuilt, conversation, ref, "wrong", "Current synthetic feedback"
             )
+        assert len(corrections.load(conversation)) == 1
         ingest.ingest(
             {
                 "sourceUuid": sender,

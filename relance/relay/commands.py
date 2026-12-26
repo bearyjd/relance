@@ -38,6 +38,15 @@ class Verb(StrEnum):
     DRAFT = "draft"
 
 
+class Quoted(StrEnum):
+    """What a command quotes. Only a typed one may be taken as the state when it was written."""
+
+    NOTHING = "nothing"
+    RELAY = "relay"
+    # Not a message the relay knows it sent. It may still be one that was never confirmed.
+    UNKNOWN = "unknown"
+
+
 BARE = frozenset({Verb.OPEN, Verb.DIGEST})
 NUMBERED = frozenset({Verb.DONE, Verb.WHY, Verb.APPROVE, Verb.REJECT, Verb.DRAFT})
 TEXTUAL = frozenset({Verb.WHO, Verb.NOTE, Verb.FIND, Verb.IGNORE})
@@ -61,6 +70,9 @@ class Command:
     until: datetime | None = None
     # who, note, find and ignore only.
     text: str | None = field(default=None, repr=False)
+    # When the owner wrote it and what it quotes, set by the relay once it accepts the command.
+    written: datetime | None = field(default=None, compare=False)
+    quoted: Quoted = field(default=Quoted.NOTHING, compare=False)
 
 
 def _day(word: str, today: date) -> tuple[date, time] | None:
