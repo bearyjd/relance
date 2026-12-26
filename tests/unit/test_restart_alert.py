@@ -284,6 +284,62 @@ def test_a_link_that_fails_after_a_silence_alert_is_told_once(
     assert [request.content for request in requests] == [NOTICE, ALERT.encode(), NOTICE]
 
 
+@pytest.mark.parametrize(
+    "answer,lost",
+    [
+        ("refused", False),
+        # signal-cli may have started to hand messages over, so these still count.
+        ("message, then refused", True),
+        ("closed", True),
+        ("invalid", True),
+    ],
+)
+def test_only_a_plain_refusal_to_receive_loses_nothing(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str, lost: bool
+) -> None:
+    requests = fake_ntfy(monkeypatch)
+    tries: list[str] = []
+
+    async def signal_cli(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        def write(**fields: object) -> None:
+            writer.write(json.dumps({"jsonrpc": "2.0", **fields}).encode() + b"\n")
+
+        while line := await reader.readline():
+            request = json.loads(line)
+            if request["method"] == "listAccounts":
+                write(id=request["id"], result=[{"aci": str(OWNER), "number": None}])
+                continue
+            tries.append(request["method"])
+            if answer == "message, then refused":
+                write(method="receive", params={"subscription": 0, "result": {}})
+            if answer == "invalid":
+                write(id=request["id"], result="Example")
+            elif answer != "closed":
+                write(id=request["id"], error={"code": -1, "message": "Example"})
+            else:
+                break
+        writer.close()
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        app = create_app(
+            SignalAdapter(path, OWNER), TOKENS, LinkHealth(60, TOPIC), restart_topic=TOPIC
+        )
+        server = await asyncio.start_unix_server(signal_cli, path)
+        async with server, app.router.lifespan_context(app):
+            await clock.advance(HOUR)
+            for _ in range(3):
+                async with reading(app, message=False):
+                    pass
+                await clock.advance(HOUR)
+
+    play(run())
+    assert tries == ["subscribeReceive"] * 3
+    # The link alert goes out once either way. Later tries add a notice only for a possible loss.
+    later = [NOTICE, NOTICE] if lost else []
+    assert [request.content for request in requests] == [NOTICE, ALERT.encode(), *later]
+
+
 def test_a_reader_leaving_during_the_link_alert_is_told_later(
     clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
