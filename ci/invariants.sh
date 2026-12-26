@@ -5,6 +5,7 @@
 set -euo pipefail
 shopt -s globstar nullglob
 export PYTEST_ADDOPTS= PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+unset PYTEST_PLUGINS PYTHONPATH PYTHONSTARTUP
 files=(tests/invariants/**/test_*.py)
 (( ${#files[@]} )) || { echo "no invariant tests found" >&2; exit 1; }
 for file in "${files[@]}"; do
