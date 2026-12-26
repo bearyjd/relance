@@ -35,7 +35,7 @@ Assume the model will be fooled, and make sure that being fooled is not enough t
 | **Deleting means deleting** | Delete-for-everyone and purge also reach summaries, notes and files. A test plants marker text, purges, and searches every table |
 
 These rules are tests in [`tests/invariants/`](tests/invariants/), and a pull request that edits an existing one fails its
-checks. [Two known gaps](docs/STATUS.md#known-defects-on-main) in those checks are still open.
+checks.
 
 ## Try it on fictional people
 

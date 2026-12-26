@@ -56,7 +56,7 @@ searches every column of every table and the notes folder. There are limits: see
 
 These rules live in `tests/invariants/`. A pull request may add to them, but one that changes an existing one fails its
 checks and needs the owner. This matters because most of the code was written by AI agents: they are held to the same
-gate. [Two gaps in that gate](STATUS.md#known-defects-on-main) are known and still open.
+gate.
 
 ## What it costs
 
