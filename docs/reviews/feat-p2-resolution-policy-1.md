@@ -1,0 +1,5 @@
+1. **High** `relance/crm/resolution.py:62` — The author check covers only the new sources. A proposal can cite an older message from the wrong party as its substantive evidence and an unrelated new message from the authorized party. At confidence 0.8 or above, the policy can close an unresolved obligation. Require every cited resolution source to come from the authorized actor, and separately require at least one of those sources to be new. Add a regression test for mixed-author evidence spanning old and new messages.
+
+2. **Medium** `relance/crm/dedupe.py:52` — A `same_as_ref` pointing to a closed or redacted item suppresses a proposal even when it has entirely fresh sources or overlaps a valid open item. A stale reference can silently drop a new obligation. Validate `same_as_ref` against the open, unredacted items supplied in the extraction window. Apply source-based suppression independently so dismissed items stay dismissed when their sources are replayed.
+
+VERDICT: block

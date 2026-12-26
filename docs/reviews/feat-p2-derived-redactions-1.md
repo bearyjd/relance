@@ -1,0 +1,11 @@
+**High — Candidate-linked notes can be redacted across conversations.** The note update scopes the candidate to the event’s conversation but never checks the note’s own `conversation_id`. The supplied schema permits a note to reference a candidate in a different conversation. An authentic erasure can therefore overwrite another conversation’s note. Scope the update to the note’s conversation and enforce consistent ownership for candidate-linked notes. Define how legacy notes with a null conversation inherit ownership before migrating them. The isolation test gives each note a candidate in its own conversation, so it misses this case.
+
+**Correction fallback has a related scoping gap.** The delete scopes the correction row, but its item-source fallback can match an item from another conversation through `correction.item_id`. Join through `crm.items` and require the item to share the correction’s conversation. The correction’s explicit source-ID array already uses the correction’s conversation scope.
+
+The psycopg connection context puts item and candidate updates, audit inserts, note redaction, and correction deletion in one transaction. Reapplying an event to the same rows leaves the redacted state intact and avoids duplicate audit events. This guarantee covers rows visible to the consumer. Any future derivative writer needs to coordinate with erasure so it cannot commit source-derived text after the consumer has passed.
+
+Revision `0005` adds an ID-only candidate audit table with a cascading foreign key and an index on the candidate ID. The supplied schema ends partway through the notes definition, so the migration chain and every referenced column could only be reviewed partially.
+
+`SourceEvent` carries identifiers but provides no provenance. `apply` validates the event type and identifier presence, so the caller must supply events from the trusted ingest store. The diff adds no runtime subscription or outbound transport. The integration test shows the disabled-conversation remote-erasure path through ingest, while quote-erasure provenance and behavior remain unverified in the supplied material. This was a static review of the provided diff for `73e3af5d1db8a4d145b66d50e1458ebb674de6f8`.
+
+VERDICT: block

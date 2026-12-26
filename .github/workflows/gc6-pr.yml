@@ -1,8 +1,0 @@
-name: gc6-pr
-on:
-  pull_request:
-jobs:
-  j:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo hi

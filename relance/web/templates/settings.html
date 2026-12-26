@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+{% block content %}
+<p><a href="/audit">Activity log</a></p>
+{% if running %}
+<h2>Purges in progress</h2>
+<ul class="rows">
+{% for purge in running %}
+  <li><div>{{ purge.kind | capitalize }}<small>Requested {{ purge.requested_at }}. {{ "Waiting for the vault to remove its files." if purge.cleared else "The last step failed and will be tried again." if purge.failing else "Removing data." }}</small></div></li>
+{% endfor %}
+</ul>
+<p>A purge leaves this list when nothing remains. If the labelling page is on, the labelled set follows within a minute.</p>
+{% endif %}
+<h2>Enabled conversations</h2>
+{% if configured %}
+<ul class="rows">
+{% for row in configured %}
+  <li>
+    <div>{{ row.channel | channel_tag }}{{ row.title }}<small>{{ 'Knowledge on' if row.knowledge_enabled else 'Knowledge off' }}</small>
+      {% if row.channel == 'whatsapp' and row.external_id.startswith('!') %}<small>Bridged room, untested against the live service{% if not bridge_enabled %}. The bridge adapter is off{% endif %}</small>{% endif %}</div>
+    <div class="enable">
+      {% if row.channel == 'whatsapp' and not row.external_id.startswith('!') %}<a href="/conversations/{{ row.id }}/import">Import</a>{% endif %}
+      <form action="/settings/{{ row.id }}/knowledge" method="post" class="enable">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label>Knowledge
+          <select name="knowledge">
+            <option value="no"{% if not row.knowledge_enabled %} selected{% endif %}>Off</option>
+            <option value="yes"{% if row.knowledge_enabled %} selected{% endif %}>On</option>
+          </select>
+        </label>
+        <button class="quiet" aria-label="Save knowledge setting for {{ row.title }}">Save</button>
+      </form>
+      <form action="/settings/{{ row.id }}/disable" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button class="quiet" aria-label="Disable {{ row.title }}">Disable</button>
+      </form>
+      {% if purges_enabled %}<a href="/purge/conversation/{{ row.id }}" aria-label="Purge {{ row.title }}">Purge</a>{% endif %}
+    </div>
+  </li>
+{% endfor %}
+</ul>
+{% else %}<p>No conversations enabled.</p>{% endif %}
+{% if waiting is not none %}
+<h2>Waiting for extraction</h2>
+<p>Queued messages are kept until extraction handles them. Nothing is sent to a provider.</p>
+{% if spent %}<p role="status">Today's limit of {{ calls }} model calls is reached. Queued messages wait, and no draft is written, until {{ spent }}.</p>{% endif %}
+{% if waiting %}
+<ul class="rows">
+{% for row in waiting %}
+  <li>
+    <div>{{ row.title }}<small>{{ 'Failed, waiting to retry' if row.backlog.failed else 'Queued' }} · {{ row.backlog.messages }} {{ 'message' if row.backlog.messages == 1 else 'messages' }}{% if row.backlog.failed %}, {{ row.backlog.failed }} failed{% endif %}</small></div>
+  </li>
+{% endfor %}
+</ul>
+{% else %}<p>Nothing is queued.</p>{% endif %}
+{% endif %}
+<h2>Available in Signal</h2>
+<p>Enabling a conversation stores its messages and associated contact information.</p>
+{% if discovery_unavailable %}<p role="status">Signal is unavailable. You can still disable existing conversations.</p>
+{% elif not available %}<p>No additional conversations are available.</p>
+{% else %}
+<ul class="rows">
+{% for row in available %}
+  <li>
+    <div>{{ row.name or 'Unnamed conversation' }}<small>{{ row.type | capitalize }}</small></div>
+    <form action="/settings/enable" method="post" class="enable">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="id" value="{{ row.id }}">
+      <input type="hidden" name="kind" value="{{ row.type }}">
+      <label>Knowledge
+        <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+      </label>
+      <button aria-label="Enable {{ row.name or 'conversation' }}">Enable</button>
+    </form>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if signal_off and purges_enabled %}
+<h2>Disabled Signal conversations</h2>
+<p>Relance stores nothing new from these, and keeps what it has until you purge it.</p>
+<ul class="rows">
+{% for row in signal_off %}
+  <li><div>{{ row.title }}</div><a href="/purge/conversation/{{ row.id }}" aria-label="Purge {{ row.title }}">Purge</a></li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if purges_enabled %}
+<h2>Purge a contact</h2>
+<p><a href="/purge/contact">Choose a contact to purge</a>, including people from disabled conversations.</p>
+{% endif %}
+{% if bridge_enabled %}
+<h2>WhatsApp bridge</h2>
+<p>This adapter is untested against the live service. Linking a bridge to WhatsApp can get your account banned: read the steps in HUMAN_STEPS.md first. Enabling a room stores the messages written in it from now on, and their senders' names.</p>
+<form action="/settings/bridge" method="post" class="enable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Room ID <input name="room" maxlength="401" required></label>
+  <label>Name <input name="title" maxlength="200" required></label>
+  <label>Type
+    <select name="kind"><option value="direct">Direct</option><option value="group">Group</option></select>
+  </label>
+  <label>Knowledge
+    <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+  </label>
+  <button>Enable room</button>
+</form>
+{% endif %}
+<h2>WhatsApp exports</h2>
+<p>Create a conversation here, then import its exported chat into it. Enabling it stores the messages and participant names from the files you import.</p>
+<form action="/settings/whatsapp" method="post" class="enable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Name <input name="title" maxlength="200" required></label>
+  <label>Type
+    <select name="kind"><option value="direct">Direct</option><option value="group">Group</option></select>
+  </label>
+  <label>Knowledge
+    <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+  </label>
+  <button>Create and enable</button>
+</form>
+{% if whatsapp_off %}
+<ul class="rows">
+{% for row in whatsapp_off %}
+  <li>
+    <div>{{ row.channel | channel_tag }}{{ row.title }}<small>Disabled</small></div>
+    <form action="/settings/{{ row.id }}/enable" method="post" class="enable">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Knowledge
+        <select name="knowledge"><option value="no">Off</option><option value="yes">On</option></select>
+      </label>
+      <button aria-label="Enable {{ row.title }}">Enable</button>
+      {% if purges_enabled %}<a href="/purge/conversation/{{ row.id }}" aria-label="Purge {{ row.title }}">Purge</a>{% endif %}
+    </form>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

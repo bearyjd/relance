@@ -1,10 +1,15 @@
 name: guard
 
-# pull_request_target: this file and ci/*.py come from the base branch, so a pull
-# request cannot edit its own judge. Nothing from the pull request is checked out
-# or executed; its commits are fetched and read as data.
+# Runs on pull_request. (pull_request_target never started on this repository: GitHub
+# reported a startup failure for every such workflow, even an empty one.)
+#
+# The judge, ci/guard.py and ci/no_real_data.py, is read from the base commit and run
+# from a separate directory. The pull request's files are only read through git
+# objects and never executed. The weakness of this trigger is this file itself: the
+# pull request's copy of it is what runs, so a change to it must be read by the owner.
+# guard.py reports every change to .github/workflows/ for that reason.
 on:
-  pull_request_target:
+  pull_request:
 
 permissions:
   contents: read
@@ -16,14 +21,16 @@ jobs:
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - run: git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head"
-      - run: python3 -I ci/guard.py --base "$BASE_SHA" --head "$HEAD_SHA"
-      - run: python3 -I ci/no_real_data.py --revs "$BASE_SHA..$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - run: python3 -I trusted/ci/guard.py --repo . --base "$BASE_SHA" --head "$HEAD_SHA"
+      - run: python3 -I trusted/ci/no_real_data.py --repo . --revs "$BASE_SHA..$HEAD_SHA"
         if: ${{ !cancelled() }}

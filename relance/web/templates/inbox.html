@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+{% if conversations %}
+<ul class="rows">
+{% for row in conversations %}
+  <li><a href="/conversations/{{ row.id }}">{{ row.channel | channel_tag }}{{ row.title }}</a><small>{{ row.type | capitalize }}</small></li>
+{% endfor %}
+</ul>
+{% else %}
+  <p>No conversations enabled. <a href="/settings">Choose conversations in Settings</a>.</p>
+{% endif %}
+{% endblock %}

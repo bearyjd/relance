@@ -1,0 +1,9 @@
+1. **High** `relance/web/search.py:51` — An in-flight search can return private text after its source has been erased. Global search uses one `REPEATABLE READ` snapshot for both queries. If an erasure commits after the item query starts but before the note query runs, the note query still sees the pre-erasure source and can return the derived note. Revalidate the selected results against current authorization and source revisions after the search work, immediately before rendering. Drop results whose conversation or source state has changed.
+
+2. **Medium** `relance/web/search.py:54` — Scoped search requires a locking read. PostgreSQL requires `UPDATE` privilege on at least one column of `ingest.conversations` for `FOR SHARE`. The supplied grant changes do not establish that privilege, and the integration test uses the migration connection for search as well. If `relance_web` lacks the privilege, every scoped POST fails before scanning. Use ordinary `SELECT` in a read-only transaction with a fresh authorization check before rendering, and verify scoped search under the deployed web role.
+
+3. **Medium** `relance/web/search.py:48` — The four-second deadline starts after both FTS queries and is checked only after a cursor fetch yields a row. A slow fetch can overshoot it, and a PostgreSQL statement timeout escapes the route as a server error. Apply a single request deadline across FTS and message fetching, limit database waits to the remaining budget, and return a generic timeout response or clearly marked partial results.
+
+4. **Low** `relance/web/search.py:131` — The excerpt uses an offset from the case-folded string to slice the original text. Characters such as `ß` expand during case folding, so preceding text can shift the excerpt far enough to omit the match. Map the folded match position back to the original string before slicing.
+
+VERDICT: block

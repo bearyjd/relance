@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<p>{{ count }} labelled segment{{ '' if count == 1 else 's' }} in data/eval/labelled.jsonl.</p>
+<p>Saving copies message text into that file. A segment is removed again if one of its messages is deleted or edited.</p>
+{% if conversations %}
+<ul class="rows">
+{% for row in conversations %}
+  <li><a href="/label/{{ row.id }}">{{ row.channel | channel_tag }}{{ row.title }}</a><small>{{ row.type | capitalize }}</small></li>
+{% endfor %}
+</ul>
+{% else %}<p>No conversations enabled. <a href="/settings">Choose conversations in Settings</a>.</p>{% endif %}
+{% endblock %}

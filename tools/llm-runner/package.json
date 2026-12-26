@@ -1,0 +1,8 @@
+{
+  "name": "relance-llm-runner",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code-linux-x64": "2.1.353",
+    "@openai/codex-linux-x64": "npm:@openai/codex@0.179.0-linux-x64"
+  }
+}

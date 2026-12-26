@@ -1,33 +1,279 @@
+# Every service runs as a non-root user on a read-only root, with no capabilities, no new
+# privileges, and memory, CPU and process limits. tests/unit/test_compose_hardening.py checks it
+# and lists each exception with its reason.
+x-app: &app
+  image: localhost/relance:dev
+  build:
+    context: .
+    dockerfile: Containerfile
+  user: "10001:10001"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 256m
+  cpus: 1.0
+  pids_limit: 128
+
+x-owner: &owner
+  RELANCE_DEPLOY_MODE: simulator
+  RELANCE_BIND_HOST: 0.0.0.0
+  RELANCE_SIGNAL_OWNER_ACI: ${RELANCE_SIGNAL_OWNER_ACI:-00000000-0000-4000-8000-000000000001}
+
+x-db: &db
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+
 services:
   postgres:
     image: docker.io/library/postgres:16-alpine@sha256:5d522d0586817f1c679d9ae2c1952fc2989fefe65d48738982b48501c558f6ee
     environment:
+      <<: *db
       POSTGRES_USER: relance
       POSTGRES_DB: relance
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    networks: [backend]
-    security_opt: ["no-new-privileges:true"]
-
-  web:
-    build:
-      context: .
-      dockerfile: Containerfile
-    image: localhost/relance:dev
-    ports:
-      - "127.0.0.1:${RELANCE_PORT:-8000}:8000"
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [database]
+    # PostgreSQL quotes rows and statements in its errors. Keep those out of its log.
+    command:
+      - postgres
+      - -c
+      - log_min_messages=log
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_error_verbosity=terse
+    # The image's postgres user, so the entrypoint needs neither root nor a capability to
+    # switch to it. Writable: the data volume, the socket directory and /tmp.
+    user: "70:70"
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: [/tmp, /run/postgresql]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    depends_on: [postgres]
-    networks: [backend, frontend]
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "relance"]
+      interval: 2s
+      retries: 30
+
+  initialize:
+    <<: *app
+    # Root: new volumes belong to root. It hands each secret, the socket directory and the
+    # vault to the application user, and reads those files again on a later start.
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    command: ["python", "-m", "relance.deploy", "initialize"]
+    environment:
+      <<: *owner
+      RELANCE_WEB_PASSWORD_HASH: ${RELANCE_WEB_PASSWORD_HASH:-}
+    volumes:
+      - gateway-ingest:/run/relance/gateway-ingest
+      - gateway-self:/run/relance/gateway-self
+      - gateway-send:/run/relance/gateway-send
+      - gateway-discovery:/run/relance/gateway-discovery
+      - ingest-read:/run/relance/ingest-read
+      - web-password:/run/relance/web-password
+      - web-db:/run/relance/web-db
+      - ingest-db:/run/relance/ingest-db
+      - worker-db:/run/relance/worker-db
+      - relay-db:/run/relance/relay-db
+      - vault-db:/run/relance/vault-db
+      - backup-db:/run/relance/backup-db
+      - notes:/run/relance/vault
+      - signal-socket:/run/relance/socket
+
+  migrate:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "migrate"]
+    mem_limit: 512m
+    # Root: it creates the field key in a root-owned volume, gives it to the application user,
+    # and reads the database passwords that only that user may read.
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    environment:
+      <<: [*owner, *db]
+    volumes:
+      - field:/run/relance/field
+      - web-db:/run/relance/web-db:ro
+      - ingest-db:/run/relance/ingest-db:ro
+      - worker-db:/run/relance/worker-db:ro
+      - relay-db:/run/relance/relay-db:ro
+      - vault-db:/run/relance/vault-db:ro
+      - backup-db:/run/relance/backup-db:ro
+    networks: [database]
+    depends_on:
+      postgres: {condition: service_healthy}
+      initialize: {condition: service_completed_successfully}
+
+  fake-signal:
+    build:
+      context: tools/fake-signal
+      dockerfile: Containerfile
+    command: ["--socket", "/run/fake-signal/signal.sock", "--mode", "${RELANCE_FAKE_SIGNAL_MODE:-replay}",
+              "--phone", "/run/fake-signal"]
+    network_mode: none
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    cpus: 1.0
+    pids_limit: 64
+    volumes: [signal-socket:/run/fake-signal]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+
+  gateway:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "gateway"]
+    environment:
+      <<: *owner
+      RELANCE_SIGNAL_SOCKET: /run/relance/socket/signal.sock
+      RELANCE_GATEWAY_INGEST_TOKEN_FILE: /run/relance/gateway-ingest/value
+      RELANCE_GATEWAY_SELF_TOKEN_FILE: /run/relance/gateway-self/value
+      RELANCE_GATEWAY_SEND_TOKEN_FILE: /run/relance/gateway-send/value
+      RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE: /run/relance/gateway-discovery/value
+      RELANCE_SIGNAL_NOTIFY_SELF: ${RELANCE_SIGNAL_NOTIFY_SELF:-false}
+      RELANCE_NTFY_TOPIC_URL: ${RELANCE_NTFY_TOPIC_URL:-}
+      RELANCE_NTFY_HIGHLIGHTS: ${RELANCE_NTFY_HIGHLIGHTS:-false}
+      RELANCE_SIGNAL_SILENCE_SECONDS: ${RELANCE_SIGNAL_SILENCE_SECONDS:-86400}
+    volumes:
+      - signal-socket:/run/relance/socket:ro
+      - gateway-ingest:/run/relance/gateway-ingest:ro
+      - gateway-self:/run/relance/gateway-self:ro
+      - gateway-send:/run/relance/gateway-send:ro
+      - gateway-discovery:/run/relance/gateway-discovery:ro
+    networks: [signal-link, alerts]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  ingest:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "ingest"]
+    mem_limit: 512m
+    environment:
+      <<: *owner
+      RELANCE_FIELD_KEY_FILE: /run/relance/field/value
+      RELANCE_INGEST_READ_TOKEN_FILE: /run/relance/ingest-read/value
+      RELANCE_GATEWAY_INGEST_TOKEN_FILE: /run/relance/gateway-ingest/value
+      RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+    volumes:
+      - field:/run/relance/field:ro
+      - ingest-read:/run/relance/ingest-read:ro
+      - ingest-db:/run/relance/ingest-db:ro
+      - gateway-ingest:/run/relance/gateway-ingest:ro
+    networks: [database, signal-link]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_started}
+
+  # Internal network only: no field key, no gateway token and no route to a provider.
+  worker:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "worker"]
+    environment:
+      <<: *owner
+      RELANCE_INGEST_ORIGIN: http://ingest:8000
+      RELANCE_INGEST_READ_TOKEN_FILE: /run/relance/ingest-read/value
+      RELANCE_RETENTION_DAYS: ${RELANCE_RETENTION_DAYS:-90}
+      RELANCE_DAILY_MODEL_CALLS: ${RELANCE_DAILY_MODEL_CALLS:-200}
+      RELANCE_CRM_ENABLED: ${RELANCE_CRM_ENABLED:-true}
+      RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
+    volumes:
+      - ingest-read:/run/relance/ingest-read:ro
+      - worker-db:/run/relance/worker-db:ro
+    networks: [database]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      ingest: {condition: service_started}
+
+  # The only mount of the vault besides its first-start setup. No field key and no token.
+  vault:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "vault"]
+    environment:
+      <<: *owner
+      RELANCE_VAULT_DIR: /run/relance/vault
+      RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
+    volumes:
+      - vault-db:/run/relance/vault-db:ro
+      - notes:/run/relance/vault
+    networks: [database]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+
+  # No field key: the relay cannot read a message body.
+  relay:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "relay"]
+    environment:
+      <<: *owner
+      RELANCE_GATEWAY_SELF_TOKEN_FILE: /run/relance/gateway-self/value
+      RELANCE_GATEWAY_SEND_TOKEN_FILE: /run/relance/gateway-send/value
+      RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+      RELANCE_WEB_ORIGIN: ${RELANCE_WEB_ORIGIN:-http://localhost:8000}
+    volumes:
+      - relay-db:/run/relance/relay-db:ro
+      - gateway-self:/run/relance/gateway-self:ro
+      - gateway-send:/run/relance/gateway-send:ro
+    networks: [database, signal-link]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      gateway: {condition: service_started}
+
+  web:
+    <<: *app
+    command: ["python", "-m", "relance.deploy", "web"]
+    # A largest-size export takes over 400 MiB to parse, beside two password checks.
+    mem_limit: 1g
+    pids_limit: 256
+    environment:
+      <<: *owner
+      RELANCE_FIELD_KEY_FILE: /run/relance/field/value
+      RELANCE_WEB_PASSWORD_FILE: /run/relance/web-password/value
+      RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE: /run/relance/gateway-discovery/value
+      RELANCE_GATEWAY_ORIGIN: http://gateway:8000
+      RELANCE_WEB_HOSTS: ${RELANCE_WEB_HOSTS:-localhost,127.0.0.1}
+      RELANCE_DAILY_MODEL_CALLS: ${RELANCE_DAILY_MODEL_CALLS:-200}
+    ports:
+      - "127.0.0.1:${RELANCE_PORT:-8000}:8000"
+    volumes:
+      - field:/run/relance/field:ro
+      - web-password:/run/relance/web-password:ro
+      - web-db:/run/relance/web-db:ro
+      - gateway-discovery:/run/relance/gateway-discovery:ro
+    networks: [database, signal-link, frontend]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
 
 networks:
-  backend:
-    internal: true
+  database: {internal: true}
+  signal-link: {internal: true}
+  alerts: {}
   frontend: {}
 
 volumes:
   pgdata: {}
+  web-db: {}
+  ingest-db: {}
+  worker-db: {}
+  relay-db: {}
+  vault-db: {}
+  backup-db: {}
+  # No volume name may start with another's: podman then takes the shorter one for the longer,
+  # and podman-compose creates it without the project label, so `down -v` leaves it.
+  notes: {}
+  field: {}
+  gateway-ingest: {}
+  gateway-self: {}
+  gateway-send: {}
+  gateway-discovery: {}
+  ingest-read: {}
+  web-password: {}
+  signal-socket: {}

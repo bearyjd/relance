@@ -15,6 +15,7 @@ __pycache__/
 .ruff_cache/
 .coverage
 coverage.xml
+/eval/report.json
 *.tar
 
 # graft's local graph cache: regenerable

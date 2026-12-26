@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block content %}
+{% if merges_enabled %}<p><a href="/contacts/suggestions">Merge suggestions</a></p>{% endif %}
+{% if contacts %}
+  <ul class="rows">
+  {% for contact in contacts %}
+    <li><a href="/contacts/{{ contact.id }}">{{ contact.display_name or 'Being purged' }}</a>{% if contact.vip %}<small>VIP</small>{% endif %}</li>
+  {% endfor %}
+  </ul>
+  {% if overflow %}<p>Showing the first 100 contacts.</p>{% endif %}
+{% else %}
+  <p>No contacts in enabled conversations.</p>
+{% endif %}
+{% if purges_enabled %}<p><a href="/purge/contact">Purge a contact who is not listed here</a></p>{% endif %}
+{% endblock %}
