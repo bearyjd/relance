@@ -37,6 +37,14 @@ class SignalNotReached(SignalUnavailable):
     """The failure came before any operation was requested."""
 
 
+class SignalRefused(SignalUnavailable):
+    """signal-cli answered the request with an error."""
+
+
+class SignalNotSubscribed(SignalUnavailable):
+    """signal-cli refused to start receiving, so it handed nothing over."""
+
+
 def request_frame(request_id: int, method: str, params: Json) -> bytes:
     if method in NO_PARAMS:
         valid = not params
@@ -287,7 +295,7 @@ class SignalConnection:
         ):
             raise SignalUnavailable("Invalid Signal response")
         if "error" in frame:
-            raise SignalUnavailable("Signal rejected the configured operation")
+            raise SignalRefused("Signal rejected the configured operation")
         return frame["result"]
 
     async def owner(self, configured_aci: str) -> set[str]:
@@ -340,7 +348,12 @@ class SignalConnection:
     async def subscribe(
         self, identifiers: set[str], opened: Callable[[], None] = lambda: None
     ) -> AsyncGenerator[Json, None]:
-        subscription = await self._call("subscribeReceive")
+        try:
+            subscription = await self._call("subscribeReceive")
+        except SignalRefused as error:
+            if self._buffered:  # Something was handed over all the same, and is lost now.
+                raise
+            raise SignalNotSubscribed(str(error)) from None
         if type(subscription) is not int or subscription < 0:
             raise SignalUnavailable("Invalid Signal subscription")
         try:
