@@ -414,9 +414,6 @@ All of this runs only in the simulator today.
 
 - **Open, medium:** many deadlines are not recognised. `URGENT` in `relance/extraction/schedule.py` knows "by Friday"
   and "by 5pm", but not "by next week", "by Oct 5" or "this Friday". They get the normal wait.
-- **Open, medium:** `tests/unit/test_extraction_dispatch.py`:
-  `test_urgent_text_outside_the_waiting_messages_does_not_count` still passes when the check it is named after is
-  removed. The code is right today.
 - The phrases are English only, and "not urgent" matches too: a wrong match costs one early pass.
 - A worker restart forgets the 10 minute limit on short waits. After a clock that was ahead is corrected, a
   conversation can get only the normal wait until the wrong time has passed.
