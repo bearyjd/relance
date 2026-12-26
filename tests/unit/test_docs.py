@@ -38,7 +38,7 @@ WRITTEN = {"eval/report.json": "`make eval`"}
 
 TOP = r"relance|tests|scripts|ci|docs|tools|eval|\.github"
 FILES = re.compile(
-    rf"(?<![\w./-])(?:(?:{TOP})/[\w./{{}},-]*"  # a path below one of our directories
+    rf"(?<![\w./-])(?:\./)?(?:(?:{TOP})/[\w./{{}},-]*"  # a path below one of our directories
     r"|(?:compose(?:\.[\w-]+)?\.yaml|demo\.sh|Containerfile(?:\.llm)?|Makefile|\.env\.example)\w*"
     r"|[A-Z][\w-]+\.(?:md|sql)\w*)"
 )
@@ -122,7 +122,7 @@ def path_problems(texts: Texts) -> list[str]:
     found = []
     for document, text in texts.items():
         for match in set(FILES.findall(text)):
-            for path in expand(match.rstrip(".,-")):
+            for path in expand(match.removeprefix("./").rstrip(".,-")):
                 # A bare name such as EVAL.md may stand for the document in docs/ or docs/prp/.
                 places = (ROOT / path, ROOT / "docs" / path, ROOT / "docs/prp" / path)
                 if path not in WRITTEN and not any(place.exists() for place in places):
@@ -292,6 +292,8 @@ def test_the_documents_match_the_code() -> None:
         (STEPS, "-m relance.web.auth", "-m relance.web.login", "relance.web.login"),
         (STEPS, "-m relance.web.auth", "-m relance.web.auth-2", "relance.web.auth-2"),
         (STEPS, "compose.yaml", "compose.yaml2", "compose.yaml2, which"),
+        (STEPS, "./demo.sh", "./demo.sh2", "demo.sh2, which"),
+        ("README.md", "./demo.sh", "./scripts/demo.sh", "scripts/demo.sh, which"),
         ("docs/BUILD_BRIEF.md", "P5-hardening.md", "P5-hardened.md", "P5-hardened.md, which"),
         (STEPS, "](STATUS.md)", "](STATE.md)", "links to STATE.md"),
         (STATUS, "](#known-defects-on-main)", "](#defects)", "#defects, which has no such"),

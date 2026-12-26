@@ -243,10 +243,21 @@ def test_urgent_text_outside_the_waiting_messages_does_not_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Waiting(monkeypatch)
-    rig.text = "This is urgent"
-    older = uuid4()
-    rig.ingest.snapshot.side_effect = lambda scope, ids: snapshot(scope, {older}, set(), rig.text)
+    older = "This is urgent"
+
+    def with_context(scope: UUID, ids: set[UUID]) -> Snapshot | None:
+        waiting = snapshot(scope, ids, set(), rig.text)
+        context = snapshot(scope, {uuid4()}, set(), older)
+        assert waiting is not None and context is not None
+        return waiting.model_copy(update={"messages": context.messages + waiting.messages})
+
+    rig.ingest.snapshot.side_effect = with_context
     assert rig.at(0) == 0
+    # The short wait was never asked for, so this is not a claim that failed later.
+    rig.leases.claim.assert_called_once_with(SCOPE, crm=True, knowledge=True)
+    # The same words in the waiting message do count.
+    rig.text = older
+    assert rig.at(0) == 1
 
 
 def test_a_conversation_gets_one_short_wait_in_each_normal_one(
