@@ -1,3 +1,4 @@
+from calendar import month_name
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -45,10 +46,34 @@ def test_retry_uses_an_aware_utc_clock_and_caps_unbounded_failure_counts() -> No
         "We have two deadlines",
         "The form is due on 2026-02-05",
         "Could you check it tonight",
+        "Could you send the sample map by next week?",
+        "The form is due next month",
+        "Reply by next  week",
+        "Reply by this week",
+        "Reply by the next month",
+        "Reply by this coming Friday",
+        "It has to be ready before the weekend",
+        "Please answer by next Monday",
+        "Can you do it this Friday?",
+        "Can you do it this coming Friday?",
+        "Reply by Oct 5",
+        "Reply by Oct. 5",
+        "Reply before October 5th",
+        "The form is due on 5 October",
+        "Reply by the 5th of Oct",
+        "Reply by the 21st please",
+        "The form is due 10/5",
+        "The form is due 05/10/2026",
     ],
 )
 def test_deadline_like_text_is_urgent(text: str) -> None:
     assert is_urgent(text)
+
+
+@pytest.mark.parametrize("name", month_name[1:])
+def test_a_date_in_any_month_is_urgent(name: str) -> None:
+    for month in (name, name[:3]):
+        assert is_urgent(f"Reply by {month} 5") and is_urgent(f"Reply by 5 {month}")
 
 
 @pytest.mark.parametrize(
@@ -63,7 +88,17 @@ def test_deadline_like_text_is_urgent(text: str) -> None:
         "The table was booked by 5 people",
         "We passed it before 10 ambulances came",
         "[voice note]",
+        "How was this week",
+        "We are paid by the week",
+        "See you next week",
+        "We go hiking next month",
+        "It was finished by week three",
+        "We met by October Street",
+        "Sales grew by 5 Mayflower boxes",
+        "The house was built before May 1920",
         "by" + " " * 50_000,
+        "by the " * 10_000,
+        "by next" + " " * 50_000,
     ],
 )
 def test_ordinary_text_is_not_urgent(text: str) -> None:
