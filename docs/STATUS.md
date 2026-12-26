@@ -107,7 +107,6 @@ None is fixed. The first two are **high**, as #13 rates them; the rest are mediu
 | **High:** the `invariants` job runs the base branch's tests in an environment built from the pull request's own `pyproject.toml` and `uv.lock` | A pull request can add a package that makes those tests pass. #13 fixes it |
 | **High:** `guard` accepts any change to `Containerfile`, the Compose files or `.env` | A pull request can make the smoke test build and check a stand-in instead of Relance. #13 fixes it |
 | **Medium:** the `test` job took 14 min 33 s on `14533dc`, and its limit is 15 minutes. Runs on `main` on 24 and 25 December took about 7 to 14.5 minutes | A slow run fails without a real error and blocks merging. The limit is in a workflow file, so only the owner can raise it: see [Changing a gate](HUMAN_STEPS.md#changing-a-gate) |
-| **Medium:** the short wait knows only a few ways to name a deadline (#101): "by Friday" and "by 5pm", but not "by next week", "by Oct 5" or "this Friday" | Such a message waits the normal 10 minutes. Simulator only |
 | `ci/protect-main.sh` does not list the `eval` check | Running it makes `eval` optional. HUMAN_STEPS.md says how to put it back |
 
 Not built from [DESIGN.md](DESIGN.md): extraction and drafts with a real model. The webhook sink is waived: the owner chose vault-only output.
