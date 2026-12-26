@@ -175,7 +175,8 @@ after ingest stops or loses its database, or when the link fails and `check Sign
 sent since the last message: messages on their way at that moment may be missing from
 Relance, so look at Signal itself. It comes at the next full hour (UTC), at most once an hour, and
 only if the gateway is running then. Your own `up -d` causes one too. If signal-cli answers but refuses to
-start receiving, you get only the one `check Signal link`: look in its log.
+start receiving, you get only the one `check Signal link`. In that case, or if this notice comes every hour,
+check signal-cli's log.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
 ### Getting notified of highlights

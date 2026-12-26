@@ -314,9 +314,8 @@ Found in the third review round of #2 and fixed only in #13, which changes gate 
 
 ## Intake notice (#99)
 
-- **Open, medium:** a refused `subscribeReceive` counts as a dropped subscription, because `signal.py` raises
-  `SignalNotReached` only for failures before it. If signal-cli confirms the account but refuses to start receiving,
-  the notice comes every hour until that is repaired. Reproduced on `e3037a2` with a stand-in daemon.
+- If signal-cli confirms the account and then breaks off or answers nonsense on every try, the notice comes every
+  hour: messages may really be lost each time. A plain refusal does not count.
 - It can come up to an hour late, and an hour whose end finds the gateway down brings none. An endless restart
   loop sends one an hour.
 - A first start and your own `up -d` cause one, because the gateway cannot tell them from a crash.
