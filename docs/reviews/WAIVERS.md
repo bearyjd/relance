@@ -272,7 +272,7 @@ reason given.
 
 ## Merge checks (#13)
 
-Found in the third review round of #2. Closed by #13, which the owner merged on 26 December 2026:
+Found in the third review round of #2. Fixed in #13, merged by the owner on 26 December 2026, except for the last point:
 
 - The `invariants` job runs the base branch's tests in the base branch's own environment.
 - `ci/guard.py` treats `Containerfile`, `compose.yaml`, its override and `.env` as gate files. Only a moved pin passes.
