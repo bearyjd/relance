@@ -32,6 +32,7 @@ from .signal import (
     Json,
     SignalAdapter,
     SignalNotReached,
+    SignalNotSubscribed,
     SignalUnavailable,
     Stream,
 )
@@ -260,7 +261,8 @@ def create_app(
                         hold(frame)
         except (SignalUnavailable, TimeoutError) as error:
             log_event(logger, logging.INFO, "signal_stream_ended", error=type(error))
-            await link_lost(subscribed=not isinstance(error, SignalNotReached))
+            never = isinstance(error, (SignalNotReached, SignalNotSubscribed))
+            await link_lost(subscribed=not never)
             return
         except BaseException:
             # The reader left, so ingest stopped or lost its database, or the stream broke here.

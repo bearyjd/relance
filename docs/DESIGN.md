@@ -78,7 +78,7 @@ With an ntfy topic set, the gateway then publishes the fixed text `Relance: inta
 
 - **The gateway starts.** What the previous process held is gone. A first start and a planned one look the same to it, so they count too.
 - **The ingest reader leaves the stream**: ingest stopped, or lost its database. Whatever it had not stored is gone, and only the gateway is still there to say so. An unexpected error in the stream counts the same.
-- **signal-cli drops an open subscription while the link alert is held back.** Normally the link alert says so at once, and this one stays silent. But the link alert is sent once until the next message arrives, so after one for silence it would say nothing. Failed attempts to reconnect should not count, because nothing was on its way. One case still does: signal-cli confirms the account but refuses the subscription ([known defect](STATUS.md#known-defects-on-main)).
+- **signal-cli drops an open subscription while the link alert is held back.** Normally the link alert says so at once, and this one stays silent. But the link alert is sent once until the next message arrives, so after one for silence it would say nothing. Failed attempts to reconnect do not count when nothing was on its way: signal-cli is not reached, or it answers the request to receive with an error. If the connection breaks before that answer, or the answer makes no sense, messages may have been on their way, so that does count.
 
 A restart of the relay, worker or web service loses no incoming message on its way to ingest.
 
