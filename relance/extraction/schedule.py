@@ -25,9 +25,10 @@ _TIME = r"\d{1,2}(?:(?::\d\d)?\s?[ap]\.?m|:\d\d)"
 URGENT = re.compile(
     r"\b(?:urgent(?:ly)?|asap|as soon as possible|emergency|deadlines?|right away|immediately"
     rf"|tonight|this\s+(?:coming\s+)?{_DAY}"
-    r"|(?:by|before|until|due)\s+(?:(?:on|the|this|next|coming)\s+){0,2}"
+    r"|(?:by|before|until|due)\s+(?:(?:the\s+)?(?:this|next|coming)\s+(?:week|month)"
+    r"|(?:(?:on|the|this|next|coming)\s+){0,2}"
     rf"(?:today|tomorrow|noon|midnight|eod|cob|end\s+of|{_DAY}|{_DATE}|{_TIME}"
-    r"|(?<=next\s)(?:week|month)|(?<=this\s)(?:week|month)|weekend))\b",
+    r"|weekend)))\b",
     re.IGNORECASE,
 )
 

@@ -1,3 +1,4 @@
+from calendar import month_name
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
@@ -47,6 +48,10 @@ def test_retry_uses_an_aware_utc_clock_and_caps_unbounded_failure_counts() -> No
         "Could you check it tonight",
         "Could you send the sample map by next week?",
         "The form is due next month",
+        "Reply by next  week",
+        "Reply by this week",
+        "Reply by the next month",
+        "Reply by this coming Friday",
         "It has to be ready before the weekend",
         "Please answer by next Monday",
         "Can you do it this Friday?",
@@ -65,6 +70,12 @@ def test_deadline_like_text_is_urgent(text: str) -> None:
     assert is_urgent(text)
 
 
+@pytest.mark.parametrize("name", month_name[1:])
+def test_a_date_in_any_month_is_urgent(name: str) -> None:
+    for month in (name, name[:3]):
+        assert is_urgent(f"Reply by {month} 5") and is_urgent(f"Reply by 5 {month}")
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -78,6 +89,7 @@ def test_deadline_like_text_is_urgent(text: str) -> None:
         "We passed it before 10 ambulances came",
         "[voice note]",
         "How was this week",
+        "We are paid by the week",
         "See you next week",
         "We go hiking next month",
         "It was finished by week three",
