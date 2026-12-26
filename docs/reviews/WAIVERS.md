@@ -276,7 +276,8 @@ Found in the third review round of #2. Closed by #13, which the owner merged on 
 
 - The `invariants` job runs the base branch's tests in the base branch's own environment.
 - `ci/guard.py` treats `Containerfile`, `compose.yaml`, its override and `.env` as gate files. Only a moved pin passes.
-  `Containerfile.llm` and the other Compose files in the repository are not on its list.
+- **Open, medium:** `Containerfile.llm` and the other Compose files are not on its list. The smoke test also runs
+  `compose.backup.yaml` and `compose.extraction.yaml`, so a pull request can still make those checks test a stand-in.
 
 ## Commands and relay (#58, #62, #66, #70)
 

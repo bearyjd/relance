@@ -652,7 +652,7 @@ model calls holds them up.
 
 ## Changing a gate
 
-Workflows, `ci/`, scanner settings, `Containerfile`, `compose.yaml` and existing invariant tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
+Workflows, `ci/`, scanner settings, `Containerfile`, `compose.yaml`, `.env` and existing invariant and smoke tests are frozen: `guard` fails any pull request that touches them (bumping a pinned action or image is allowed). To change one on purpose, remove `guard` from the required checks in the repository's branch settings, merge after reading the diff yourself, then run `ci/protect-main.sh` again.
 
 That script does not list `eval`, so running it removes `eval` from the required checks. Add it back in the same settings page.
 

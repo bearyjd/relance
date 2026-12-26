@@ -105,10 +105,11 @@ migrations to it.
 
 ## Known defects on `main`
 
-One is known, and it is low.
+Two are known. Both are in gate files, so only the owner can fix them.
 
 | Defect | Effect |
 |---|---|
+| **Medium:** `guard` does not protect `compose.backup.yaml` and `compose.extraction.yaml`, which the smoke test also runs | A pull request can make the backup or extraction smoke check test a stand-in. #13 closed this for `Containerfile` and `compose.yaml` only |
 | `ci/protect-main.sh` does not list the `eval` check | Running it makes `eval` optional. HUMAN_STEPS.md says how to put it back |
 
 Not built from [DESIGN.md](DESIGN.md): extraction and drafts with a real model. The webhook sink is waived: the owner chose vault-only output.
