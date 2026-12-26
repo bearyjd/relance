@@ -78,6 +78,7 @@ class TakenDraft:
     item: Ref
     channel: str | None
     reply: str | None = field(repr=False)
+    over_budget: bool = False  # No model call was left today to write one.
 
 
 def insert_outbound(connection: psycopg.Connection, kind: str, refs: Sequence[Ref]) -> int:
@@ -250,10 +251,11 @@ class RelayStore:
             row = connection.execute("SELECT * FROM relay.take_draft()").fetchone()
             if row is None:
                 return None
-            number, channel, version, reply = row
+            number, channel, version, reply, over_budget = row
             # Without a draft the item may have changed, so a quote-reply must not vouch for it.
             item = Ref("item", number, None if reply is None else version)
-            return insert_outbound(connection, "draft", [item]), TakenDraft(item, channel, reply)
+            taken = TakenDraft(item, channel, reply, over_budget)
+            return insert_outbound(connection, "draft", [item]), taken
 
     def release_highlight(self, outbound: int) -> None:
         """Forget a highlight that certainly was not sent, so that it is tried again."""

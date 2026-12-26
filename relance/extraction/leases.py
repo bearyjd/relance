@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import psycopg
@@ -31,6 +31,14 @@ class Lease:
     expires_at: datetime
 
 
+@dataclass(frozen=True)
+class Early:
+    """Work past the short wait only. It may run now if it is from a VIP or its text is urgent."""
+
+    messages: frozenset[UUID]
+    vip: bool
+
+
 class LostLease(RuntimeError):
     """The leased work was changed, reclaimed, expired or lost its conversation consent."""
 
@@ -54,7 +62,8 @@ class Leases:
         row = connection.execute("SELECT clock_timestamp() AS stamp").fetchone()
         if row is None or not isinstance(row["stamp"], datetime):
             raise RuntimeError("Could not read the extraction queue clock")
-        return row["stamp"]
+        # In UTC, because Python adds seconds to the wall clock of the session's zone.
+        return row["stamp"].astimezone(UTC)
 
     @staticmethod
     def _permission(connection: Connection, conversation: UUID) -> str | None:
@@ -83,6 +92,53 @@ class Leases:
             ).fetchall()
         return [row["conversation_id"] for row in rows]
 
+    def early(
+        self, conversation: UUID, *, crm: bool = True, knowledge: bool = True
+    ) -> Early | None:
+        """Find work that a priority claim would lease, with the VIP marks as they are now."""
+        with self._connect() as connection:
+            now = self._locked_time(connection)
+            if self._usable(connection, conversation, crm=crm, knowledge=knowledge) is None:
+                return None
+            rows = self._idle(connection, conversation, now, priority=True)
+            if not rows:
+                return None
+            messages = [row["message_id"] for row in rows]
+            row = connection.execute(
+                "SELECT crm.vip_waiting(%s, %s::uuid[]) AS vip", (conversation, messages)
+            ).fetchone()
+        return Early(frozenset(messages), row is not None and row["vip"] is True)
+
+    def _usable(
+        self, connection: Connection, conversation: UUID, *, crm: bool, knowledge: bool
+    ) -> str | None:
+        """Return the consent version if an active consumer would use this conversation."""
+        permission = self._permission(connection, conversation)
+        if permission is None or not (
+            crm or (knowledge and self._takes_notes(connection, conversation))
+        ):
+            return None
+        return permission
+
+    @staticmethod
+    def _idle(
+        connection: Connection, conversation: UUID, now: datetime, *, priority: bool
+    ) -> list[DictRow]:
+        """Read the next batch of messages, or nothing if the conversation must wait longer."""
+        rows = connection.execute(
+            "SELECT message_id, event_seq, last_activity_at FROM core.extraction_pending "
+            "WHERE conversation_id = %s AND ready_at <= %s AND last_activity_at IS NOT NULL "
+            "ORDER BY event_seq LIMIT %s",
+            (conversation, now, MAX_BATCH),
+        ).fetchall()
+        if rows and now < eligible_at(
+            count=len(rows),
+            last_event=max(row["last_activity_at"] for row in rows),
+            priority=priority,
+        ):
+            return []
+        return rows
+
     def claim(
         self,
         conversation: UUID,
@@ -94,10 +150,8 @@ class Leases:
         """Lease ready work, unless no active consumer would use what this conversation holds."""
         with self._connect() as connection:
             now = self._locked_time(connection)
-            permission = self._permission(connection, conversation)
-            if permission is None or not (
-                crm or (knowledge and self._takes_notes(connection, conversation))
-            ):
+            permission = self._usable(connection, conversation, crm=crm, knowledge=knowledge)
+            if permission is None:
                 return None
             active = connection.execute(
                 "SELECT 1 FROM core.extraction_pending WHERE conversation_id = %s "
@@ -106,24 +160,13 @@ class Leases:
             ).fetchone()
             if active is not None:
                 return None
-            ordinary = connection.execute(
-                "SELECT message_id, event_seq, last_activity_at FROM core.extraction_pending "
-                "WHERE conversation_id = %s AND ready_at <= %s AND last_activity_at IS NOT NULL "
-                "ORDER BY event_seq LIMIT %s",
-                (conversation, now, MAX_BATCH),
-            ).fetchall()
+            ordinary = self._idle(connection, conversation, now, priority=priority)
             quotes = connection.execute(
                 "SELECT message_id, event_seq FROM core.extraction_pending "
                 "WHERE conversation_id = %s AND ready_at <= %s AND last_activity_at IS NULL "
                 "ORDER BY event_seq LIMIT %s",
                 (conversation, now, MAX_BATCH),
             ).fetchall()
-            if ordinary and now < eligible_at(
-                count=len(ordinary),
-                last_event=max(row["last_activity_at"] for row in ordinary),
-                priority=priority,
-            ):
-                ordinary = []
             rows = sorted((quotes + ordinary)[:MAX_BATCH], key=lambda row: row["event_seq"])
             if not rows:
                 return None

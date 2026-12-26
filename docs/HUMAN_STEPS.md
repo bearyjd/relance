@@ -8,9 +8,11 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 
 | Decision | Why it matters |
 |---|---|
-| May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction stays off until you decide. No setting turns it on |
-| [PR #61](https://github.com/bearyjd/relance/pull/61), which turns extraction output into items: one high finding after three review rounds | Until it merges, Relance creates no items or note candidates by itself |
+| May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction and drafts stay off on a real account until you decide. No setting turns them on there |
 | [PR #13](https://github.com/bearyjd/relance/pull/13), fix for two **high-severity** gaps in the merge checks | Until you merge it, a pull request can pass the checks with a tampered test environment or a stand-in service. Do this one first. It changes gate files, so only you can merge it: see [Changing a gate](#changing-a-gate). Afterwards, changes to `Containerfile` and the Compose files need you too |
+| The `test` check has a limit of 15 minutes and has taken more than 14 | A slow run fails for no real reason and blocks merging. Raising `timeout-minutes` for `test` in `.github/workflows/ci.yml` is a [gate change](#changing-a-gate) |
+| Is P5-10, documents that match the code, met? A test checks the names in them. The sentences were only read | The definition of done stays unmet until you accept this or say what is missing |
+| Does "90 days" count from when Relance stored a message, as built, or from when it was sent? | An imported old chat is kept 90 days from the import |
 
 **Before you enable real conversations,** set up [backups](#backups), or there are none. Delete-for-everyone and
 [purge](#purge-a-contact-or-conversation) do work, and message text is erased after 90 days (see
@@ -29,15 +31,25 @@ simulated account, a rule-based stand-in for a model turns their messages into i
 candidates, and `done`, `snooze` and `approve` are typed in the simulated Note to Self.
 
 Open `http://localhost:8000` and sign in with `relance-simulator`. Choose a fictional conversation in
-Settings. Only this address is published, and only on this computer. Each container has memory, CPU
+Settings. Only this address is published, and only on this computer. To use another port, set
+`RELANCE_PORT` in `.env`, and `RELANCE_WEB_ORIGIN` to the new address for the links in highlights.
+`RELANCE_FAKE_SIGNAL_MODE` makes the simulated Signal fail, in one of the ways listed in the
+[contract](signal-cli-contract.md#simulator). Each container has memory, CPU
 and process limits. Rootless Podman can apply them only if `podman info` lists `cpu`, `memory` and
 `pids` under `cgroupControllers`. Before you go on, remove the
-simulator and its data. With podman-compose, `down -v` leaves the vault volume behind, so name it. The
-prefix is the project name, by default the name of the checkout directory:
+simulator and its data:
 
 ```sh
 podman compose down -v
-podman volume rm relance_vault
+```
+
+A stack started before the notes volume was renamed from `vault` to `notes` may also have left that
+old volume, which `down -v` does not remove. The prefix is the project name, by default the name of the
+checkout directory. Keep the `exists` test: podman completes a partial name, so removing a `vault`
+volume that is not there can remove `vault-db` instead.
+
+```sh
+podman volume exists relance_vault && podman volume rm relance_vault
 ```
 
 ## 1. Prepare the switch to real Signal
@@ -78,6 +90,9 @@ ones you use every time you run `up`, or they are switched off. Never repeat `co
 `compose.signal.yaml`: that puts the services back in simulator mode.
 
 ## 2. Link the device
+
+**Read [what you risk by linking Signal](RISKS.md) first.** From this step on, this computer can read all your new
+Signal messages, not only the chats you enable, and can send as you.
 
 Install [signal-cli v0.14.11](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
 Set `SIGNAL_STATE` to a private directory outside the checkout, and `SIGNAL_SOCKET_DIR` to the same
@@ -143,8 +158,9 @@ Then test Note to Self: send `open` to yourself, and check that one answer comes
 
 There is nothing to set. Messages wait in a queue, and the worker reports extraction as `disabled`.
 The providers for Claude, Codex, Ollama and OpenAI-compatible servers exist, but no running service
-uses them, so the `RELANCE_LLM_*` settings have no effect. This needs PR #61, the wiring after it,
-and your decision above. Until then, use manual notes, search and the message pages.
+uses them, so the `RELANCE_LLM_*` settings have no effect. This needs your decision above, and then the
+work to connect a provider. Until then, use manual notes, search and the message pages. To see items,
+note candidates and drafts on fictional data, use the [simulator](#background-worker).
 
 ## 6. Set the ntfy topic
 
@@ -152,7 +168,15 @@ Set `RELANCE_NTFY_TOPIC_URL` in `.env` to your HTTPS topic URL, then run your `u
 a topic with access control: its server sees when an alert is sent. You get the fixed text
 `Relance: check Signal link` once when the link fails or no message arrives for a day. Change that
 time with `RELANCE_SIGNAL_SILENCE_SECONDS` (default 86400). A quiet account can cause an alert.
-The timer runs only while ingest is connected, so a database outage raises no alert.
+The timer runs only while ingest is connected.
+
+You also get the fixed text `Relance: intake interrupted, check Signal` after the gateway starts, or
+after ingest stops or loses its database, or when the link fails and `check Signal link` was already
+sent since the last message: messages on their way at that moment may be missing from
+Relance, so look at Signal itself. It comes at the next full hour (UTC), at most once an hour, and
+only if the gateway is running then. Your own `up -d` causes one too. If signal-cli answers but refuses to
+start receiving, you get only the one `check Signal link`. In that case, or if this notice comes every hour,
+check signal-cli's log.
 [ntfy publishing documentation](https://docs.ntfy.sh/publish/).
 
 ### Getting notified of highlights
@@ -192,22 +216,35 @@ the container user and adds the overlay:
 if [ -L data ] || [ -L data/eval ]; then
   echo "Stopped: data and data/eval must be real directories, not links" >&2
 else
-  mkdir -p data/eval && chmod o+rx data &&
+  mkdir -p data/eval && touch data/labelling.env && chmod o+rx data &&
     podman unshare chown -R 10001:10001 data/eval &&
     relance -f compose.labelling.yaml up -d
 fi
 ```
 
-`data` and `data/eval` must be real directories, not links, for example into a synced folder. The
-page refuses a link at `data/eval`. It cannot see one at `data`: Compose follows that link before
-the container starts, and message text would be written where it points. Only the check above stops
-that, so run the whole block again for any later `up` with this overlay, not its last line alone. The
-overlay gives the web service all of `data`, so keep nothing else there. If either was a link before,
-deletions no longer reach a file written through it: delete `labelled.jsonl` where the link points.
+`data` and `data/eval` must be real directories, not links, for example into a synced folder. A link
+at `data` meets two checks:
 
-If you turned the page on before the overlay mounted all of `data`, run the whole block before your
-next `up` with it. The container user now has to enter `data`, which may be private to you. Without
-that, `/label` cannot open the set, and deletions and retention no longer reach it.
+- Compose needs the empty file `data/labelling.env`, which the block makes. Where it is missing, as
+  behind most links, Compose stops with "does not exist" before it creates or mounts anything there.
+- Compose follows any other link before the container starts, so the overlay also mounts its own file,
+  and the page compares where the two mounts really come from. It also refuses a `data` that is a
+  separate disk, dataset or mount of its own, and a linked `compose.labelling.yaml`.
+
+The page refuses a link at `data/eval` too. When it refuses, `/label` answers "Relance storage
+unavailable" and the web log repeats `label_recheck_failed`. The overlay gives the web service all of
+`data`, so keep nothing else there.
+
+Still run the whole block for any later `up` with this overlay, not its last line alone: the `chown`
+would follow a link, and on a system with SELinux Podman relabels a folder that `data` links to, if it
+holds a `labelling.env`, before the page can refuse it. If `data` or `data/eval` was a link before, or
+`data` is now refused, deletions no longer reach a file written there: delete `labelled.jsonl` where it
+really is.
+
+If you turned the page on with an older version, run the whole block before your next `up` with the
+overlay. Compose now needs `data/labelling.env`, and the container user has to enter `data`, which may
+be private to you. Without that, `/label` cannot open the set, and deletions and retention no longer
+reach it.
 
 Open `/label`, pick a conversation, mark the first and last message of a segment,
 and fill in what extraction should produce. When you are done, restart without the
@@ -249,7 +286,7 @@ The parser has not been checked against a real export, so try a short chat first
 3. Check the dates, choose the participant who is you, and import.
 
 Later exports of the same chat go into the same conversation and add only new messages. If you
-answered wrongly the first time, disable that conversation and create a new one. Delete the
+answered wrongly the first time, [purge](#purge-a-contact-or-conversation) that conversation and import into a new one. Delete the
 export from your computer yourself: Relance only drops its own copy.
 
 To join the same person across Signal and WhatsApp, open Contacts, then Merge suggestions. Check
@@ -327,20 +364,45 @@ database. There is no release yet, so you upgrade from `main`.
    second is the key to every message body: without it, a restored database cannot be read. Delete old
    copies yourself.
 3. Get the new version and start it. The volumes are kept, and the database is upgraded before the
-   other services start:
+   other services start. The notes volume was renamed from `vault` to `notes`, so if you still have the
+   old one, this moves your note files across first:
 
    ```sh
-   relance down
-   git pull --ff-only
-   relance up -d --build
+   relance down && git pull --ff-only &&
+     if podman volume exists relance-live_vault; then
+       podman volume create --label io.podman.compose.project=relance-live \
+           --label com.docker.compose.project=relance-live relance-live_notes &&
+         (set -o pipefail
+          podman volume export relance-live_vault | podman volume import relance-live_notes -) &&
+         podman volume rm relance-live_vault
+     fi &&
+     relance up -d --build
    ```
+
+   Move them before the new version first starts. Otherwise a removal can run while the files are not
+   there, and a later copy would bring back a note that should be gone. The labels let `down -v` remove
+   the new volume. If the block stops, nothing was started, so fix the cause. If it stopped during the
+   copy, run `podman volume rm relance-live_notes` and repeat the block.
+
+   If it stops because `relance-live_notes` already exists and the new version has run with it, do not
+   copy the old files in. Save them with `podman volume export relance-live_vault > "$COPY_DIR/vault.tar"`,
+   add any note you still want again on its contact's page, run
+   `podman volume exists relance-live_vault && podman volume rm relance-live_vault`, then
+   `relance up -d --build`, and delete the saved file.
 
 4. Check the worker as shown under [Background worker](#background-worker), then sign in.
 5. If you use the labelling page, run the whole block in [step 7](#7-label-your-evaluation-set) again.
-   The `up` above leaves the page off, and the overlay now needs `data` opened to the container user.
+   The `up` above leaves the page off, and the overlay now needs `data` opened to the container user
+   and the file `data/labelling.env`.
 
 Never add `-v` to `down` on the live stack: it deletes the database and the key. To delete everything on
-purpose, run `relance down -v` and then `podman volume rm relance-live_vault`, or your notes stay on disk.
+purpose, run the block below. Its second line is for a stack that may still have the old `vault` volume,
+with its note files. Keep the `exists` test, for the reason in [step 0](#0-try-it-with-fictional-data).
+
+```sh
+relance down -v
+podman volume exists relance-live_vault && podman volume rm relance-live_vault
+```
 
 If the upgrade fails, the database keeps its earlier version, and the services do not start. Keep it
 and wait for a fix, or [restore a backup](#restore-a-backup) with the version you had. The unencrypted
@@ -349,18 +411,25 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0029:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0035:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
 - Relance now writes to you. The relay runs commands from Note to Self and sends up to 12 highlights a
   day. If items already exist, a late digest and weekly review can arrive soon after quiet hours.
 - Set `RELANCE_WEB_ORIGIN`, or the links in highlights do not open on your phone.
-- Notes you saved earlier are written to the vault volume as Markdown files.
+- Notes you saved earlier are written to the notes volume as Markdown files.
 - A command typed before the upgrade about an existing item is refused. Send it again.
+- A new voice note in an enabled direct chat adds a "Voice note from" item, and your 👍 or ✅ on a message
+  behind an open ask marks it "maybe done". `RELANCE_CRM_ENABLED=false` turns both off.
+- Settings links to an activity log of sign-ins, consent changes, imports, merges, purges and commands. It holds no
+  names or text and starts empty.
+- Today is ordered by urgency, VIP and age instead of oldest first.
 - Message text is erased for good 90 days after Relance stored it, counted from before the upgrade too.
   To keep it longer, set `RELANCE_RETENTION_DAYS` in `.env` **before** you start the new version.
 - Wrong passwords are now counted in the database, so restarting the web service does not reset the limit.
+- With an ntfy topic set, you also get `Relance: intake interrupted, check Signal` after a start or an interruption
+  (see [step 6](#6-set-the-ntfy-topic)).
 - Logs are one JSON object per line and leave out error text. PostgreSQL's log also leaves out ordinary
   errors.
 - `python -m relance.serve` starts a service outside Compose. Do not start one with `uvicorn`, which
@@ -433,9 +502,9 @@ the one that made the backup. It only fills an empty database. If anything is wr
 
    To replace a damaged database on the same machine, run `relance down`, then
    `podman volume rm relance-live_pgdata`, which deletes it for good, then `relance up -d postgres`. The field
-   key is still there, and so is the vault volume. Notes written after the backup are only in that volume, and
+   key is still there, and so is the notes volume. Notes written after the backup are only in that volume, and
    step 5 removes them: [copy out](#knowledge-vault) any you want to keep first, while the old stack still runs.
-   If you cannot start it, use `podman volume export relance-live_vault > "$COPY_DIR/vault.tar"`. Do not put
+   If you cannot start it, use `podman volume export relance-live_notes > "$COPY_DIR/vault.tar"`. Do not put
    these copies back into the vault, and delete them when a person in them is purged.
 2. Restore the file. `podman unshare ls "$RELANCE_BACKUP_DIR"` lists the names, which hold the UTC time
    of each backup. The age identity is read from standard input and not stored:
@@ -470,7 +539,7 @@ the one that made the backup. It only fills an empty database. If anything is wr
    The vault then removes every note file that the restored database does not know, whether you renamed it or
    not. Settings shows "Waiting for the vault" for each repeated purge until that is done.
 
-Notes come back in the database. Their files do not: a lost vault volume is not filled again. The web
+Notes come back in the database. Their files do not: a lost notes volume is not filled again. The web
 page shows the notes. On a new machine, [link signal-cli again](#2-link-the-device).
 
 ## Change the password
@@ -519,11 +588,16 @@ relance exec -T worker python -c \
 It reports extraction dispatch as `disabled` and counts the messages waiting for it.
 
 To see items and note candidates from the synthetic conversations, add `compose.extraction.yaml` to
-the simulator stack. A conversation is read once it has been quiet for 10 minutes. It uses simple
-rules, not a model, and nothing leaves the machine. With it, `draft 12` in Note to Self answers with a
-suggested reply; without it, drafts are unavailable. A live stack with this file refuses to
-start. The overlay also gives the worker the field key and more database rights. To take both back,
-run `up -d` without it.
+the simulator stack. A conversation is read once it has been quiet for 10 minutes, or 2 if a VIP
+wrote or the text sounds urgent. It uses simple rules, not a model, and nothing leaves the machine.
+With it, `draft 12` in Note to Self answers with a suggested reply; without it, drafts are
+unavailable. A live stack with this file refuses to start. The overlay also gives the
+worker the field key and more database rights. To take both back, run `up -d` without it.
+
+Extraction and drafts together may make 200 model calls a day (UTC). Set `RELANCE_DAILY_MODEL_CALLS` in
+`.env` to a whole number from 10 to 100000 to change that, then run `up -d`; with any other value the
+`worker` and `web` services do not start. When the calls are used up, messages stay queued until the next day,
+Settings says so, and `draft 12` answers that you should ask again tomorrow.
 
 `retention` shows the jobs that erase old text and unsent drafts, and `purge` the job that works through
 purges. The status is `degraded` while a job is failing or
@@ -531,7 +605,7 @@ overdue. If a job stays overdue with no failures, it is hanging: restart the `wo
 
 ## Knowledge vault
 
-Approved notes and manual notes are written as Markdown files to the `vault` volume, and need no
+Approved notes and manual notes are written as Markdown files to the `notes` volume, and need no
 setup. To copy them out, set `COPY_DIR` to a private directory outside the checkout, which is public:
 
 ```sh
@@ -554,7 +628,7 @@ vault has finished too. Encrypted [backups](#backups) keep the data until they e
 of it now, make a new backup and delete the older files. A WhatsApp chat in which only you wrote is not linked to anyone: purge it
 from Settings. Messages from a purged person that reach Relance later, for example because the WhatsApp
 bridge was behind, are stored as a new contact. If a purge stays in Settings, check the `worker` and `vault` services
-as described above. If you made a labelled evaluation set and the labelling page is off, delete
+as described above. The activity log keeps the ID and time of each purge, without a name. If you made a labelled evaluation set and the labelling page is off, delete
 `data/eval/labelled.jsonl` or turn the page on until the segments are gone.
 
 ## Logs, health and metrics
@@ -575,7 +649,8 @@ relance exec -T worker python -c \
 ```
 
 The gateway's `/healthz` shows the link as `up`, `down` or `unknown` (nothing is asking to receive).
-Settings lists the conversations with queued or failed extraction work.
+Settings lists the conversations with queued or failed extraction work, and says when the daily limit on
+model calls holds them up.
 
 ## Changing a gate
 

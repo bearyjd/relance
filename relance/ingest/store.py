@@ -13,6 +13,7 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 
+from relance.db import audit
 from relance.db.fields import FieldProtector
 from relance.db.limits import LIMITS
 
@@ -178,7 +179,9 @@ class IngestStore:
             ).fetchone()
             if row is None:
                 raise ValueError("Conversation type conflicts with existing setting")
-            return UUID(str(row["id"]))
+            identifier = UUID(str(row["id"]))
+            audit.append(connection, "conversation.enabled", identifier, knowledge=knowledge)
+            return identifier
 
     def create_whatsapp(
         self,
@@ -198,6 +201,7 @@ class IngestStore:
             "knowledge_enabled, enabled_at) VALUES (%s, 'whatsapp', %s, %s, %s, true, %s, now())",
             (identifier, str(identifier), kind, title, knowledge),
         )
+        audit.append(transaction, "conversation.enabled", identifier, knowledge=knowledge)
         return identifier
 
     def enable_whatsapp(
@@ -214,7 +218,10 @@ class IngestStore:
             "RETURNING id",
             (knowledge, conversation),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return False
+        audit.append(transaction, "conversation.enabled", conversation, knowledge=knowledge)
+        return True
 
     def enable_bridged(
         self,
@@ -243,7 +250,9 @@ class IngestStore:
         ).fetchone()
         if row is None:
             raise ValueError("Conversation type conflicts with existing setting")
-        return UUID(str(row["id"]))
+        identifier = UUID(str(row["id"]))
+        audit.append(transaction, "conversation.enabled", identifier, knowledge=knowledge)
+        return identifier
 
     def disable(
         self, conversation: UUID, *, transaction: psycopg.Connection[DictRow] | None = None
@@ -254,7 +263,10 @@ class IngestStore:
                 "WHERE id = %s AND enabled RETURNING id",
                 (conversation,),
             ).fetchone()
-            return row is not None
+            if row is None:
+                return False
+            audit.append(connection, "conversation.disabled", conversation)
+            return True
 
     def ingest(self, envelope: Json) -> UUID | None:
         candidate = message_address(envelope, self._owner)
@@ -629,7 +641,10 @@ class IngestStore:
                 "WHERE id = %s AND enabled RETURNING id",
                 (enabled, conversation),
             ).fetchone()
-            return row is not None
+            if row is None:
+                return False
+            audit.append(connection, "conversation.knowledge_set", conversation, knowledge=enabled)
+            return True
 
     def configured_conversations(self) -> list[dict[str, Any]]:
         with self._connect() as connection:
@@ -694,7 +709,8 @@ class IngestStore:
             ).fetchone()
             if scope is None:
                 return None
-            captured_at = scope.pop("captured_at")
+            # In UTC, because Python subtracts hours from the wall clock of the session's zone.
+            captured_at = scope.pop("captured_at").astimezone(UTC)
             generation = scope.pop("knowledge_generation")
             fresh = connection.execute(
                 sql.SQL(

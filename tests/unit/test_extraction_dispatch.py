@@ -12,9 +12,9 @@ from relance.db.limits import LIMITS
 from relance.extraction import dispatch
 from relance.extraction.dispatch import Extractor, simulated
 from relance.extraction.fake import FakeLLM
-from relance.extraction.leases import Lease, Work
+from relance.extraction.leases import Early, Lease, Work
 from relance.extraction.provider import ExtractionInput
-from relance.extraction.reader import ConversationPolicy, Message, Snapshot
+from relance.extraction.reader import ConversationPolicy, IngestReadError, Message, Snapshot
 
 NOW = datetime(2026, 2, 3, 10, tzinfo=UTC)
 SCOPE, CONTACT = uuid4(), uuid4()
@@ -24,7 +24,7 @@ def lease(count: int, scope: UUID = SCOPE) -> Lease:
     return Lease(uuid4(), scope, tuple(Work(uuid4(), seq) for seq in range(1, count + 1)), NOW)
 
 
-def snapshot(scope: UUID, ids: set[UUID], unreadable: set[UUID]) -> Snapshot | None:
+def snapshot(scope: UUID, ids: set[UUID], unreadable: set[UUID], text: str) -> Snapshot | None:
     if ids & unreadable:
         return None
     return Snapshot(
@@ -46,7 +46,7 @@ def snapshot(scope: UUID, ids: set[UUID], unreadable: set[UUID]) -> Snapshot | N
                 mentions_me=False,
                 expires_in_seconds=None,
                 edited_at=None,
-                text="Could you send the pretend survey",
+                text=text,
             )
             for index, source in enumerate(ids)
         ],
@@ -59,6 +59,8 @@ class Rig:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, **flags: bool) -> None:
         self.leases, self.corrections, self.writer = MagicMock(), MagicMock(), MagicMock()
         self.corrections.load.return_value = []
+        self.budget = MagicMock()
+        self.budget.available.return_value = True
         self.unreadable: set[UUID] = set()
         self.provider = AsyncMock(wraps=FakeLLM())
         self.connection = MagicMock()
@@ -69,14 +71,17 @@ class Rig:
         self.connect.return_value.__enter__.return_value = self.connection
         monkeypatch.setattr(psycopg, "connect", self.connect)
         monkeypatch.setattr(dispatch, "Leases", lambda _: self.leases)
+        monkeypatch.setattr(dispatch, "CallBudget", lambda *_: self.budget)
         monkeypatch.setattr(dispatch, "CorrectionStore", lambda *_: self.corrections)
         monkeypatch.setattr(dispatch, "ProposalWriter", lambda _: self.writer)
         self.leases.narrow.side_effect = lambda held, count: Lease(
             held.id, held.conversation, held.jobs[:count], held.expires_at
         )
-        ingest = MagicMock()
+        self.leases.early.return_value = None
+        self.text = "Could you send the pretend survey"
+        ingest = self.ingest = MagicMock()
         ingest.snapshot = AsyncMock(
-            side_effect=lambda scope, ids: snapshot(scope, ids, self.unreadable)
+            side_effect=lambda scope, ids: snapshot(scope, ids, self.unreadable, self.text)
         )
         self.extractor = Extractor(
             "unused",
@@ -201,3 +206,81 @@ def test_a_service_builds_only_the_in_process_model() -> None:
     protector = FieldProtector(secrets.token_bytes(32))
     built = simulated("unused", MagicMock(), protector, crm=True, knowledge=False)
     assert type(built._pipeline._provider) is FakeLLM
+
+
+class Waiting(Rig):
+    """One conversation whose work is past the short wait but not the normal one."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, vip: bool = False) -> None:
+        super().__init__(monkeypatch)
+        self.held = lease(1)
+        self.leases.ready.return_value = [SCOPE]
+        self.leases.claim.side_effect = lambda *_, priority=False, **__: (
+            self.held if priority else None
+        )
+        self.leases.early.return_value = Early(
+            frozenset(job.message_id for job in self.held.jobs), vip
+        )
+
+    def at(self, minutes: float) -> int:
+        return asyncio.run(self.extractor.run(NOW + timedelta(minutes=minutes)))
+
+
+def test_only_a_vip_or_urgent_text_ends_the_wait_early(monkeypatch: pytest.MonkeyPatch) -> None:
+    ordinary = Waiting(monkeypatch)
+    assert ordinary.at(0) == 0
+    ordinary.leases.claim.assert_called_once_with(SCOPE, crm=True, knowledge=True)
+    ordinary.text = "Could you send it by tomorrow"
+    assert ordinary.at(0) == 1
+
+    important = Waiting(monkeypatch, vip=True)
+    assert important.at(0) == 1
+    # The mark was enough: the text was read once, for the model.
+    assert important.ingest.snapshot.await_count == 1
+
+
+def test_urgent_text_outside_the_waiting_messages_does_not_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Waiting(monkeypatch)
+    older = "This is urgent"
+
+    def with_context(scope: UUID, ids: set[UUID]) -> Snapshot | None:
+        waiting = snapshot(scope, ids, set(), rig.text)
+        context = snapshot(scope, {uuid4()}, set(), older)
+        assert waiting is not None and context is not None
+        return waiting.model_copy(update={"messages": context.messages + waiting.messages})
+
+    rig.ingest.snapshot.side_effect = with_context
+    assert rig.at(0) == 0
+    # The short wait was never asked for, so this is not a claim that failed later.
+    rig.leases.claim.assert_called_once_with(SCOPE, crm=True, knowledge=True)
+    # The same words in the waiting message do count.
+    rig.text = older
+    assert rig.at(0) == 1
+
+
+def test_a_conversation_gets_one_short_wait_in_each_normal_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Waiting(monkeypatch, vip=True)
+    assert [minute for minute in range(25) if rig.at(minute)] == [0, 10, 20]
+    # A failed attempt counts too, because it may already have used the model.
+    failing = Waiting(monkeypatch, vip=True)
+    failing.provider.extract.side_effect = RuntimeError()
+    assert [failing.at(minute) for minute in range(10)] == [0] * 10
+    assert failing.provider.extract.await_count == 1
+
+
+def test_waiting_text_that_cannot_be_read_keeps_the_normal_wait(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = Waiting(monkeypatch)
+    rig.text = "This is urgent"
+    rig.unreadable = {job.message_id for job in rig.held.jobs}
+    assert rig.at(0) == 0 and caplog.text == ""
+    rig.ingest.snapshot.side_effect = IngestReadError(rig.text)
+    assert rig.at(0) == 0
+    assert "extraction_urgency_unread error=IngestReadError" in caplog.text
+    assert rig.text not in caplog.text
+    rig.leases.defer.assert_not_called()

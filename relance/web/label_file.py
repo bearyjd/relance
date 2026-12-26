@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import posixpath
 import secrets
 import stat
 from collections.abc import Iterator
@@ -15,6 +16,7 @@ from relance.json_wire import decode_wire
 DIRECTORY = ("data", "eval")
 NAME = "labelled.jsonl"
 MAX_BYTES = 16 * 1024 * 1024
+MOUNTS = Path("/proc/self/mountinfo")
 FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 Record = dict[str, object]
 
@@ -41,6 +43,26 @@ class Line:
     @classmethod
     def of(cls, record: Record) -> "Line":
         return cls(json.dumps(record, sort_keys=True, allow_nan=False).encode("utf-8"), record)
+
+
+def _mounts_the_checkouts_data(table: str, data: str, anchor: str) -> bool:
+    """Whether what is mounted at `data` is the directory called data beside the anchor's source.
+
+    Both mounts were resolved by the container engine, so a link at data shows as another source.
+    Anything that is not clearly the checkout's own directory is refused.
+    """
+    mounts: dict[str, tuple[str, str]] = {}
+    for line in table.splitlines():
+        # ID, parent, device, path of the source in its filesystem, mount point. A later line
+        # covers an earlier one at the same point. Both paths are escaped alike.
+        _, _, device, source, point, *_ = line.split(" ")
+        mounts[point] = (device, source)
+    if data not in mounts or anchor not in mounts:
+        return False
+    device, source = mounts[anchor]
+    # An editor or git that replaced the anchor file leaves the mounted one marked as deleted.
+    checkout = posixpath.dirname(source.removesuffix("//deleted"))
+    return mounts[data] == (device, posixpath.join(checkout, DIRECTORY[0]))
 
 
 class LabelDirectory:
@@ -90,12 +112,23 @@ class LabelDirectory:
 
 
 class LabelFile:
-    """`root` is the checkout; data/ and data/eval/ below it must be real directories."""
+    """`root` is the checkout; data/ and data/eval/ below it must be real directories.
 
-    def __init__(self, root: Path) -> None:
+    In a container, `anchor` is where a file from the top of the checkout is mounted. A link at
+    data/ is followed before the container starts, so only comparing the two mounts can show it.
+    """
+
+    def __init__(self, root: Path, anchor: Path | None = None, mounts: Path = MOUNTS) -> None:
         self._root = root
+        self._anchor = anchor
+        self._mounts = mounts
 
     def _open(self) -> int:
+        # Before anything is made, read or removed.
+        if self._anchor is not None and not _mounts_the_checkouts_data(
+            self._mounts.read_text(), str(self._root / DIRECTORY[0]), str(self._anchor)
+        ):
+            raise LabelFileError("The mounted data directory is not the checkout's own")
         descriptor = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             for part in DIRECTORY:

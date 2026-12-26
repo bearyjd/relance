@@ -12,7 +12,7 @@ import os
 import re
 import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -145,8 +145,10 @@ def output() -> Iterator[io.StringIO]:
         ours.setLevel(levels[1])
 
 
-def corpus_frames(stack: Stack) -> tuple[list[dict[str, Any]], set[str]]:
-    """Turn every corpus message into a Signal envelope, and enable its conversation."""
+def corpus_frames(
+    stack: Stack, only: Container[str] | None = None
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Turn every corpus message into a envelope. Enable its conversation, or `only` some."""
     people: dict[str, tuple[str, str, str]] = {}
     enabled: set[str] = set()
     frames: list[dict[str, Any]] = []
@@ -164,7 +166,7 @@ def corpus_frames(stack: Stack) -> tuple[list[dict[str, Any]], set[str]]:
         group = segment["conversation"]["type"] == "group"
         other = next(p for p in segment["participants"] if p != "me")
         external = f"group-{scope}" if group else person(other)[0]
-        if external not in enabled:
+        if external not in enabled and (only is None or scope in only):
             enabled.add(external)
             title = f"{NAME} {scope}"
             stack.store.enable(external, "group" if group else "direct", title, knowledge=True)

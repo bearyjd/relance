@@ -54,7 +54,7 @@ class Desk:
     """The world of the command tests, with drafts on and a worker that writes them."""
 
     def __init__(self, world: World, worker: str) -> None:
-        self.world, self.worker = world, worker
+        self.world, self.worker, self.calls = world, worker, 1000
         world.runner = CommandRunner(world.store._database_url, ORIGIN, drafts=True)
         world.source = world.receive(ASK)
         self.ref = world.item("Send the survey")
@@ -72,7 +72,7 @@ class Desk:
             transport = httpx2.ASGITransport(app=create_ingest(self.world.ingest, token))
             reader = IngestReader("http://ingest", token, transport=transport)
             try:
-                return await Drafter(self.worker, reader).run(NOW)
+                return await Drafter(self.worker, reader, calls=self.calls).run(NOW)
             finally:
                 await reader.aclose()
 
@@ -465,6 +465,36 @@ def test_a_failed_model_is_answered_without_a_draft(
     assert desk.deliver() == 1 and sent[-1] == notice(desk.ref)
 
 
+def test_a_draft_over_the_daily_limit_is_answered_with_the_reason(
+    desk: Desk, sent: list[str]
+) -> None:
+    db("UPDATE core.model_calls SET day = '2000-01-01', calls = 0")
+    desk.calls = 1
+    refusal = (
+        f"{TAG}No draft for item {desk.ref}: today's model calls are used up. Ask again tomorrow."
+    )
+    for answer in (f"{TAG}Draft for item {desk.ref}: {REPLY}", refusal, refusal):
+        desk.ask()
+        assert desk.write() == 1 and desk.write() == 0
+        assert desk.deliver() == 1 and desk.deliver() == 0
+        assert sent[-1] == answer and rows() == []
+    assert db("SELECT calls FROM core.model_calls") == [(1,)]
+    # A day later the same command works again.
+    db("UPDATE core.model_calls SET day = day - 1")
+    desk.ask()
+    assert desk.write() == 1 and desk.deliver() == 1
+    assert sent[-1] == f"{TAG}Draft for item {desk.ref}: {REPLY}"
+
+
+def test_a_refusal_never_replaces_a_written_draft(desk: Desk) -> None:
+    desk.ask()
+    [(request,)] = db("SELECT id FROM relay.drafts")
+    desk.write()
+    with psycopg.connect(desk.worker) as connection:
+        connection.execute("SELECT relay.refuse_draft(%s)", (request,))
+    assert rows() == [(True, REPLY)]
+
+
 def test_without_extraction_the_worker_role_can_store_no_draft(desk: Desk) -> None:
     desk.ask()
     grant(extraction=False)
@@ -475,6 +505,7 @@ def test_without_extraction_the_worker_role_can_store_no_draft(desk: Desk) -> No
             "SELECT body FROM relay.drafts",
             "INSERT INTO relay.drafts (done) VALUES (true)",
             "SELECT relay.finish_draft(gen_random_uuid(), 'Example')",
+            "SELECT relay.refuse_draft(gen_random_uuid())",
             "SELECT * FROM relay.waiting_drafts()",
         ):
             with (

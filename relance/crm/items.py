@@ -119,7 +119,10 @@ def plan_transition(
         raise InvalidTransition("Only snoozing takes an end time")
     if action == Action.WAKE and (state.snoozed_until is None or now < state.snoozed_until):
         raise InvalidTransition("The snooze window has not elapsed")
-    if action == Action.AGED_OUT and (state.kind != "fyi" or now < state.created_at + FYI_LIFETIME):
+    # In UTC, because Python adds days to the wall clock of the zone the database session uses.
+    if action == Action.AGED_OUT and (
+        state.kind != "fyi" or now < state.created_at.astimezone(UTC) + FYI_LIFETIME
+    ):
         raise InvalidTransition("Only an FYI at least seven days old can age out")
     return ItemState(
         status=rule.target,
@@ -305,7 +308,7 @@ class ItemStore:
             raise InvalidTransition("Only waking and ageing out run on a schedule")
         if now.utcoffset() is None or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("Scheduled transitions need an aware time and a bounded batch")
-        cutoff = now - FYI_LIFETIME if action == Action.AGED_OUT else now
+        cutoff = now.astimezone(UTC) - FYI_LIFETIME if action == Action.AGED_OUT else now
         with psycopg.connect(self._url, row_factory=dict_row, **LIMITS) as connection:
             rows = connection.execute(DUE[action], (cutoff, limit)).fetchall()
             for row in rows:

@@ -306,6 +306,7 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
             "AND has_function_privilege(p.oid, 'EXECUTE') ORDER BY 1"
         ).fetchall()
         assert [name for (name,) in callable_] == [
+            "core.relay_audit_command",
             "crm.relay_items",
             "crm.relay_lock_item",
             "crm.relay_save_item",

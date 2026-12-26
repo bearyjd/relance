@@ -108,6 +108,7 @@ def test_host_sessions_and_csrf_on_every_browser_mutation() -> None:
         assert "untrusted contact" in client.get("/").text
         history = client.get(f"/conversations/{address}")
         assert "&lt;untrusted message&gt;" in history.text
+        assert "Disappearing · 30 s" in history.text
         assert client.get(f"/conversations/{uuid4()}").status_code == 404
         assert (
             client.post(f"/settings/{address}/disable", data={"csrf": "broken"}).status_code == 403

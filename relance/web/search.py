@@ -127,6 +127,7 @@ class Matches:
     notes: list[DictRow] = field(repr=False)
     messages: list[DictRow] = field(repr=False)
     scan_limited: bool = False
+    candidates: list[DictRow] = field(default_factory=list, repr=False)
 
 
 class SearchStore:
@@ -178,6 +179,7 @@ class SearchStore:
             if scope is None:
                 raise SearchUnavailable
         items, notes = self._derived(connection, term, conversation, deadline)
+        candidates = self._candidates(connection, term, conversation, deadline)
         scanned, limited = (
             self._message_ids(connection, conversation, term, deadline)
             if conversation is not None
@@ -186,7 +188,7 @@ class SearchStore:
         scopes = sorted(
             {
                 row["conversation_id"]
-                for row in [*items, *notes]
+                for row in [*items, *notes, *candidates]
                 if row["conversation_id"] is not None
             }
             | ({conversation} if conversation is not None else set())
@@ -210,13 +212,22 @@ class SearchStore:
             note_ids=[row["id"] for row in notes],
             visible=[row["id"] for row in visible],
         )
+        candidates = self._candidates(
+            connection,
+            term,
+            conversation,
+            deadline,
+            ids=[row["id"] for row in candidates],
+            visible=[row["id"] for row in visible],
+        )
         messages, final_limited = (
             self._message_results(connection, conversation, scanned, term, deadline)
             if conversation is not None and scanned
             else ([], False)
         )
         choices = [row for row in visible if row["id"] == conversation]
-        return Matches(items, notes, messages, limited or final_limited), choices
+        limited = limited or final_limited
+        return Matches(items, notes, messages, limited, candidates), choices
 
     @staticmethod
     def _derived(
@@ -290,6 +301,53 @@ class SearchStore:
             params,
         ).fetchall()
         return items, notes
+
+    @staticmethod
+    def _candidates(
+        connection: Connection,
+        term: str,
+        conversation: UUID | None,
+        deadline: float,
+        *,
+        ids: list[UUID] | None = None,
+        visible: list[UUID] | None = None,
+    ) -> list[DictRow]:
+        """Pending candidates whose text the review page would show now.
+
+        The source check covers erasure and edits. The review page hides such text, so matching
+        on it would disclose it.
+        """
+        _remaining(connection, deadline)
+        return connection.execute(
+            """
+            SELECT k.id, k.ref, c.id AS conversation_id, c.title, c.channel,
+                   (extract(epoch FROM k.created_at) * 1000000)::bigint AS created_us,
+                   CASE WHEN %(ids)s::uuid[] IS NOT NULL THEN k.subject END AS subject,
+                   CASE WHEN %(ids)s::uuid[] IS NOT NULL THEN k.body END AS body
+              FROM knowledge.candidates k JOIN ingest.conversations c ON c.id = k.conversation_id
+             WHERE c.enabled AND c.knowledge_enabled AND NOT k.source_redacted
+               AND k.status = 'pending'
+               AND k.updated_at > clock_timestamp() - interval '720 hours'
+               AND (%(scope)s::uuid IS NULL OR c.id = %(scope)s)
+               AND (%(ids)s::uuid[] IS NULL OR k.id = ANY(%(ids)s))
+               AND (%(visible)s::uuid[] IS NULL OR c.id = ANY(%(visible)s))
+               AND to_tsvector('simple', k.subject || ' ' || k.body)
+                  @@ plainto_tsquery('simple', %(term)s)
+               AND EXISTS (
+                   SELECT 1 FROM knowledge.candidate_sources citation
+                    WHERE citation.candidate_id = k.id
+               )
+               AND knowledge.candidate_source_problem(k.id, c.id) IS NULL
+             ORDER BY k.updated_at DESC, k.ref LIMIT %(limit)s
+            """,
+            {
+                "term": term,
+                "scope": conversation,
+                "limit": MAX_RESULTS,
+                "ids": ids,
+                "visible": visible,
+            },
+        ).fetchall()
 
     def _message_ids(
         self, connection: Connection, conversation: UUID, term: str, deadline: float

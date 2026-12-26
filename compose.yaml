@@ -80,7 +80,7 @@ services:
       - relay-db:/run/relance/relay-db
       - vault-db:/run/relance/vault-db
       - backup-db:/run/relance/backup-db
-      - vault:/run/relance/vault
+      - notes:/run/relance/vault
       - signal-socket:/run/relance/socket
 
   migrate:
@@ -178,6 +178,7 @@ services:
       RELANCE_INGEST_ORIGIN: http://ingest:8000
       RELANCE_INGEST_READ_TOKEN_FILE: /run/relance/ingest-read/value
       RELANCE_RETENTION_DAYS: ${RELANCE_RETENTION_DAYS:-90}
+      RELANCE_DAILY_MODEL_CALLS: ${RELANCE_DAILY_MODEL_CALLS:-200}
       RELANCE_CRM_ENABLED: ${RELANCE_CRM_ENABLED:-true}
       RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
     volumes:
@@ -199,7 +200,7 @@ services:
       RELANCE_KNOWLEDGE_ENABLED: ${RELANCE_KNOWLEDGE_ENABLED:-true}
     volumes:
       - vault-db:/run/relance/vault-db:ro
-      - vault:/run/relance/vault
+      - notes:/run/relance/vault
     networks: [database]
     depends_on:
       initialize: {condition: service_completed_successfully}
@@ -238,6 +239,7 @@ services:
       RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE: /run/relance/gateway-discovery/value
       RELANCE_GATEWAY_ORIGIN: http://gateway:8000
       RELANCE_WEB_HOSTS: ${RELANCE_WEB_HOSTS:-localhost,127.0.0.1}
+      RELANCE_DAILY_MODEL_CALLS: ${RELANCE_DAILY_MODEL_CALLS:-200}
     ports:
       - "127.0.0.1:${RELANCE_PORT:-8000}:8000"
     volumes:
@@ -264,7 +266,9 @@ volumes:
   relay-db: {}
   vault-db: {}
   backup-db: {}
-  vault: {}
+  # No volume name may start with another's: podman then takes the shorter one for the longer,
+  # and podman-compose creates it without the project label, so `down -v` leaves it.
+  notes: {}
   field: {}
   gateway-ingest: {}
   gateway-self: {}

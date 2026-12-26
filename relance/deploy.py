@@ -114,11 +114,16 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE ON core.web_sessions TO relance_web",
     # The rate limit rows come from the migration, so neither role can add or remove one.
     "GRANT SELECT, UPDATE (attempts) ON core.login_attempts TO relance_web",
+    # Entries are added only by functions that check them, and no service can change or remove one.
+    "GRANT SELECT ON core.audit_log TO relance_web",
+    "GRANT EXECUTE ON FUNCTION core.append_audit(text, uuid, jsonb) TO relance_web",
     "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
     "GRANT SELECT ON ingest.messages TO relance_web",
     "GRANT USAGE ON SCHEMA crm TO relance_web",
     # Settings counts the waiting extraction work of each conversation, and reads nothing else.
     "GRANT SELECT (conversation_id, attempts) ON core.extraction_pending TO relance_web",
+    # Settings also says when today's model calls are used up.
+    "GRANT SELECT (day, calls, later_day) ON core.model_calls TO relance_web",
     "GRANT SELECT ON crm.items, crm.item_sources, crm.item_source_privacy TO relance_web",
     "GRANT UPDATE (status, snoozed_until, resolution, dismiss_reason, closed_at, updated_at, "
     "maybe_done) ON crm.items TO relance_web",
@@ -158,7 +163,8 @@ GRANTS = (
     # The owner confirms a purge through one function. The page shows only that one is running.
     "GRANT EXECUTE ON FUNCTION core.web_purge_scope(text, uuid), "
     "core.web_request_purge(text, uuid, text), "
-    "core.web_purge_contacts(integer, integer) TO relance_web",
+    "core.web_purge_contacts(integer, integer), "
+    "core.web_purge_people(uuid, integer) TO relance_web",
     "GRANT SELECT (id, kind, requested_at, cleared_at, failures) ON core.purges TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
@@ -173,10 +179,10 @@ GRANTS = (
     "GRANT SELECT, INSERT ON ingest.bridge_events TO relance_ingest",
     "GRANT SELECT, UPDATE (since, reads) ON ingest.bridge_cursor TO relance_ingest",
     # The worker writes queue state, system transitions and redactions. Without EXTRACTION_GRANTS
-    # it cannot create items or candidates, and it can never create notes. It reads message
-    # revisions to drop stale corrections. A body counts only as present or erased there: this
-    # role never needs to decrypt one. Candidate text is readable because expiry looks for text
-    # left to trim.
+    # it cannot create candidates, nor items except through the voice note rule below. It can never
+    # create notes. It reads message revisions to drop stale corrections. A body counts only as
+    # present or erased there: this role never needs to decrypt one. Candidate text is readable
+    # because expiry looks for text left to trim.
     "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge, relay TO relance_worker",
     # Its only write to messages: erase bodies that are old enough.
     "GRANT EXECUTE ON FUNCTION ingest.expire_bodies(timestamptz, integer, integer) "
@@ -195,6 +201,10 @@ GRANTS = (
     "GRANT SELECT ON crm.item_source_privacy, crm.item_sources, crm.correction_sources "
     "TO relance_worker",
     "GRANT INSERT ON crm.item_events TO relance_worker",
+    # The item rules without a model. The worker names messages, and the functions check consent
+    # and decide from what is stored.
+    "GRANT EXECUTE ON FUNCTION crm.raise_voice_note(uuid), "
+    "crm.flag_done_reactions(uuid, uuid[]) TO relance_worker",
     "GRANT SELECT (id, conversation_id, item_id, source_message_ids), DELETE "
     "ON crm.corrections TO relance_worker",
     "GRANT SELECT (id, conversation_id, status, subject, body, original_subject, original_body, "
@@ -219,6 +229,7 @@ GRANTS = (
     "crm.relay_toggle_ignored(uuid), knowledge.relay_add_note(text, text), "
     "knowledge.relay_count_notes(text), knowledge.relay_candidate_channel(bigint), "
     "knowledge.relay_decide_candidate(bigint, text, timestamptz, text) TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION core.relay_audit_command(text) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",
@@ -260,6 +271,10 @@ EXTRACTION_GRANTS = (
         "SELECT (from_me, author_key, sent_at, sent_ts_ms, quote_lost, erased_reason)",
         "ingest.messages",
     ),
+    # Whether a waiting message is from a VIP, which shortens its wait.
+    ("EXECUTE", "FUNCTION crm.vip_waiting(uuid, uuid[])"),
+    # Every model call is counted here first. The row comes from the migration.
+    ("SELECT (day, calls, later_day), UPDATE (day, calls, later_day)", "core.model_calls"),
     # Which messages the queue has not collected yet. Events hold no text.
     ("SELECT (seq, message_id)", "ingest.events"),
     (
@@ -286,7 +301,10 @@ EXTRACTION_GRANTS = (
     ("SELECT, INSERT, UPDATE", "knowledge.candidate_extracted_sources"),
     ("SELECT, INSERT", "knowledge.candidate_offers"),
     # Without this no draft can be stored, whatever the relay asks for.
-    ("EXECUTE", "FUNCTION relay.waiting_drafts(), relay.finish_draft(uuid, text)"),
+    (
+        "EXECUTE",
+        "FUNCTION relay.waiting_drafts(), relay.finish_draft(uuid, text), relay.refuse_draft(uuid)",
+    ),
 )
 
 

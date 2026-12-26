@@ -13,6 +13,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from relance.extraction.budget import CallBudget
 from relance.extraction.queue import Backlog, ExtractionQueue
 from relance.extraction.reader import IngestReader
 from relance.ingest.app import create_app as ingest_app
@@ -203,8 +204,13 @@ def test_settings_shows_queued_and_failed_segments_of_enabled_conversations() ->
         Backlog(off, 9, 0),
     ]
 
+    budget = MagicMock(spec=CallBudget, calls=200)
+    budget.spent_until.return_value = None
+
     def page(source: ExtractionQueue | None) -> str:
-        app = web_app(store, sessions, discovery, ["relance.example.test"], queue=source)
+        app = web_app(
+            store, sessions, discovery, ["relance.example.test"], queue=source, budget=budget
+        )
         with TestClient(app, base_url="https://relance.example.test") as client:
             client.cookies.set(SESSION, "fixture")
             return str(client.get("/settings").text)
@@ -213,6 +219,10 @@ def test_settings_shows_queued_and_failed_segments_of_enabled_conversations() ->
     assert "Synthetic &lt;queued&gt;" in text and "Queued · 1 message<" in text
     assert "Failed, waiting to retry · 5 messages, 3 failed" in text
     assert "Synthetic disabled" not in text and "9 message" not in text
+    assert "model calls" not in text
+    budget.spent_until.return_value = datetime(2026, 2, 4, tzinfo=UTC)
+    assert "limit of 200 model calls is reached" in page(queue)
+    assert "until 2026-02-04 00:00 UTC." in page(queue)
     queue.backlog.return_value = []
     assert "Nothing is queued." in page(queue)
     assert "Waiting for extraction" not in page(None)
@@ -233,6 +243,7 @@ def test_the_deployed_web_service_is_given_the_extraction_queue(
         "RELANCE_GATEWAY_ORIGIN": "http://gateway.invalid",
         "RELANCE_GATEWAY_DISCOVERY_TOKEN_FILE": str(secret),
         "RELANCE_WEB_HOSTS": "testserver",
+        "RELANCE_DAILY_MODEL_CALLS": "30",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("RELANCE_LABELLING", raising=False)
@@ -243,6 +254,7 @@ def test_the_deployed_web_service_is_given_the_extraction_queue(
     browser.from_env()
 
     assert isinstance(built.call_args.kwargs["queue"], ExtractionQueue)
+    assert built.call_args.kwargs["budget"].calls == 30
 
 
 def test_an_unverified_owner_is_logged_without_the_reason(

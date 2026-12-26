@@ -33,9 +33,9 @@ Document = dict[str, Any]
 # Keys a service may use. Anything else (privileged, pid, devices, volumes_from, sysctls and so
 # on) is refused until someone has looked at it.
 SERVICE_KEYS = frozenset(
-    "build cap_add cap_drop command cpus depends_on entrypoint environment healthcheck image "
-    "mem_limit network_mode networks pids_limit ports profiles read_only restart security_opt "
-    "tmpfs user volumes".split()
+    "build cap_add cap_drop command cpus depends_on entrypoint env_file environment healthcheck "
+    "image mem_limit network_mode networks pids_limit ports profiles read_only restart "
+    "security_opt tmpfs user volumes".split()
 )
 
 # Exceptions, each with its reason.
@@ -59,20 +59,28 @@ WRITABLE_MOUNTS = {
     ("postgres", "pgdata", "/var/lib/postgresql/data"): (BASE, "the database itself"),
     ("migrate", "field", "/run/relance/field"): (BASE, "the field key is created here once"),
     ("fake-signal", "signal-socket", "/run/fake-signal"): (BASE, "the simulator's socket"),
-    ("vault", "vault", "/run/relance/vault"): (BASE, "the notes the vault writes and removes"),
+    ("vault", "notes", "/run/relance/vault"): (BASE, "the notes the vault writes and removes"),
     ("web", "./data", "/app/data"): (
         LABELLING,
         "the eval set the owner labels; the parent is mounted so a linked data/eval stays a link",
     ),
     ("backup", BACKUP_DIR, "/run/relance/backups"): (BACKUP, "the encrypted backups"),
     ("initialize", "signal-socket", "/run/relance/socket"): (BASE, INITIALIZE_WRITES),
+    ("initialize", "notes", "/run/relance/vault"): (BASE, INITIALIZE_WRITES),
     **{
         ("initialize", name, f"/run/relance/{name}"): (BASE, INITIALIZE_WRITES)
         for name in (
             "gateway-ingest gateway-self gateway-send gateway-discovery ingest-read web-password "
-            "web-db ingest-db worker-db relay-db vault-db backup-db vault"
+            "web-db ingest-db worker-db relay-db vault-db backup-db"
         ).split()
     },
+}
+# Files on the host that Compose reads settings from: (service, file), with a reason as above.
+ENV_FILES = {
+    ("web", "./data/labelling.env"): (
+        LABELLING,
+        "empty; its absence stops Compose before it creates the target of a dangling link at data",
+    ),
 }
 HOST_PATHS = {
     (
@@ -86,6 +94,10 @@ HOST_PATHS = {
         "/run/relance/matrix-token",
     ): (BRIDGE, "the owner's access token"),
     ("web", "./data", "/app/data"): (LABELLING, "the eval set stays in the checkout"),
+    ("web", "./compose.labelling.yaml", "/run/relance/labelling-anchor"): (
+        LABELLING,
+        "read only, to show from inside that data is the checkout's own directory",
+    ),
     ("backup", BACKUP_DIR, "/run/relance/backups"): (
         BACKUP,
         "outside the volumes, so that removing the stack or its disk leaves the backups",
@@ -267,6 +279,9 @@ def mount_problems(
             yield f"writable mount {target}"
         if source not in volumes and not allowed(HOST_PATHS, key, layers):
             yield f"mounts a host path at {target}"
+    # The one string form only: a list or a mapping is refused.
+    if "env_file" in service and not allowed(ENV_FILES, (name, str(service["env_file"])), layers):
+        yield "reads settings from a host file"
 
 
 def network_problems(
@@ -276,8 +291,9 @@ def network_problems(
         if service["network_mode"] != "none" or "networks" in service:
             yield "network_mode is not none"
         return
-    # Without either, Compose joins the default network, which reaches the internet.
-    for network in service.get("networks", ["default"]):
+    # Without either, or with an empty list or mapping, Compose joins the default network, which
+    # reaches the internet.
+    for network in service.get("networks") or ["default"]:
         internal = (networks.get(network) or {}).get("internal") is True
         if not internal and not allowed(OUTBOUND, (name, network), layers):
             yield f"joins {network}, which is not internal"
@@ -295,6 +311,14 @@ def problems(document: Document, layers: tuple[str, ...] = (), folder: Path = RO
     volumes = document.get("volumes", {})
     # A driver option can turn a named volume into a mount of any host path.
     found += [f"volume {name}: has settings" for name, volume in volumes.items() if volume]
+    # podman finds a volume by the start of its name, so podman-compose takes `vault` for
+    # `vault-db`, creates it without the project label, and `down -v` leaves it on disk.
+    found += [
+        f"volume {name}: its name starts the name of volume {other}"
+        for name in volumes
+        for other in volumes
+        if other != name and other.startswith(name)
+    ]
     for name, service in document["services"].items():
         reasons = [
             *service_problems(name, service, folder),
@@ -303,6 +327,23 @@ def problems(document: Document, layers: tuple[str, ...] = (), folder: Path = RO
         ]
         found += [f"{name}: {reason}" for reason in reasons]
     return found
+
+
+@pytest.mark.parametrize(
+    ("removal", "project"),
+    [("podman compose down -v", "relance"), ("relance down -v", "relance-live")],
+)
+def test_a_documented_full_removal_also_removes_the_old_notes_volume(
+    removal: str, project: str
+) -> None:
+    # A stack upgraded without moving its notes keeps the unlabelled `vault` volume, and
+    # `down -v` leaves it. Unguarded, `volume rm` of an absent name can remove `vault-db`.
+    text = (ROOT / "docs" / "HUMAN_STEPS.md").read_text()
+    _, found, after = text.partition(f"\n{removal}\n")
+    assert found
+    section = "\n" + after.split("\n## ")[0]
+    guarded = f"podman volume exists {project}_vault && podman volume rm {project}_vault"
+    assert f"\n{guarded}\n" in section
 
 
 def test_the_search_finds_every_compose_file() -> None:
@@ -336,6 +377,8 @@ def test_every_exception_is_still_needed() -> None:
         mounts = document["services"][key[0]]["volumes"]
         assert key[1:] in [split_mount(mount)[:2] for mount in mounts], key
         assert key[1] not in document["volumes"]
+    for (name, file), (layer, _) in ENV_FILES.items():
+        assert found[layer][0]["services"][name]["env_file"] == file
     for (name, network), (layer, _) in OUTBOUND.items():
         document = found[layer][0]
         assert network in document["services"][name]["networks"]
@@ -449,8 +492,10 @@ def test_removing_any_one_setting_is_caught() -> None:
         {"ports": ["127.0.0.1:9000:9000"]},
         {"volumes": ["/var/run/docker.sock:/var/run/docker.sock:ro"]},
         {"volumes": ["pgdata:/backups"]},
-        {"volumes": [{"type": "bind", "source": "vault", "target": "/v", "read_only": True}]},
+        {"volumes": [{"type": "bind", "source": "notes", "target": "/v", "read_only": True}]},
         {"networks": ["frontend"]},
+        {"env_file": "./data/labelling.env"},
+        {"env_file": [{"path": ".env"}]},
         {"tmpfs": [TEMPORARY, "/app"]},
         {"tmpfs": "/app"},
     ],
@@ -469,6 +514,8 @@ def test_weakening_a_service_is_caught(added: Document) -> None:
     [
         {"image": "docker.io/library/alpine"},
         {"networks": None},
+        {"networks": []},
+        {"networks": {}},
     ],
 )
 def test_a_service_added_later_is_checked(added: Document) -> None:
@@ -484,10 +531,20 @@ def test_a_service_added_later_is_checked(added: Document) -> None:
 
 def test_network_and_volume_settings_are_checked() -> None:
     document = load(BASE)
-    document["volumes"]["vault"] = {"driver_opts": {"device": "/", "o": "bind"}}
+    document["volumes"]["notes"] = {"driver_opts": {"device": "/", "o": "bind"}}
     document["networks"]["database"]["driver"] = "host"
     document["include"] = ["elsewhere.yaml"]
     assert len(problems(document)) == 3
+
+
+@pytest.mark.parametrize("layer", [BASE, "all files"])
+def test_a_volume_name_that_starts_another_is_caught(layer: str) -> None:
+    document, layers, _ = configurations()[layer]
+    document = copy.deepcopy(document)
+    document["volumes"]["vault"] = {}
+    assert problems(document, layers) == [
+        "volume vault: its name starts the name of volume vault-db"
+    ]
 
 
 def test_an_unpinned_base_image_is_caught() -> None:

@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest.mock import MagicMock
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -51,6 +52,18 @@ def test_only_an_open_item_ages_out() -> None:
     with pytest.raises(InvalidTransition, match="current state"):
         sleeping = ItemState("snoozed", "fyi", OLD, NOW + timedelta(days=1))
         plan_transition(sleeping, Action.AGED_OUT, NOW)
+
+
+def test_a_clock_change_in_the_session_zone_does_not_move_the_ageing_time() -> None:
+    """psycopg returns times in the zone of the session, where a day can have 23 or 25 hours."""
+    zone = ZoneInfo("America/New_York")
+    for now in (datetime(2026, 11, 5, tzinfo=UTC), datetime(2026, 3, 12, tzinfo=UTC)):
+        week, minute = timedelta(hours=168), timedelta(minutes=1)
+        due = ItemState("open", "fyi", (now - week).astimezone(zone))
+        assert plan_transition(due, Action.AGED_OUT, now).status == "done"
+        early = ItemState("open", "fyi", (now - week + minute).astimezone(zone))
+        with pytest.raises(InvalidTransition, match="seven days"):
+            plan_transition(early, Action.AGED_OUT, now)
 
 
 @pytest.mark.parametrize(

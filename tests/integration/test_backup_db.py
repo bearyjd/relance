@@ -145,9 +145,10 @@ def contents(world: World) -> dict[str, list[str]]:
 def test_a_restore_brings_back_every_row_and_body(setup: Setup) -> None:
     world = setup.world
     world.rows("INSERT INTO relay.commands (received_ts_ms, verb, outcome) VALUES (1, 'done', 'x')")
+    world.sessions.record_failure(known_device=False)
     before = contents(world)
     # Nothing is compared between empty tables, except those named here.
-    empty = {"core.audit_log", "core.llm_calls", "core.purges", "core.extraction_pending"}
+    empty = {"core.llm_calls", "core.purges", "core.extraction_pending"}
     assert {table for table, rows in before.items() if not rows} <= empty
     path = setup.back_up()
 
@@ -163,6 +164,13 @@ def test_a_restore_brings_back_every_row_and_body(setup: Setup) -> None:
         assert connection.execute("SELECT * FROM core.web_sessions").fetchall() == []
     copy = setup.restored()  # Signs in once.
     after = contents(copy)  # Opens every encrypted column with the field key.
+    # The audit log is complete, and that sign-in came after its last entry.
+    log = "SELECT id, action FROM core.audit_log ORDER BY id"
+    *old_log, (last, action) = copy.rows(log)
+    assert old_log == world.rows(log) and old_log[-1][1] == "login.failed"
+    assert last > old_log[-1][0] and action == "login.succeeded"
+    copy.rows("DELETE FROM core.audit_log WHERE id = %s", last)
+    after["core.audit_log"] = contents(copy)["core.audit_log"]
     assert before.pop("core.web_sessions") and after.pop("core.web_sessions")
     assert before.pop("relay.drafts") and after.pop("relay.drafts") == []
     # The deliberate changes: the copy is marked, takes in no conversation, and sweeps the vault.
@@ -282,6 +290,9 @@ def test_a_restored_copy_stays_isolated_until_deletions_are_repeated(setup: Setu
     deploy.check_binding(setup.target)
     copy.finish()  # The vault confirms its part, which it could not do before.
     assert copy.left() == []
+    # The first request came after the backup, so the restored log knows only the repeated one.
+    asked = "SELECT object_id FROM core.audit_log WHERE action = 'contact.purge_requested'"
+    assert copy.rows(asked) == [(copy.dana_contact,)]
     with pytest.raises(BackupError, match="not an isolated restore"):
         backup.release(setup.target)
 

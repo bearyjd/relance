@@ -5,7 +5,7 @@
   <label>Search text <input name="term" type="search" minlength="2" maxlength="160" value="{{ term }}" required></label>
   <label>Conversation
     <select name="conversation">
-      <option value="">All items and notes</option>
+      <option value="">All items, notes and candidates</option>
       {% for row in conversations %}
         <option value="{{ row.id }}"{% if selected == row.id %} selected{% endif %}>{{ row.channel | channel_tag }}{{ row.title }}</option>
       {% endfor %}
@@ -31,6 +31,21 @@
     {% endfor %}
     </ul>
   {% endif %}
+  {% if results.candidates %}
+    <h2>Pending candidates</h2>
+    <ul class="messages">
+    {% for row in results.candidates %}
+      {# The review cursor is exclusive. This one makes the page start at this candidate. #}
+      {% set at, ref = (row.created_us, row.ref - 1) if row.ref > 1 else (row.created_us - 1, 1) %}
+      <li>
+        <strong>{{ row.channel | channel_tag }}{{ row.subject }}</strong>
+        <p>{{ row.body }}</p>
+        <a href="/conversations/{{ row.conversation_id }}">{{ row.channel | channel_tag }}{{ row.title }}</a>
+        {% if knowledge_enabled %}<a href="/knowledge?after={{ at }}-{{ ref }}">Review</a>{% endif %}
+      </li>
+    {% endfor %}
+    </ul>
+  {% endif %}
   {% if selected %}
     {% if results.messages %}
       <h2>Messages</h2>
@@ -45,6 +60,6 @@
     {% endif %}
     {% if results.scan_limited %}<p>Message search reached its scan, message size, or result limit.</p>{% endif %}
   {% endif %}
-  {% if not results.items and not results.notes and not results.messages %}<p>No matches.</p>{% endif %}
+  {% if not results.items and not results.notes and not results.candidates and not results.messages %}<p>No matches.</p>{% endif %}
 {% endif %}
 {% endblock %}

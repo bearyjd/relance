@@ -19,9 +19,9 @@
   <ul>{% for chat in page.shared %}<li>{{ chat.channel | channel_tag }}<bdi class="name">{{ chat.title }}</bdi>: {{ chat.messages }} {{ "message" if chat.messages == 1 else "messages" }}</li>{% endfor %}</ul>{% endif %}
   <p>An item or suggestion goes if any of this person's messages was used to make it, even if it is about somebody else.</p>
 {% endif %}
-{% if page.people is none %}<p>Contacts who wrote only here go too, unless one of your notes is about them. Listing them took too long.</p>{% endif %}
+{% if page.people is none %}<p>Contacts who appear only here go too, unless one of your notes is about them. Listing them took too long.</p>{% endif %}
 {% if page.people %}
-  <p>Contacts who wrote only here, unless one of your notes is about them:</p>
+  <p>Contacts who appear only here, unless one of your notes is about them:</p>
   <ul>{% for name in page.people %}<li><bdi class="name">{{ name }}</bdi></li>{% endfor %}</ul>
 {% endif %}
 <h2>What stays</h2>
@@ -46,6 +46,7 @@
 {% endif %}
 {% if page.incomplete %}<p role="status"><strong>Not every message could be checked for the name.</strong> There may be more matches. Search looks through one conversation at a time.</p>{% endif %}
 <ul>
+  <li>The <a href="/audit">activity log</a> keeps the ID of this {{ page.kind }} and counts, but no name or text.</li>
   <li>Disabled conversations are not searched for the name.</li>
   <li>Notes you sent with the <code>note</code> command are not linked to anyone, so they stay.</li>
   <li>Signal on your phone, highlights already sent, and copies you made of the vault, a WhatsApp export or a backup are out of reach.</li>

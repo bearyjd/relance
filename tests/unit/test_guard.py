@@ -16,6 +16,8 @@ START = {
     ".github/workflows/ci.yml": WORKFLOW,
     "ci/smoke.sh": "echo ok\n",
     "tests/smoke/check_a.sh": "true\n",
+    "Containerfile": "FROM python:3.12-slim@sha256:" + "a" * 64 + '\nCMD ["app"]\n',
+    "compose.yaml": "services:\n  db:\n    image: postgres:16@sha256:" + "a" * 64 + "\n",
 }
 
 
@@ -76,6 +78,10 @@ def verdict(tmp_path: Path, after: dict[str, str | None]) -> list[str]:
         {"tests/conftest.py": "def pytest_collection_modifyitems(items): ...\n"},
         {"eval/baseline.json": '{"ask": {"recall": NaN}, "false_close_rate": 0.02}'},
         {".github/workflows/ci.yml": WORKFLOW.replace("1" * 40, "2" * 40), "docs/S.sql": "x\n"},
+        {"compose.yaml": "services:\n  app:\n    image: stub\n"},
+        {"Containerfile": "FROM scratch\n"},
+        {"compose.override.yaml": "services: {}\n"},
+        {".env": "X=1\n"},
     ],
 )
 def test_weakening_is_refused(tmp_path: Path, after: dict[str, str | None]) -> None:
@@ -90,6 +96,8 @@ def test_weakening_is_refused(tmp_path: Path, after: dict[str, str | None]) -> N
         {"ci/coverage-floor.txt": "85\n"},
         {".github/workflows/ci.yml": WORKFLOW.replace("1" * 40, "2" * 40), "docs/n.md": "n\n"},
         {"tests/conftest.py": "import pytest\n"},
+        {"Containerfile": START["Containerfile"].replace("a" * 64, "b" * 64)},
+        {"compose.yaml": START["compose.yaml"].replace("16@", "19@").replace("a" * 64, "b" * 64)},
     ],
 )
 def test_ordinary_changes_pass(tmp_path: Path, after: dict[str, str | None]) -> None:

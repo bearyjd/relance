@@ -17,6 +17,7 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import DictRow
 
+from relance.db import audit
 from relance.db.fields import FieldProtector
 
 from .whatsapp_export import Export, Message, Platform
@@ -238,6 +239,7 @@ def import_export(
         for identifier, (line, _) in zip(ids, decided.new, strict=True)
     ]
     added = sum(body is not None for body in bodies)
+    skipped = len(export.messages) - added
     connection.execute(
         "SELECT ingest.web_import_messages(%s, %s, %s, %s, %s, %s::uuid[], %s::uuid[], "
         "%s::bigint[], %s::integer[], %s::text[], %b::bytea[], %s, %s::uuid[])",
@@ -246,7 +248,7 @@ def import_export(
             digest,
             owner,
             export.date_order,
-            len(export.messages) - added,
+            skipped,
             ids,
             [None if line.author == "me" else UUID(line.author) for line, _ in decided.new],
             [line.stamp for line, _ in decided.new],
@@ -256,6 +258,14 @@ def import_export(
             protector.key_version,
             decided.erase,
         ),
+    )
+    audit.append(
+        connection,
+        "conversation.imported",
+        conversation,
+        added=added,
+        skipped=skipped,
+        erased=len(decided.erase),
     )
 
 

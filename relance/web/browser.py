@@ -28,7 +28,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from relance.channels import channel_tag
 from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
+from relance.db import audit
 from relance.db.fields import FieldProtector, InvalidProtectedField
+from relance.extraction.budget import CallBudget, daily_calls
 from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
 from relance.extraction.queue import ExtractionQueue
@@ -189,6 +191,7 @@ def create_app(
     purges: Purges | None = None,
     bridge: bool = False,
     queue: ExtractionQueue | None = None,
+    budget: CallBudget | None = None,
 ) -> FastAPI:
     if not allowed_hosts or any(not host or "*" in host for host in allowed_hosts):
         raise ValueError("Configure explicit web hostnames")
@@ -320,12 +323,13 @@ def create_app(
             if not await asyncio.to_thread(sessions.take_attempt, known_device=known):
                 raise HTTPException(status_code=429, detail="Try again shortly")
             if not await to_thread.run_sync(sessions.password_matches, values["password"]):
+                await asyncio.to_thread(sessions.record_failure, known_device=known)
                 return login_page(request, denied=True)
             await asyncio.to_thread(sessions.clear_attempts, known_device=known)
             previous = await session(request)
             if previous:
                 await asyncio.to_thread(sessions.revoke, previous)
-            token = await asyncio.to_thread(sessions.create)
+            token = await asyncio.to_thread(sessions.create, known_device=known)
         response = RedirectResponse("/", 303)
         response.delete_cookie(LOGIN_CSRF, secure=True, httponly=True, samesite="lax")
         response.set_cookie(
@@ -956,6 +960,7 @@ def create_app(
                 for row in configured
                 if row["enabled"] and row["id"] in backlog
             ]
+        spent = None if budget is None else await asyncio.to_thread(budget.spent_until)
         return display(
             request,
             "settings.html",
@@ -973,6 +978,27 @@ def create_app(
             discovery_unavailable=unavailable,
             bridge_enabled=bridge,
             waiting=waiting,
+            calls=budget.calls if budget is not None and spent is not None else None,
+            spent=spent and f"{spent:%Y-%m-%d %H:%M %Z}",
+        )
+
+    @app.get("/audit")
+    async def audit_page(
+        request: Request, before: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None
+    ) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        entries, older = await asyncio.to_thread(
+            sessions.authorized_read, token, lambda tx: audit.page(tx, before)
+        )
+        return display(
+            request,
+            "audit.html",
+            title="Activity log",
+            csrf=sessions.csrf(token),
+            entries=entries,
+            older=older,
         )
 
     @app.post("/settings/enable")
@@ -1348,8 +1374,17 @@ def from_env() -> FastAPI:
         protector=protector,
         bridge=os.environ.get("RELANCE_MATRIX_BRIDGE") == "true",
         queue=ExtractionQueue(database),
+        budget=CallBudget(database, daily_calls()),
         # Off unless the owner asks for it. The file goes under this checkout's data/eval/.
-        labelling=Labelling(database, protector, LabelFile(ROOT.resolve().parents[1]))
+        # The overlay names its anchor mount, which shows a link at data from inside.
+        labelling=Labelling(
+            database,
+            protector,
+            LabelFile(
+                ROOT.resolve().parents[1],
+                Path(anchor) if (anchor := os.environ.get("RELANCE_LABELLING_ANCHOR")) else None,
+            ),
+        )
         if os.environ.get("RELANCE_LABELLING") == "true"
         else None,
     )

@@ -1,6 +1,6 @@
 # Relance design
 
-Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists the parts that do not exist yet, among them extraction with a real model. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see "Readings of the brief that need your yes".
+Status: **partly built.** This is the target design. [STATUS.md](STATUS.md) lists what does not exist yet, mainly extraction and drafts with a real model. Facts checked 2026-12-14 and 15. The brief is `BUILD_BRIEF.md`; where this document narrows it, see [Accepted readings of the brief](#accepted-readings-of-the-brief).
 
 ## Accepted readings of the brief
 
@@ -28,7 +28,7 @@ Taken literally, four statements in the brief cannot be met. The owner accepted 
 
 ## Components
 
-One image, several entrypoints. Everything except `signal-cli`, `postgres` and `ntfy` is `python -m relance.<module>`.
+One image, several entrypoints. Everything except `signal-cli`, `postgres`, `llm` and `ntfy` starts with `python -m relance.deploy` and its service name.
 
 ```mermaid
 flowchart LR
@@ -60,7 +60,7 @@ flowchart LR
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
 | `web` | UI | reach signal-cli |
 
-Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{fake-signal,corpus}`, `tests/{unit,integration,invariants,contract}`.
+Layout: `relance/{ingest,extraction,crm,knowledge,relay,web,db}`, `tools/{fake-signal,llm-runner}`, `tests/{unit,integration,invariants,smoke}`.
 
 ### Gateway (invariant 1, enforced by shape)
 
@@ -72,7 +72,17 @@ Layout: `relance/{common,ingest,extract,llm,crm,knowledge,relay,web}`, `tools/{f
 
 ### Delivery guarantee
 
-signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight. An ntfy alert on restart, so you know to glance at Signal, is planned and not built.
+signal-cli acknowledges to Signal's server once it has cached an envelope, not once Relance has stored it. Delivery from signal-cli to Relance is therefore **at most once**. The gateway subscribes (`--receive-mode=manual`) only while ingest and Postgres are healthy and buffers nothing on disk. A crash can lose the messages in flight.
+
+With an ntfy topic set, the gateway then publishes the fixed text `Relance: intake interrupted, check Signal`, so you know to glance at Signal. Three events count:
+
+- **The gateway starts.** What the previous process held is gone. A first start and a planned one look the same to it, so they count too.
+- **The ingest reader leaves the stream**: ingest stopped, or lost its database. Whatever it had not stored is gone, and only the gateway is still there to say so. An unexpected error in the stream counts the same.
+- **signal-cli drops an open subscription while the link alert is held back.** Normally the link alert says so at once, and this one stays silent. But the link alert is sent once until the next message arrives, so after one for silence it would say nothing. Failed attempts to reconnect do not count when nothing was on its way: signal-cli is not reached, or it answers the request to receive with an error before any message. If the connection breaks before that answer, or the answer makes no sense, messages may have been on their way, so that does count.
+
+A restart of the relay, worker or web service loses no incoming message on its way to ingest.
+
+The gateway keeps nothing on disk, so it cannot remember an earlier alert. The clock bounds them instead: an alert waits for the next full hour (UTC), and only the gateway running at that moment sends it. However often anything restarts, there is at most one an hour. The cost is a delay of up to an hour, and no alert for an hour whose end finds the gateway down. It is sent beside the message stream and tried once, so a slow or failing ntfy server holds up nothing.
 
 ### Splitting consumers
 
@@ -87,7 +97,7 @@ rolls back as a whole, so a restart resumes from the database.
 
 | Job | Every | Runs when |
 |---|---|---|
-| `collect`: ingest events into the extraction queue, applying erasures in the same transaction | 5 s | always |
+| `collect`: ingest events into the extraction queue, applying erasures and, with `RELANCE_CRM_ENABLED`, the [item rules](#item-rules) in the same transaction | 5 s | always |
 | `advance_purges`: up to 20 committed steps of the [purges](#purge) that are due | 5 s, also after a failure | always |
 | `wake_items`: snooze wake | 30 s | `RELANCE_CRM_ENABLED` |
 | `age_out_items`: `fyi` ageing | 10 min | `RELANCE_CRM_ENABLED` |
@@ -123,8 +133,28 @@ The worker's `/healthz`, reachable only on the internal
 database network, reports whether dispatch is `disabled` or `simulated`, the pending count and each job's failures and last
 success. Its status is `degraded` while a job is failing, or when a job has had no success for its
 interval plus 5 minutes, which also covers one that hangs. Without the overlay the worker's database role cannot insert
-items or candidates, and the process holds only its database password and the ingest read token. It can
-never insert notes.
+candidates, nor items except through the voice note rule below, and the process holds only its database password and the
+ingest read token. It can never insert notes.
+
+### Item rules
+
+Two rules work on items without a model, on a live account too. They need `RELANCE_CRM_ENABLED` and an
+enabled conversation. The worker calls `crm.raise_voice_note` and `crm.flag_done_reactions` with IDs only, and
+these database functions decide from the stored rows. It gets no right to read reactions or names.
+
+- **Voice note.** One from someone else in a direct chat raises one `fyi` item, "Voice note from" and the
+  contact's name at that time. Like any `fyi` it is in no highlight and ages out after 7 days. A message that an item already
+  cites raises nothing, so collecting its event again adds nothing. If the voice note is deleted first, there is
+  no item; if later, the item loses its text. Model prompts leave these items out, because the sender chose the name.
+- **Reaction.** Your own 👍 in any skin tone, ✅ or ✔️ on a message that an open or snoozed `ask` cites sets
+  "maybe done", in groups too. Other kinds of item, other emoji and other people's reactions do nothing. If you reacted before
+  the item existed, the reaction counts when extraction creates it or adds that message to it. It does not count if it is older than an
+  edit of the message, or than your last "still open", undo or reopen. One reaction counts at most once per item.
+- **Removing the reaction** leaves a mark that is already set, as the mark may rest on more than the reaction. You clear
+  it with Still open. A reaction removed before the worker has collected it, or before the item exists, counts for nothing.
+
+What happened while the CRM was off is not made up for, except that a reaction still in place counts when extraction
+creates its item or adds its message to one.
 
 ### Observability
 
@@ -139,7 +169,33 @@ its own log.
 internal networks; the web service, the only published port, does not. A failed segment is a
 conversation with queued messages for which a provider attempt has failed. Settings lists queued and
 failed segments of enabled conversations; the web role reads only the conversation and attempt count
-of that queue.
+of that queue. It also says when the [daily limit](#daily-limit-on-model-calls) holds them up.
+
+### Audit log
+
+`core.audit_log` records sign-ins and failed ones, enabling and disabling a conversation, its
+knowledge setting, export imports, contact merges and their undo, the VIP setting, each purge
+request, and each relay command that ran, by verb. Settings links to it. An entry is written in the transaction of its
+action, so neither exists without the other. A refused or failed command leaves none;
+`relay.commands` still records that it arrived.
+
+An entry holds an action from a fixed list, a conversation or contact ID, and the counts (below ten
+million) or flags that belong to that action. Table constraints name each of these and refuse anything
+else, so a new count needs a migration. Entries outlive a purge. No service role can write, change or
+remove a row directly. The web role adds one through `core.append_audit`, a [purge](#purge) request
+adds its own inside `core.web_request_purge`, and the relay can only call
+`core.relay_audit_command`, which takes a verb. Every database function searches
+`pg_temp` last, so a role cannot plant a temporary type or table that a function would then use with
+the owner's rights. A test checks this for each function, so a later migration must set it too.
+
+Anyone who reaches the login page can cause a failed sign-in. So at most 20 a day are recorded for
+browsers that signed in before and 20 for all others, and `core.append_audit` keeps only the newest
+1,000. It removes nothing else. The database allows a failure no other detail than that flag, so a
+compromised web process can push out at most 40 old failures a day. An attempt refused by the login
+limit is not checked, and not recorded.
+
+[Backups](#backups) hold the log. A restore brings back the entries up to the backup and numbers new ones
+after them. Later entries are lost, and the conversations that a restore disables get none.
 
 ### Containers
 
@@ -156,7 +212,7 @@ with its exact mount source and its reason. What stays writable or privileged:
 | `migrate` | root with the same three; writes the field key volume | it creates the field key in a root-owned volume and reads the 0400 database passwords. It reaches only the database network |
 | `vault`, `fake-signal` | write the vault volume and the simulator socket volume | that is their output |
 | `gateway`, `web`, and `ingest` with the bridge | a network that is not internal | the ntfy ping, the published UI port (loopback only, the only published port), the owner's homeserver |
-| overlays | host paths: the live signal-cli socket, the Matrix token, `data` (writable, for the eval set in `data/eval`), the backup directory (writable for `backup` only) | they live outside Compose |
+| overlays | host paths: the live signal-cli socket, the Matrix token, `data` (writable, for the eval set in `data/eval`) and, beside it, the labelling overlay's own file, read only, so that the app can refuse a `data` that is a link, the backup directory (writable for `backup` only) | they live outside Compose |
 
 ## Q1. Signal access
 
@@ -189,8 +245,8 @@ A message is identified by (conversation, author, sent timestamp).
 | Quote | Store **only** the target's author and timestamp. `quote.text` is discarded: a private reply can quote a group you never enabled. If the target was erased or never stored, only `messages.quote_lost` records that the reply quoted something. |
 | Link previews, contact cards | Discarded. A contact card is stored as `[contact card]`. |
 | Attachments | Never downloaded. Type, size and encrypted filename kept; the caption is the body. |
-| Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats. Transcription is out of scope, so asks inside voice notes are missed. |
-| Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. |
+| Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats: see [Item rules](#item-rules). Transcription is out of scope, so asks inside voice notes are missed. |
+| Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. See [Item rules](#item-rules). |
 | Edits | Body replaced, no history kept, segment re-extracted, derived items updated when the new proposal names them. |
 | Remote and admin deletes | Body erased, derived summaries and knowledge text redacted, sinks retracted. A tombstone handles a delete arriving first. |
 | Disappearing | **Kept after the timer** (owner's choice) and treated like any other message: normal retention, extraction and knowledge. The timer length is recorded and shown as a badge. |
@@ -209,7 +265,13 @@ A message is identified by (conversation, author, sent timestamp).
 
 Details, prompt, schema and metrics are in `EVAL.md`.
 
-- **When:** a conversation idle for 10 minutes, or 30 new messages. VIP or deadline-like text is to shorten the wait to 2 minutes; the worker does not do that yet.
+- **When:** a conversation idle for 10 minutes, or 30 new messages. The wait is 2 minutes if a waiting message is from a VIP or its text sounds urgent or names a deadline in one of a few forms, such as "by Friday", "this Friday", "by next week", "by Oct 5" or "by 5pm".
+  Fixed English phrases decide that (`URGENT` in `relance/extraction/schedule.py`), never a model, and
+  nothing about the text is stored or logged. The VIP mark is read at each check, so changing it
+  affects work that is already waiting. The worker cannot read contacts: `crm.vip_waiting` answers yes or no
+  for messages that wait in an enabled conversation. If the waiting text cannot be read, the normal wait applies.
+  A conversation gets the short wait at most once in 10 minutes, so a stream of urgent
+  messages is still batched. The worker keeps that in memory, and a restart forgets it.
   The durable cursor advances only with its pending-work and redaction transaction. Its input is the
   ingest feed, where a transaction lock serializes sequence assignment through commit. The initial
   cursor replays all visible events since zero. A restored deployment must preserve the matching
@@ -242,8 +304,8 @@ Details, prompt, schema and metrics are in `EVAL.md`.
   Model dispatch needs the same explicit ordering against allowlist changes and source deletion. A prepared
   snapshot is never an authorization to dispatch.
 - **Size limits:** serialized requests drop optional context before failing oversized new batches.
-  The scheduler must split a fresh batch when it hits this limit and surface individual bodies that
-  exceed the API limit. The model never receives a body cut at that limit.
+  The worker halves a fresh batch that hits this limit and defers a single message that is too long.
+  The model never receives a body cut at that limit.
 - **Output:** items, knowledge candidates and resolution proposals, validated against a strict schema.
 - **Source deletion:** model citations are for display and evidence validation. Privacy dependencies
   use every trusted message shown in a request, even when the model omits it from the citations.
@@ -257,7 +319,7 @@ Details, prompt, schema and metrics are in `EVAL.md`.
 - **Edits:** a proposal replaces an item's text only when it cites an edited message the text came from and names the item with `same_as` or repeats its text. An edit changes only its author's words: if the other side wrote an unchanged message behind the text, the proposal must cite it too, and the owner's unchanged words always keep a commitment's text. In a group, neither the old nor the new text may rest on a third person's message. A message that was only merged into the item later cannot replace its text. Any other proposal becomes a separate item and the old one stays open, because an edit can add a request.
 - **Rebuilding after an erased quote:** erasure removes the item's text, so a new proposal is matched by kind and person among the redacted items from that evidence, or against all of them if none fits. If all those were closed, it adds nothing. If one was still open, it is stored again, which can also bring back a closed sibling of the same kind and person.
 - **Knowledge re-runs:** `knowledge.candidate_extracted_sources` is the counterpart for candidates. Evidence an earlier pass took as new input, with its text unchanged, adds no candidate, whatever its wording or kind and whatever the owner decided. A rejection also covers any later proposal of its kind that cites only the same unchanged messages. An edited message is new evidence. After an erased quote, a candidate returns unless the matching ones were rejected or expired.
-- **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. The digest follows the brief: oldest first, plus everything due today.
+- **Score** (web "Today" order): `40*urgency + 30*vip + 20*min(age_days/14, 1) + 10*confidence`, urgency being 1.0 overdue, 0.8 today, 0.5 within 3 days, 0.2 later, 0 none. Equal scores show the oldest first. The score changes with the time, so the web works it out each time Today is read and writes nothing; the column `crm.items.score` is unused. The digest follows the brief instead: oldest first, plus everything due today.
 
 **Trade-off:** CI uses `FakeLLM`, so CI numbers prove the pipeline, not the model. Model quality is only known once you label real segments and run the eval locally.
 
@@ -354,9 +416,11 @@ disabled ones refuse. The web role has no write access to messages: two database
 
 - Message bodies, attachment filenames and correction examples: AES-256-GCM in the application, key from a podman secret. I chose this over pgcrypto so the key never appears in SQL or Postgres logs.
 - Summaries, notes and names: plaintext, protected by disk encryption, so they can be indexed.
-- **Search:** Postgres full-text over summaries and saved notes. Pending candidate search is
-  deferred with the candidate review lifecycle. The owner browser rechecks source erasure and renders
-  the selected records while holding their conversation locks. Message search scans up to 20,000
+- **Search:** Postgres full-text over summaries, saved notes and pending knowledge candidates. A
+  candidate is found only while the review page would show its text: pending, changed within 30
+  days, in an enabled conversation with knowledge consent, and with no source deleted or edited (retention alone hides nothing). Each
+  kind of result is capped at 50, without further pages. The owner browser rechecks source erasure and
+  renders the selected records while holding their conversation locks. Message search scans up to 20,000
   messages in one enabled conversation, with current consent checked before each batch is decrypted.
   The browser admits two simultaneous searches per worker. A scan skips encrypted bodies over 256
   KiB and indicates the limit in the results. Candidate-origin notes require recorded source links.
@@ -384,14 +448,18 @@ take too long are replaced by a note, so a large history never blocks the purge.
   own messages, unless someone else wrote there too. In groups only its messages and reactions go. A
   WhatsApp chat is its one-to-one conversation if it wrote or reacted there: a bridged room's ID names
   nobody, so one in which only you wrote is not linked to anyone, and the page says so.
-- **A conversation** goes whole, with the people who appear nowhere else.
+- **A conversation** goes whole, with the people who appear nowhere else. Someone you have a one-to-one
+  Signal chat with appears there, even if only you wrote in it. When a reaction is lost to a
+  delete, to retention or to the purge of the contact it answered, `ingest.former_reactors` keeps the IDs
+  of the conversation and of the person who had reacted, so that they still count as someone of that
+  conversation. Both IDs go with either of the two. The page names the contacts that go by these rules.
 - **Derived rows** go with any message that was used to make them, even as context: items, candidates,
   their notes, events and corrections. This is the rule remote erasure follows. Other people's replies
   stay and lose the reference to the message they quoted; `quote_lost` still says that they quoted one.
   A suggested reply that waits to be sent goes with its item.
 
-`core.web_request_purge` records the purge and detaches its target in one commit, after waiting for
-writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
+`core.web_request_purge` records the purge, adds the ID and the counts of contacts and conversations to the
+[audit log](#audit-log), and detaches its target in one commit, after waiting for writers under way. From then on the same person or conversation is new to ingest and cannot join the rows
 being purged. The request gives up after 4 seconds in all, and a step does too, because Signal ingest
 waits 5 seconds for a conversation and then loses the message. The worker's `advance_purges` job calls `core.advance_purge`, which commits up to 100 messages at a
 time with everything derived from them, and picks its rows by what is left. An interrupted purge therefore
@@ -407,7 +475,8 @@ them, and the worker deletes them once the position has moved on. After a comple
 A message the bridge had not stored before the purge is a new one, like a Signal message still on its way.
 
 `tests/integration/test_purge_db.py` reads tables and columns from the catalogue. A new column that is
-neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge.
+neither seeded with a canary nor excused by name fails it, and so does a canary that outlives a purge. The
+audit log may keep the IDs of purged conversations and contacts, and the test checks that it keeps nothing else.
 
 ### Backups
 
@@ -450,10 +519,36 @@ neither seeded with a canary nor excused by name fails it, and so does a canary 
 | Probed 2026-12-15 | 0 tools, 0 MCP servers | could not read a test file; its code-execution call failed closed |
 
 - **Containment does not rest on flags.** The `llm` container has no database, signal socket, body key or data mount; read-only root; empty working directory on tmpfs; no transcripts on persistent disk.
-- **Limits.** Usage is shared with your own interactive use, and each Codex call carried about 20k tokens of overhead in the probe. Segments are batched, a daily call budget applies, and a limit error queues work with backoff. A queued segment is shown in Settings, never dropped. Sonnet 5.5 or Haiku 5.5 use less of the Claude limit if Opus proves too much.
+- **Limits.** Usage is shared with your own interactive use, and each Codex call carried about 20k tokens of overhead in the probe. Segments are batched, model calls have a [daily limit](#daily-limit-on-model-calls), and a limit error queues work with backoff. A queued segment is shown in Settings, never dropped. Sonnet 5.5 or Haiku 5.5 use less of the Claude limit if Opus proves too much.
 - **Terms.** Anthropic says subscription sign-in is for [ordinary use of its own apps](https://code.claude.com/docs/en/legal-and-compliance), that developers building services should use API keys, and that it does not stop a user signing in to the unmodified CLI with their own subscription. `claude -p` [currently draws on plan limits](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan). OpenAI calls API keys [the right default for automation](https://learn.chatgpt.com/docs/non-interactive-mode), allows ChatGPT sign-in on trusted private runners, and says not to use it in public-repository CI. A personal service with your own credentials looks permitted to us but is a judgment call that either vendor can change. Anyone else running Relance must sign in with their own accounts. `ollama` is the exit.
 - **Training and retention.** Consumer accounts may be used for training unless you turn it off: [Claude privacy settings](https://claude.ai/settings/data-privacy-controls) (30-day retention when off, 5 years when on) and ChatGPT's "Improve the model for everyone", which [also covers Codex](https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance). Turn both off before linking.
 - **CI never has these credentials.** It uses `FakeLLM`.
+
+### Daily limit on model calls
+
+`RELANCE_DAILY_MODEL_CALLS` (default 200, from 10 to 100000) limits extraction and drafts together. A
+service does not start with any other value.
+
+- **Counting.** `core.model_calls` holds one count and the day it is for. A worker locks that row and commits the call
+  before it asks the model. Every attempt counts: a second try after an invalid answer, a batch split because
+  its answer was full, and a retry after a crash. If the count cannot be committed, no call is made. So a crash
+  can waste a call and never adds one. A restored backup brings back its older count.
+- **Extraction over the limit.** The segment's lease is released. The work keeps its place, its retry time and
+  its attempts, and later passes claim nothing until the next day. Settings gives the limit and the time
+  when it ends. The worker logs `model_calls_used_up` once.
+- **Drafts over the limit.** `draft N` is answered with "No draft for item 12: today's model calls are used up.
+  Ask again tomorrow." Such a request is not kept.
+- **The day** is the calendar day in the owner's time zone (`TIMEZONE` in `relance/extraction/schedule.py`, UTC), so it
+  has 23 or 25 hours where summer time starts or ends. Only a later day starts at zero: a clock that goes back
+  keeps the count. A clock that was far ahead blocks calls until the end of tomorrow at most: the worker's next
+  check saves tomorrow in place of the wrong day. It also keeps the replaced day in `later_day` until a new day
+  starts. If the clock was in fact wrong when it went back, the count still holds once it returns to that day. The
+  two cases look the same when the clock was exactly two days ahead, so calls are then blocked for one day more. A
+  clock that jumps ahead starts a new day early, also when it moves from one wrong day to another.
+- **At least 10** calls, because one segment can need that many: 30, 15, 7, 3 and then 1 message, each asked twice.
+
+Nothing outside the worker's own loops calls a model. A provider added later must take a call from
+`CallBudget` in the same way.
 
 Claude Code's structured-output option adds `StructuredOutput` to the session's
 tool list. Relance's Claude adapter keeps the required empty tool list by asking
@@ -520,7 +615,8 @@ setting, and without it the worker has no right to store a draft.
 2. **Writing.** The worker reads the messages the item cites through `IngestReader` and gives only those
    to `FakeLLM`. The database stores the reply, once, if the request still stands.
 3. **Sending.** The relay deletes the row, takes its text and records the outbound message in one
-   transaction, then posts to Note to Self. Links become `[link]`. If there is no draft it says so.
+   transaction, then posts to Note to Self. Links become `[link]`. If there is no draft it says so, and
+   why if the [daily limit](#daily-limit-on-model-calls) is reached.
 
 - **A request stands** for 5 minutes, while consent, the item and every message behind it are unchanged.
   An edit, an erasure, retention, `done`, or turning the conversation off and on again ends it. Both the
@@ -540,7 +636,7 @@ setting, and without it the worker has no right to store a draft.
 
 The vault is the only sink; the owner decided against a webhook. The `vault` service runs one job,
 `deliver_vault`, every 5 seconds on the worker's job runner. It is a separate process because it is
-the only one that mounts the vault volume, and its database role can read a note only through
+the only one that mounts the vault volume (`notes`), and its database role can read a note only through
 `knowledge.claim_vault_delivery`, and the IDs of live notes through `knowledge.vault_known_notes`.
 
 - **Files.** One Markdown file per note: `people/` for notes on a contact and `person_fact`

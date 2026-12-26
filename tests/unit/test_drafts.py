@@ -94,6 +94,7 @@ def test_the_worker_answers_each_request_once(
         Request(number, SCOPE, "ask", [SOURCE]) for number in numbers
     ]
     monkeypatch.setattr("relance.extraction.drafts.psycopg.connect", connect)
+    monkeypatch.setattr("relance.extraction.drafts.CallBudget", MagicMock())
     ingest = MagicMock()
     ingest.snapshot = AsyncMock(
         side_effect=[
@@ -189,7 +190,7 @@ def test_taking_a_draft_records_the_message_in_the_same_transaction(
     assert store.take_draft() is None and execute.call_count == 1
     for reply, version in (("Example", "v"), (None, None)):
         connect.reset_mock()
-        fetchone.side_effect = [(12, "signal", "v", reply), (7,)]
+        fetchone.side_effect = [(12, "signal", "v", reply, False), (7,)]
         assert store.take_draft() == (7, TakenDraft(Ref("item", 12), "signal", reply))
         assert connect.call_count == 1
         written = [call.args[1] for call in execute.call_args_list if len(call.args) > 1]
@@ -248,7 +249,8 @@ def test_a_draft_is_requested_only_for_an_unchanged_active_item(
 
     def execute(query: str, params: tuple[object, ...]) -> MagicMock:
         calls.append(query)
-        assert params[0] == 12
+        audited = "relay_audit_command" in query
+        assert params == ("draft",) if audited else params[0] == 12
         row: dict[str, Any] | None = {"requested": requested}
         if "relay_lock_item" in query:
             row = None if locked is None else dict(locked)
@@ -263,6 +265,7 @@ def test_a_draft_is_requested_only_for_an_unchanged_active_item(
     reply = runner.run(command, ())
     assert reply.text == text
     assert any("request_draft" in query for query in calls) == (requested is not None)
+    assert any("relay_audit_command" in query for query in calls) == bool(requested)
 
 
 @pytest.mark.parametrize("drafts", [False, True])
