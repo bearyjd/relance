@@ -69,6 +69,7 @@ After that run, on 26 December:
 | [#108](https://github.com/bearyjd/relance/pull/108) | Simulator only: more ways to name a deadline end the wait early |
 | [#109](https://github.com/bearyjd/relance/pull/109) | Tests for the short wait and for document paths that start with `./` |
 | [#15](https://github.com/bearyjd/relance/pull/15), [#73](https://github.com/bearyjd/relance/pull/73) | Dependency updates |
+| [#111](https://github.com/bearyjd/relance/pull/111) | Gate change: `guard` covers every Containerfile and Compose file, and the protection script requires `eval` |
 
 Reviews in this run were done by fresh Claude agents, not by Codex or any other independent model family.
 A pull request got at most three rounds; the owner allowed up to three more each for #61, #74, #80 and #95. The reports are
