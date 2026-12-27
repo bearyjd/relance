@@ -1,6 +1,6 @@
 # Status
 
-As of 26 December 2026, `main` at `d764c47`. Every check that runs on `main` passed there. `guard` runs only on
+As of 27 December 2026, `main` at `3221a33`. Every check that runs on `main` passed there. `guard` runs only on
 pull requests.
 
 **In short:** Relance can store Signal conversations you choose, import WhatsApp exports, search them,
@@ -60,7 +60,7 @@ Since [#77](https://github.com/bearyjd/relance/pull/77):
 | [#103](https://github.com/bearyjd/relance/pull/103) | The 30 day review window no longer depends on a session's time zone |
 | [#104](https://github.com/bearyjd/relance/pull/104) | The labelling page refuses a `data` that is a link |
 
-After that run, on 26 December:
+After that run, on 26 and 27 December:
 
 | PR | What it changed |
 |---|---|
@@ -69,6 +69,7 @@ After that run, on 26 December:
 | [#108](https://github.com/bearyjd/relance/pull/108) | Simulator only: more ways to name a deadline end the wait early |
 | [#109](https://github.com/bearyjd/relance/pull/109) | Tests for the short wait and for document paths that start with `./` |
 | [#15](https://github.com/bearyjd/relance/pull/15), [#73](https://github.com/bearyjd/relance/pull/73) | Dependency updates |
+| [#111](https://github.com/bearyjd/relance/pull/111) | Gate change: `guard` covers every Containerfile and Compose file, and the protection script requires `eval` |
 
 Reviews in this run were done by fresh Claude agents, not by Codex or any other independent model family.
 A pull request got at most three rounds; the owner allowed up to three more each for #61, #74, #80 and #95. The reports are
@@ -105,12 +106,12 @@ migrations to it.
 
 ## Known defects on `main`
 
-Two are known. Both are in gate files, so only the owner can fix them.
+Two are known, both in the merge checks.
 
 | Defect | Effect |
 |---|---|
-| **Medium:** `guard` does not protect `compose.backup.yaml` and `compose.extraction.yaml`, which the smoke test also runs | A pull request can make the backup or extraction smoke check test a stand-in. #13 closed this for `Containerfile` and `compose.yaml` only |
-| `ci/protect-main.sh` does not list the `eval` check | Running it makes `eval` optional. HUMAN_STEPS.md says how to put it back |
+| **Medium:** `guard` does not protect other files the smoke test runs, such as `demo.sh` and `tools/fake-signal/` | A pull request can empty the end-to-end demo or its check of what was sent, and the smoke test still passes |
+| **Medium:** `guard` accepts a new smoke script, and the smoke test runs it beside the existing ones | A new script can change what the later checks find. Read any added under `tests/smoke/` |
 
 Not built from [DESIGN.md](DESIGN.md): extraction and drafts with a real model. The webhook sink is waived: the owner chose vault-only output.
 

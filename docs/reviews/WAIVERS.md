@@ -272,12 +272,12 @@ reason given.
 
 ## Merge checks (#13)
 
-Found in the third review round of #2. Fixed in #13, merged by the owner on 26 December 2026, except for the last point:
+Found in the third review round of #2. Fixed in #13, merged by the owner on 26 December 2026, and in a later gate change:
 
 - The `invariants` job runs the base branch's tests in the base branch's own environment.
-- `ci/guard.py` treats `Containerfile`, `compose.yaml`, its override and `.env` as gate files. Only a moved pin passes.
-- **Open, medium:** `Containerfile.llm` and the other Compose files are not on its list. The smoke test also runs
-  `compose.backup.yaml` and `compose.extraction.yaml`, so a pull request can still make those checks test a stand-in.
+- `ci/guard.py` treats every Containerfile and Compose file, and `.env`, as a gate file. Only a moved pin passes.
+- **Open, medium:** the smoke test also runs `demo.sh` and `tools/fake-signal/`, which `guard` does not protect.
+- **Open, medium:** `guard` accepts a new smoke script under `tests/smoke/`, and `ci/smoke.sh` runs it beside the others.
 
 ## Commands and relay (#58, #62, #66, #70)
 
@@ -521,5 +521,3 @@ All of this runs only in the simulator today.
   reason is good, and it does not open external links or read the old review reports. Outside the section for
   criteria it recognises one only by its checkbox or number. It does not read the website, `docs/index.html`, whose
   status and risk sections must be updated by hand.
-- `ci/protect-main.sh` leaves `eval` out of the required checks. It is a gate file, so HUMAN_STEPS.md tells the
-  owner to add it back after running the script.
