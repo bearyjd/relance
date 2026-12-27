@@ -26,7 +26,7 @@ from .output import ExtractionOutput
 from .pipeline import ExtractionPipeline
 from .provider import LLMProvider
 from .reader import IngestReader, IngestReadError
-from .schedule import NORMAL_IDLE, TIMEZONE, is_urgent
+from .schedule import MAX_BATCH, NORMAL_IDLE, TIMEZONE, is_urgent
 from .window import MAX_OPEN_ITEMS, OpenReference, UnavailableWindow, Window, build_window
 
 logger = logging.getLogger(__name__)
@@ -43,7 +43,9 @@ class Extractor:
         crm: bool,
         knowledge: bool,
         calls: int = DEFAULT_CALLS,
+        max_jobs: int = MAX_BATCH,
     ) -> None:
+        self._max_jobs = max_jobs
         self._url = url
         self._ingest = ingest
         self._corrections = CorrectionStore(url, protector)
@@ -104,6 +106,10 @@ class Extractor:
 
     async def _segment(self, lease: Lease) -> bool:
         try:
+            if len(lease.jobs) > self._max_jobs:
+                lease = await asyncio.to_thread(self._leases.narrow, lease, self._max_jobs)
+                # The rest keeps its short wait: the urgent message may be among it.
+                self._early.pop(lease.conversation, None)
             while (read := await self._read(lease)) is None:
                 half = len(lease.jobs) // 2
                 lease = await asyncio.to_thread(self._leases.narrow, lease, half)
@@ -211,7 +217,15 @@ def local(
 ) -> Extractor:
     """An extractor for a model served on this computer's loopback address."""
     # Imported here, so that a simulator loads no code that can open a connection to a model.
-    from .local import local_provider
+    from .local import MAX_NEW_PER_PASS, local_provider
 
-    provider = local_provider(model)
-    return Extractor(url, ingest, protector, provider, crm=crm, knowledge=knowledge, calls=calls)
+    return Extractor(
+        url,
+        ingest,
+        protector,
+        local_provider(model),
+        crm=crm,
+        knowledge=knowledge,
+        calls=calls,
+        max_jobs=MAX_NEW_PER_PASS,
+    )

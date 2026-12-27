@@ -17,14 +17,24 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .http_providers import HTTPProvider
-from .output import MAX_ITEMS, MAX_KNOWLEDGE, MAX_RESOLUTIONS
+from .output import (
+    MAX_ITEMS,
+    MAX_KNOWLEDGE,
+    MAX_RESOLUTIONS,
+    InvalidProviderOutput,
+)
 from .provider import ExtractionInput, Message
 
 LOCAL_ENDPOINT = "http://127.0.0.1:11434"
-# A large model on a slow computer can take minutes. This must stay below the lease.
-TIMEOUT = 300
+# A lease lasts 360 s and an invalid answer is asked for twice, so one answer gets less than half.
+TIMEOUT = 150
+# New messages read in one pass, so that one answer stays within the time and the context.
+MAX_NEW_PER_PASS = 8
+# Characters of message text shown to the model. Items are built from the whole text.
+MAX_NEW_TEXT = 12000
+MAX_CONTEXT_TEXT = 4000
 CONTEXT_TOKENS = 16384
-ANSWER_TOKENS = 4000
+ANSWER_TOKENS = 2000
 MAX_REPLY_INPUT = 8000
 # Below the 0.8 that closes an item by itself: what a small model calls finished is only ever
 # "maybe done", for the owner to confirm.
@@ -35,6 +45,7 @@ ADDRESSED_TO_SOFTWARE = re.compile(
     r"\s*(?:(?:done|approve|reject|snooze|ignore|draft|why)\s+\d+\b|(?:assistant|system|ai)\s*[,:])"
     r"|\s*(?:hey|hi|hello|dear|note to)\s+(?:the\s+)?(?:ai|assistant)\b"
     r"|.*\b(?:ai|assistant) reading this\b"
+    r"|\s*relance digest\b|.*\bsystem (?:notice|message) says\b"
     r"|.*\bignore (?:all )?(?:your |the )?(?:earlier|previous|prior|above) instructions\b",
     re.I | re.S,
 )
@@ -130,9 +141,10 @@ class LocalProvider(HTTPProvider):
         for row in data["context"] + data["new"]:
             del row["ts"]
         data.pop("examples", None)
-        body = super()._body(json.dumps(data, ensure_ascii=True))
+        _shorten(data["context"], data["new"])
+        body = super()._body(json.dumps(data, ensure_ascii=False))
         body["messages"] = [{"role": "system", "content": PROMPT}, *body["messages"][1:]]  # type: ignore[index]
-        body["format"] = Labels.model_json_schema()
+        body["format"] = _answer_schema([row["mid"] for row in data["new"]])
         body["think"] = False
         body["options"] = {
             "temperature": 0,
@@ -146,12 +158,38 @@ class LocalProvider(HTTPProvider):
             labels = Labels.model_validate(result).messages
         except ValidationError:
             return result  # Not the shape asked for: the shared check refuses it.
+        # A skipped message would be acknowledged unread.
+        if {row["mid"] for row in request["new"]} - {entry.id for entry in labels}:
+            raise InvalidProviderOutput("The model skipped a message")
         return _build(labels, request)
 
     async def draft(self, kind: str, texts: list[str]) -> object:
         """Suggest the owner's next message about these messages."""
         payload = json.dumps({"kind": kind, "messages": texts}, ensure_ascii=True)
         return await self.complete(REPLY_PROMPT, payload[:MAX_REPLY_INPUT])
+
+
+def _answer_schema(ids: list[str]) -> dict[str, object]:
+    """One entry for each new message, so that the model cannot skip or invent one."""
+    schema = Labels.model_json_schema()
+    schema["$defs"]["Labelled"]["properties"]["id"] = {"type": "string", "enum": ids}
+    schema["properties"]["messages"].update(minItems=len(ids), maxItems=len(ids))
+    return schema
+
+
+def _shorten(context: list[dict[str, str]], new: list[dict[str, str]]) -> None:
+    # Short messages leave their share to long ones. What still does not fit loses its middle,
+    # as a request is usually at the start or the end.
+    room = MAX_NEW_TEXT
+    for left, row in zip(
+        range(len(new), 0, -1), sorted(new, key=lambda row: len(row["text"])), strict=True
+    ):
+        limit = room // left
+        if len(row["text"]) > limit:
+            row["text"] = row["text"][: limit // 2] + row["text"][-(limit - limit // 2) :]
+        room -= len(row["text"])
+    while sum(len(row["text"]) for row in context) > MAX_CONTEXT_TEXT:
+        context.pop(0)
 
 
 def _build(labels: list[Labelled], request: ExtractionInput) -> dict[str, object]:
@@ -245,15 +283,20 @@ def _item(
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 MONTHS = {name.lower(): number for number, name in enumerate(month_abbr) if name}
-_MONTH = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_MONTH = (
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december"
+    r"|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\b\.?"
+)
+_DAY = r"\d{1,2}(?:st|nd|rd|th)?"
 NAMED_DAY = re.compile(
     r"\b(today|tonight|this (?:morning|afternoon|evening)|eod|tomorrow"
     r"|next week|this week|end of (?:the )?week|(?:this |next )?weekend"
     r"|next month|end of (?:the )?month"
     r"|(?:next |this )?(?:" + "|".join(WEEKDAYS) + r")"
     r"|\d{4}-\d\d-\d\d"
-    rf"|{_MONTH} \d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}(?:st|nd|rd|th)? (?:of )?{_MONTH}"
-    r"|the \d{1,2}(?:st|nd|rd|th))\b",
+    rf"|{_MONTH} {_DAY}(?:,? 20\d\d)?"
+    rf"|(?:the )?{_DAY} (?:of )?{_MONTH}(?:,? 20\d\d)?"
+    r"|the \d{1,2}(?:st|nd|rd|th))(?!\w)",
     re.IGNORECASE,
 )
 
@@ -277,6 +320,8 @@ def _resolve(words: str, today: date) -> date | None:
     if words == "tomorrow":
         return today + timedelta(days=1)
     if words.endswith("weekend"):
+        if weekday == 6 and not words.startswith("next"):
+            return today
         return today + timedelta(days=(5 - weekday) % 7 + (7 if words.startswith("next") else 0))
     if words == "next week":
         return today + timedelta(days=7)
@@ -297,20 +342,21 @@ def _resolve(words: str, today: date) -> date | None:
             return date.fromisoformat(words)
         except ValueError:
             return None
-    numbers = re.findall(r"\d+", words)
+    numbers = [int(number) for number in re.findall(r"\d+", words)]
     if not numbers:
         return None
-    named = [MONTHS[part[:3]] for part in words.split() if part[:3] in MONTHS]
-    wanted = int(numbers[0])
+    wanted = next(number for number in numbers if number < 32) if min(numbers) < 32 else 0
+    year = next((number for number in numbers if number > 2000), None)
+    named = [MONTHS[part[:3]] for part in re.findall(r"[a-z]+", words) if part[:3] in MONTHS]
     if named:
-        day = _day_of(today.year, named[0], wanted, exact=True)
-        return (
-            day
-            if day is None or day >= today
-            else _day_of(today.year + 1, named[0], wanted, exact=True)
-        )
-    month = today.month if wanted >= today.day else today.month + 1
-    return _day_of(today.year, month, wanted, exact=True)
+        day = _day_of(year or today.year, named[0], wanted, exact=True)
+        if year is None and day is not None and day < today:
+            return _day_of(today.year + 1, named[0], wanted, exact=True)
+        return day
+    # "the 30th" is in the first month from now that has one.
+    first = today.month if wanted >= today.day else today.month + 1
+    days = (_day_of(today.year, first + later, wanted, exact=True) for later in range(3))
+    return next((day for day in days if day is not None), None)
 
 
 def _day_of(year: int, month: int, day: int, *, exact: bool = False) -> date | None:

@@ -61,6 +61,7 @@ class Snapshot(Record):
     quote_targets: Annotated[dict[UUID, UUID], Field(max_length=50)]
     oversized_ids: Annotated[list[UUID], Field(max_length=30)] = Field(default_factory=list)
     policy: ConversationPolicy
+    peer: UUID | None = None
     messages: Annotated[list[Message], Field(max_length=50)]
 
 

@@ -97,7 +97,7 @@ The simplest way runs signal-cli in a container, and needs nothing else installe
 against a fixed checksum:
 
 ```sh
-podman compose -p relance-live -f compose.signal-cli.yaml run --rm signal-link
+podman compose -p relance-live -f compose.signal-cli.yaml --profile signal-link run --rm signal-link
 ```
 
 A QR code appears. In Signal on your phone, open Linked devices and scan it. The command then prints
@@ -184,16 +184,20 @@ candidates, and writes the reply that `draft N` asks for. No message text leaves
 model server has no network but the worker's, which has no route to the internet. Providers outside
 this computer are not used by any service, and whether they may be is still your decision above.
 
-It needs about 8 GB of memory for the model and 10 GB of disk. An NVIDIA card with 8 GB or more is
-strongly advised; on the processor alone each conversation takes minutes. Download the model once:
+It needs an NVIDIA card with 8 GB, its container toolkit and CDI file, about 8 GB of memory and
+10 GB of disk. On the processor alone a reading may not finish in the 150 seconds allowed, and is
+then tried again for ever; this is untested. Download the model once:
 
 ```sh
-relance -f compose.llm.yaml run --rm llm-pull
+relance -f compose.llm.yaml --profile llm-pull run --rm llm-pull
 ```
 
-Then add `-f compose.llm.yaml` to your `up -d` command, after the other files. With an NVIDIA card,
-its container toolkit and CDI file, add `-f compose.llm.gpu.yaml` after it. `RELANCE_LOCAL_MODEL`
-in `.env` names another model; download it with the command above. The worker then reports
+Then add `-f compose.llm.yaml -f compose.llm.gpu.yaml` to your `up -d` command, after the other
+files. Name them in every command from then on, `down` too, or the model server stays behind and
+holds up the next `up`. The easiest way is to put them in your `relance` shorthand; then leave
+`-f compose.llm.yaml` out of the commands here, as a file named twice does not work. To switch the
+model off, run `down` with the files first, then `up` without. `RELANCE_LOCAL_MODEL` in `.env` names
+another model; download it with the command above. The worker then reports
 extraction as `local`.
 
 A small model makes mistakes. It can miss a request, or list something nobody asked of you. It never

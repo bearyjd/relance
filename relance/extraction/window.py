@@ -180,6 +180,8 @@ def build_window(
         *(row["who"] for row in prompt_items),
     }
     participants = {alias: identity for alias, identity in participants.items() if alias in used}
+    if policy.type == "direct" and list(participants) == ["me"]:
+        participants["p1"] = snapshot.peer
     request["participants"] = list(participants)
     shown = examples[: len(request["examples"])]
     return Window(

@@ -751,7 +751,18 @@ class IngestStore:
                 if len(message["text"]) > MAX_WINDOW_BODY_CHARS:
                     oversized_ids.append(message["id"])
                     message["text"] = None
+            # Named even when only the owner has written lately, so their request is not lost.
+            peer = connection.execute(
+                "SELECT identity.id FROM ingest.identities identity "
+                "JOIN ingest.conversations conversation "
+                "ON conversation.channel = identity.channel "
+                "AND conversation.external_id = identity.value "
+                "WHERE conversation.id = %s AND conversation.type = 'direct' "
+                "AND identity.kind = 'aci'",
+                (conversation,),
+            ).fetchone()
             return {
+                "peer": None if peer is None else peer["id"],
                 "conversation_id": conversation,
                 "captured_at": captured_at,
                 "knowledge_generation": generation,
