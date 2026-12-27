@@ -125,6 +125,8 @@ OUTBOUND = {
 SHARED_NETWORKS = {
     ("llm", "service:worker"): (LLM, "the worker reaches the model on loopback; neither gets out"),
 }
+# A root filesystem that must be writable: (service, device that needs it).
+WRITABLE_ROOT = {("llm", "nvidia.com/gpu=all"): (LLM_GPU, "NVIDIA's hook writes links into it")}
 # Host devices: (service, device).
 DEVICES = {("llm", "nvidia.com/gpu=all"): (LLM_GPU, "the GPU that runs the model")}
 # In memory, so writable under a read-only root.
@@ -274,7 +276,10 @@ def service_problems(
             yield "is listed as running as root but does not"
     elif not re.fullmatch(r"[1-9]\d*:[1-9]\d*", user):
         yield "does not set a non-root user and group"
-    if service.get("read_only") is not True:
+    needed = any(
+        allowed(WRITABLE_ROOT, (name, device), layers) for device in service.get("devices", [])
+    )
+    if service.get("read_only") is not True and not needed:
         yield "root filesystem is writable"
     if service.get("cap_drop") != ["ALL"]:
         yield "does not drop all capabilities"
@@ -454,7 +459,14 @@ def test_an_exception_allows_only_its_own_source(service: str, mount: str) -> No
 
 
 def test_an_overlay_exception_does_not_hold_without_the_overlay() -> None:
-    exceptions = (WRITABLE_MOUNTS, HOST_PATHS, OUTBOUND, SHARED_NETWORKS, DEVICES)
+    exceptions = (
+        WRITABLE_MOUNTS,
+        HOST_PATHS,
+        OUTBOUND,
+        SHARED_NETWORKS,
+        DEVICES,
+        WRITABLE_ROOT,
+    )
     excepted = {layer for table in exceptions for layer, _ in table.values()} - {BASE}
     for name in OVERLAYS:
         document, layers, _ = configurations()[name]
@@ -475,6 +487,8 @@ def removals(document: Document) -> Iterator[tuple[str, Document]]:
         keys = ["read_only", "cap_drop", "security_opt", "mem_limit", "cpus", "pids_limit"]
         # A root service without its user line falls back to the image's non-root user.
         keys += ["user", "network_mode"]
+        if any((name, device) in WRITABLE_ROOT for device in service.get("devices", [])):
+            keys.remove("read_only")
         for key in [key for key in keys if key in service]:
             clone, services = changed()
             del services[name][key]

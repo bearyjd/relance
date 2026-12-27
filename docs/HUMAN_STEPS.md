@@ -167,8 +167,8 @@ agent, and stop here.
 relance up -d --build
 ```
 
-The gateway starts only if the socket holds exactly the account you configured. If it does not start,
-check the daemon, the socket permissions and the account ID, then restart `gateway`.
+The gateway starts only if the socket holds exactly the account you configured, and tries again until
+it does. If it keeps stopping, check the daemon, the socket permissions and the account ID.
 
 Open Settings and enable conversations one at a time. Start with one, and compare what Relance shows
 with your phone. Nothing sent before you enable a conversation is stored. Turn on knowledge only

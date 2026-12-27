@@ -10,6 +10,8 @@ services:
       RELANCE_SIGNAL_OWNER_ACI: ${RELANCE_SIGNAL_OWNER_ACI:?configure the live account ACI}
       RELANCE_WEB_PASSWORD_HASH: ${RELANCE_WEB_PASSWORD_HASH:?provide the owner verifier}
   gateway:
+    # It exits when signal-cli is not answering yet, as after a reboot.
+    restart: unless-stopped
     environment:
       RELANCE_DEPLOY_MODE: live
     volumes:
