@@ -277,7 +277,7 @@ Found in the third review round of #2. Fixed in #13, merged by the owner on 26 D
 - The `invariants` job runs the base branch's tests in the base branch's own environment.
 - `ci/guard.py` treats every Containerfile and Compose file, and `.env`, as a gate file. Only a moved pin passes.
 - **Open, medium:** the smoke test also runs `demo.sh` and `tools/fake-signal/`, which `guard` does not protect.
-- **Open, medium:** `guard` accepts a new `tests/smoke/check_*.sh`, and `ci/smoke.sh` runs it beside the others.
+- **Open, medium:** `guard` accepts a new smoke script under `tests/smoke/`, and `ci/smoke.sh` runs it beside the others.
 
 ## Commands and relay (#58, #62, #66, #70)
 
