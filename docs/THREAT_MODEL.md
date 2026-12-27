@@ -9,7 +9,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Signal account keys, contacts, groups, encrypted envelope cache | `signal-cli` volume | disk encryption, dedicated user | host root, signal-cli. **Enough to impersonate you.** |
 | Message bodies, filenames, correction examples | Postgres | AES-GCM + disk encryption | app processes with the key; host root |
 | Summaries, knowledge, notes, names, numbers | Postgres | disk encryption | anyone with DB access |
-| Suggested replies, simulator only | Postgres, unlogged table | **plain text**, normally for seconds; disk encryption | anyone with DB access |
+| Suggested replies, with extraction on | Postgres, unlogged table | **plain text**, normally for seconds; disk encryption | anyone with DB access |
 | [Activity log](DESIGN.md#audit-log) | Postgres | random IDs, counts, flags and times only, by table constraint; disk encryption | anyone with DB access |
 | Committed notes | `notes` volume | disk encryption | whatever syncs or opens the vault |
 | Claude token, Codex `auth.json` | `llm` container secret and volume | file permissions | host root, `llm` container. **Each can spend your subscription; treat as a password.** |
@@ -25,6 +25,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 |---|---|---|
 | Signal protocol | Note to Self messages; delivery receipts; sync and retry requests | gateway allowlist (receipts are signal-cli's own, see DESIGN R1) |
 | Anthropic, and OpenAI when the fallback runs. **Not connected: no service calls a provider** | enabled-conversation text, including disappearing messages, redacted | your consumer privacy settings; `ollama` to keep it local |
+| Model download, only with `compose.llm.yaml` | the model's name, to the Ollama registry | a separate one-shot service given no data. The server that reads messages has only the worker's internal network |
 | ntfy, only with a topic set | one of three fixed phrases, and so the time of a link failure, an interruption or a highlight | no content, by test |
 | Image pulls, CI | code and synthetic fixtures | no real data in git |
 

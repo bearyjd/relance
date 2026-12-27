@@ -6,8 +6,8 @@ fooled by them, or answer in your name.** Relance is an attempt to get the first
 It reads the Signal conversations you choose, on your own server, and keeps a list of what people asked of you, what
 you promised, and who is waiting on whom. It reports to one person: you. (*Relance* is French for a follow-up.)
 
-> **Not ready for daily use.** It has only ever run on fictional data. Finding open loops works only in the simulator,
-> with a rule-based stand-in for a model. It has had no independent security audit. [What is done and untested](docs/STATUS.md)
+> **Early.** It has only ever run on fictional data. Finding open loops uses a model on this computer, which makes
+> mistakes. It has had no independent security audit. [What is done and untested](docs/STATUS.md)
 
 > **Linking it to Signal has a real cost.** Your server becomes a device that can read all your new Signal messages, not
 > only the chats you enable, and can send as you. Read [the risks](docs/RISKS.md) before you link anything.

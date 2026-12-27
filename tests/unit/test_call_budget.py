@@ -15,7 +15,8 @@ from test_extraction_dispatch import NOW, Rig, lease
 
 from relance.extraction import budget
 from relance.extraction.budget import BudgetSpent, CallBudget, Count, current, daily_calls
-from relance.extraction.drafts import Drafter, Request
+from relance.extraction.drafts import Request
+from relance.extraction.drafts import simulated as simulated_drafter
 from relance.extraction.fake import FakeLLM
 from relance.relay.drafts import wording
 from relance.relay.store import Ref, TakenDraft
@@ -220,7 +221,7 @@ def test_a_draft_over_the_limit_is_refused_without_a_call(monkeypatch: pytest.Mo
     asked = [Request(uuid4(), scope, "ask", [source]) for _ in range(2)]
     execute.return_value.fetchall.return_value = asked
     ingest = MagicMock(snapshot=AsyncMock(return_value=text))
-    assert asyncio.run(Drafter("unused", ingest).run(NOW)) == 2
+    assert asyncio.run(simulated_drafter("unused", ingest).run(NOW)) == 2
     model.assert_awaited_once()
     assert [call.args for call in execute.call_args_list[1:]] == [
         ("SELECT relay.finish_draft(%s, %s)", (asked[0].id, "Yes, I can send the map.")),
@@ -248,6 +249,8 @@ def test_the_worker_passes_the_setting_to_both_jobs(
     key.write_bytes(secrets.token_bytes(32))
     key.chmod(0o400)
     monkeypatch.setenv("RELANCE_FIELD_KEY_FILE", str(key))
-    worker.extraction_job("unused", MagicMock(), crm=True, knowledge=True, calls=11)
-    worker.draft_job("unused", MagicMock(), calls=12)
+    worker.extraction_job(
+        "unused", MagicMock(), crm=True, knowledge=True, calls=11, mode="simulator"
+    )
+    worker.draft_job("unused", MagicMock(), calls=12, mode="simulator")
     assert seen == [11, 12]

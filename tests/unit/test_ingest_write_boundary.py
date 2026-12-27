@@ -318,11 +318,14 @@ def test_snapshot_distinguishes_oversized_sources_and_keeps_the_quote_in_scope()
     ]
     context.fetchall.return_value = [row(earlier, 1, "Synthetic context")]
     quote.fetchall.return_value = [{"id": earlier}]
-    connection.execute.side_effect = [settings, scope, new, context, quote]
+    peer, contact = MagicMock(), uuid4()
+    peer.fetchone.return_value = {"id": contact}
+    connection.execute.side_effect = [settings, scope, new, context, quote, peer]
 
     result = store.extraction_window(conversation, [fresh])
 
     assert result is not None
+    assert result["peer"] == contact
     assert result["messages"][0]["text"] == "Synthetic context"
     assert result["messages"][1]["text"] is None
     assert result["oversized_ids"] == [fresh]

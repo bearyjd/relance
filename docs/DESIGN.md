@@ -54,7 +54,7 @@ flowchart LR
 | `signal-cli` | account keys | be reached over TCP |
 | `gateway` (`relance/relay/gateway`) | the only mount of the signal-cli socket | persist anything; send to anyone but you |
 | `ingest` | allowlist, messages, identity | send |
-| `worker` | event collection, source redactions, scheduled transitions, retention; extraction in the simulator only | reach signal-cli, the gateway or a provider; hold the field key, except in the simulator with extraction on |
+| `worker` | event collection, source redactions, scheduled transitions, retention; extraction in the simulator, or with a model on this computer | reach signal-cli, the gateway or a provider; hold the field key, except with extraction on; reach any model but the one on its own network |
 | `llm` | the two subscription credentials, the vendor CLIs | reach Postgres, signal-cli or the body key |
 | `vault` | the Markdown vault volume | reach the network beyond Postgres; read a note except to deliver it |
 | `relay` | highlights, commands, scheduler | build a send with a recipient |
@@ -104,8 +104,8 @@ rolls back as a whole, so a restart resumes from the database.
 | `expire_candidates`: candidate expiry and trimming of old rejected text | 10 min | `RELANCE_KNOWLEDGE_ENABLED` |
 | `expire_bodies`: retention, below | 10 min | always |
 | `prune_drafts`: text of drafts that were not sent and no longer may be | 30 s | always |
-| `write_drafts`: the replies `draft N` asked for | 5 s | simulator with `compose.extraction.yaml` and `RELANCE_CRM_ENABLED` |
-| `extract`: one segment of each conversation with waiting work | 10 s, at once while there is work | simulator with `compose.extraction.yaml`, and at least one consumer on |
+| `write_drafts`: the replies `draft N` asked for | 5 s | extraction on and `RELANCE_CRM_ENABLED` |
+| `extract`: one segment of each conversation with waiting work | 10 s, at once while there is work | extraction on, and at least one consumer on |
 
 Both settings accept `true` (the default) or `false`. Erasures reach items and knowledge even when
 their consumer is off.
@@ -116,6 +116,12 @@ inside the worker. A live deployment with that setting refuses to start, and a w
 never loads the code that runs a model. No setting reaches an outside provider. The `extract` job
 holds no lock while the model runs, so a provider that sends text elsewhere cannot be put behind it.
 
+The overlay `compose.llm.yaml` sets `RELANCE_EXTRACTION=local`, the one setting a live deployment
+accepts. The model server shares the worker's network, which is internal, and the worker calls it at a
+fixed loopback address. The model only labels each new message. Code builds items, note candidates and
+resolutions from the labels, the authors and the days the text names, and the usual checks follow.
+Its "done" stays below the confidence that closes an item. `RELANCE_LOCAL_MODEL` names the model.
+
 - **Failures.** Any failure puts the segment back with a delay of 1 minute, doubling to 30, and the
   other conversations carry on. If the window cannot be built, because a message is too long or the
   batch is too large, the lease is halved until it can. The message at fault is then deferred alone.
@@ -125,12 +131,12 @@ holds no lock while the model runs, so a provider that sends text elsewhere cann
 - **Consumers.** One pass serves both. A consumer that is off does not see that pass's messages
   again when it is turned back on. With both off, nothing is extracted and the work is kept. The
   same holds for a conversation without knowledge while the CRM is off.
-- **Rights.** Only with the overlay does the worker's database role get the rights in
+- **Rights.** Only with extraction on does the worker's database role get the rights in
   `EXTRACTION_GRANTS`, and migrating without it revokes them. Only then does the worker mount the
   field key, which it needs to open the owner's corrections. Message text comes decrypted from ingest.
 
 The worker's `/healthz`, reachable only on the internal
-database network, reports whether dispatch is `disabled` or `simulated`, the pending count and each job's failures and last
+database network, reports whether dispatch is `disabled`, `simulated` or `local`, the pending count and each job's failures and last
 success. Its status is `degraded` while a job is failing, or when a job has had no success for its
 interval plus 5 minutes, which also covers one that hangs. Without the overlay the worker's database role cannot insert
 candidates, nor items except through the voice note rule below, and the process holds only its database password and the

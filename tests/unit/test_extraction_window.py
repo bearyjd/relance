@@ -185,3 +185,11 @@ def test_a_full_request_drops_the_oldest_examples_before_its_context() -> None:
     assert window.example_sources == set(newest.sources)
     assert window.expired_sources == newest.expired
     assert len(window.prompt["context"]) == 1
+
+
+def test_a_direct_chat_names_the_other_person_when_only_the_owner_has_written() -> None:
+    contact, fresh = uuid4(), message(1)
+    seen = snapshot([fresh]).model_copy(update={"peer": contact})
+    window = build_window(seen, {fresh.id}, [], timezone="UTC")
+    assert window.participants == {"me": None, "p1": contact}
+    assert window.prompt["participants"] == ["me", "p1"]

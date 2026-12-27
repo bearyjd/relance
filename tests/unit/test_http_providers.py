@@ -13,7 +13,9 @@ from relance.extraction.http_providers import (
     HTTPProvider,
     Kind,
     configured_provider,
+    loopback,
 )
+from relance.extraction.local import LOCAL_ENDPOINT
 from relance.extraction.output import InvalidProviderOutput, InvalidProviderProtocol
 from relance.extraction.pipeline import ExtractionPipeline
 from relance.extraction.provider import ExtractionInput
@@ -417,12 +419,15 @@ def test_recorded_response_passes_the_pipeline(kind: Kind) -> None:
     assert result.items[0].summary.endswith(IDENTIFIER)
 
 
-def test_no_service_uses_the_network_providers() -> None:
-    """Live dispatch is an open owner decision. Wiring these in must revisit this test."""
+def test_only_the_local_model_uses_the_network_providers() -> None:
+    """Outside dispatch is an open owner decision. local.py fixes its address to this computer."""
     package = Path(__file__).parents[2] / "relance"
     users = [
         path.name
         for path in package.rglob("*.py")
         if path.name != "http_providers.py" and "http_providers" in path.read_text()
     ]
-    assert users == []
+    assert users == ["local.py"]
+    assert loopback(httpx2.URL(LOCAL_ENDPOINT).host)
+    # No setting names another server.
+    assert "environ" not in (package / "extraction" / "local.py").read_text()

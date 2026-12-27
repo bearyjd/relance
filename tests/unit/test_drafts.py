@@ -10,7 +10,8 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from relance.extraction.drafts import MAX_REPLY, Drafter, Request, checked
+from relance.extraction.drafts import MAX_REPLY, Request, checked
+from relance.extraction.drafts import simulated as simulated_drafter
 from relance.extraction.fake import FakeLLM
 from relance.extraction.reader import ConversationPolicy, IngestReadError, Message, Snapshot
 from relance.ingest import retention
@@ -104,7 +105,7 @@ def test_the_worker_answers_each_request_once(
             IngestReadError("private fixture"),
         ]
     )
-    assert asyncio.run(Drafter("unused", ingest).run(NOW)) == 4
+    assert asyncio.run(simulated_drafter("unused", ingest).run(NOW)) == 4
     assert all(call.args == (SCOPE, {SOURCE}) for call in ingest.snapshot.await_args_list)
     finished = [call.args[1] for call in connection.execute.call_args_list if len(call.args) > 1]
     replies = ["Yes, I can send the map.", None, None, None]

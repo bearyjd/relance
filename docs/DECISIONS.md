@@ -97,7 +97,7 @@ service (#69) writes it out.
 | Decision | Reason |
 |---|---|
 | The webhook sink is not built, and P3-11 is waived for that half | the owner chose vault-only output on 2026-12-15 |
-| Extraction runs only in the simulator, with the in-process `FakeLLM`; a live deployment with the setting refuses to start (#82) | whether text may go to an external provider is still the owner's decision |
+| Extraction runs only in the simulator, with the in-process `FakeLLM`; a live deployment with the setting refuses to start (#82) | whether text may go to an external provider is still the owner's decision. Superseded for a model on this computer: see below |
 | Reviews were done by fresh Claude agents instead of Codex | that is how this run was set up; the brief allows a fresh agent as fallback reviewer |
 | A pull request with a high finding after three review rounds waits for the owner. #61, #74, #80 and #95 did; all have merged | the brief's stop rule |
 | P5-10 stays open although a test now checks the names in the documents | no test can show that a sentence is true, and only the owner can accept that |
@@ -222,6 +222,16 @@ service (#69) writes it out.
 | Logs hold known event names and checked values, never a message or error text | library and exception text can quote bodies, names or numbers |
 | The web service has no `/metrics` | it holds the only published port; Settings shows the counts |
 | Database connection limits live in one place, `relance/db/limits.py` | separate copies had drifted apart |
+
+## A local model (27 December 2026)
+
+| Decision | Reason |
+|---|---|
+| A live deployment may extract and draft with a model on this computer, and only with one | the owner asked for a working program; a local model needs no answer to the consent question, as no text leaves |
+| The model server shares the worker's network and has no other | the worker's network is internal, so the server cannot send text anywhere. The download is a separate service that is given no data |
+| The model only labels each message; code builds items from the labels and works out dates | with one large answer, 7B and 8B models skipped messages, miscopied ids and returned invalid output |
+| The default is `qwen3:8b` | it did better than `qwen2.5:7b-instruct` on the synthetic set and fits an 8 GB card |
+| A local model's "done" only makes an item "maybe done" | it too often takes an answer for a completion |
 
 ## Providers and labelling (#59, #63, #104)
 

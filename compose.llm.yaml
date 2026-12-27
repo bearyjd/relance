@@ -1,0 +1,72 @@
+# Optional: the worker extracts items and note candidates, and writes the reply that `draft N` asks
+# for, with a model served on this computer. See docs/HUMAN_STEPS.md, "Choose the model".
+#
+# The model server shares the worker's network, which is internal: it has no route to the internet,
+# and only the worker reaches it, on loopback. `llm-pull` downloads the model beforehand, on a
+# separate network and with nothing else mounted.
+x-model: &model
+  image: localhost/relance-ollama:dev
+  build:
+    context: .
+    dockerfile: Containerfile.ollama
+  user: "10001:10001"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 12g
+  cpus: 8.0
+  pids_limit: 512
+
+services:
+  initialize:
+    environment:
+      RELANCE_EXTRACTION: local
+  migrate:
+    environment:
+      RELANCE_EXTRACTION: local
+  relay:
+    environment:
+      RELANCE_EXTRACTION: local
+  worker:
+    environment:
+      RELANCE_EXTRACTION: local
+      RELANCE_LOCAL_MODEL: ${RELANCE_LOCAL_MODEL:-qwen3:8b}
+      RELANCE_FIELD_KEY_FILE: /run/relance/field/value
+    volumes:
+      # Opens the owner's corrections, which are encrypted.
+      - field:/run/relance/field:ro
+
+  llm:
+    <<: *model
+    network_mode: "service:worker"
+    restart: on-failure
+    environment:
+      HOME: /tmp
+      OLLAMA_HOST: 127.0.0.1:11434
+      OLLAMA_MODELS: /models
+      OLLAMA_NOPRUNE: "1"
+      OLLAMA_NO_CLOUD: "1"
+    volumes: [llm-models:/models:ro]
+    depends_on:
+      worker: {condition: service_started}
+
+  llm-pull:
+    <<: *model
+    profiles: [llm-pull]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - ollama serve >/tmp/serve.log 2>&1 & sleep 3; ollama pull "$$MODEL"
+    environment:
+      HOME: /tmp
+      OLLAMA_HOST: 127.0.0.1:11434
+      OLLAMA_MODELS: /models
+      MODEL: ${RELANCE_LOCAL_MODEL:-qwen3:8b}
+    volumes: [llm-models:/models]
+    networks: [model-download]
+
+networks:
+  model-download: {}
+
+volumes:
+  llm-models: {}

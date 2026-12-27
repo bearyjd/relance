@@ -20,13 +20,18 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "compose.yaml"
 SIGNAL = "compose.signal.yaml"
+SIGNAL_CLI = "compose.signal-cli.yaml"
 BRIDGE = "compose.bridge.yaml"
 EXTRACTION = "compose.extraction.yaml"
 LABELLING = "compose.labelling.yaml"
 BACKUP = "compose.backup.yaml"
+LLM = "compose.llm.yaml"
+LLM_GPU = "compose.llm.gpu.yaml"
 # The names a build may read when it names no file: Docker takes Dockerfile, Podman either.
 BUILD_FILES = ("Containerfile", "containerfile", "Dockerfile", "dockerfile")
-OVERLAYS = (BACKUP, BRIDGE, EXTRACTION, LABELLING, SIGNAL)
+OVERLAYS = (BACKUP, BRIDGE, EXTRACTION, LABELLING, LLM, LLM_GPU, SIGNAL, SIGNAL_CLI)
+# Overlays that only add to another one.
+NEEDS = {LLM_GPU: (LLM,)}
 NOT_SEARCHED = {".git", ".venv", "data", "node_modules"}
 Document = dict[str, Any]
 
@@ -59,6 +64,10 @@ WRITABLE_MOUNTS = {
     ("postgres", "pgdata", "/var/lib/postgresql/data"): (BASE, "the database itself"),
     ("migrate", "field", "/run/relance/field"): (BASE, "the field key is created here once"),
     ("fake-signal", "signal-socket", "/run/fake-signal"): (BASE, "the simulator's socket"),
+    ("signal-cli", "signal-account", "/state"): (SIGNAL_CLI, "the linked account and its keys"),
+    ("signal-cli", "signal-socket", "/run/signal"): (SIGNAL_CLI, "signal-cli's socket"),
+    ("signal-link", "signal-account", "/state"): (SIGNAL_CLI, "linking writes the account"),
+    ("llm-pull", "llm-models", "/models"): (LLM, "the downloaded model; nothing else is mounted"),
     ("vault", "notes", "/run/relance/vault"): (BASE, "the notes the vault writes and removes"),
     ("web", "./data", "/app/data"): (
         LABELLING,
@@ -108,7 +117,18 @@ OUTBOUND = {
     ("gateway", "alerts"): (BASE, "the optional content-free ntfy ping leaves from the gateway"),
     ("web", "frontend"): (BASE, "a published port needs a network that is not internal"),
     ("ingest", "matrix"): (BRIDGE, "the owner's homeserver"),
+    ("signal-cli", "signal-out"): (SIGNAL_CLI, "Signal's servers"),
+    ("signal-link", "signal-out"): (SIGNAL_CLI, "Signal's servers"),
+    ("llm-pull", "model-download"): (LLM, "downloads the model; it is given no data and no secret"),
 }
+# A service in another's network has that network's routes and no others.
+SHARED_NETWORKS = {
+    ("llm", "service:worker"): (LLM, "the worker reaches the model on loopback; neither gets out"),
+}
+# A root filesystem that must be writable: (service, device that needs it).
+WRITABLE_ROOT = {("llm", "nvidia.com/gpu=all"): (LLM_GPU, "NVIDIA's hook writes links into it")}
+# Host devices: (service, device).
+DEVICES = {("llm", "nvidia.com/gpu=all"): (LLM_GPU, "the GPU that runs the model")}
 # In memory, so writable under a read-only root.
 TEMPORARY = "/tmp"  # noqa: S108 - the path inside a container, read from a compose file
 TMPFS = {"postgres": [TEMPORARY, "/run/postgresql"]}  # it creates its socket in the second
@@ -177,7 +197,11 @@ def configurations(root: Path = ROOT) -> dict[str, tuple[Document, tuple[str, ..
     for name in compose_files(root):
         if name in OVERLAYS:
             overlay = load(name, root)
-            result[name] = (merge(base, overlay), (name,), root)
+            layers = (*NEEDS.get(name, ()), name)
+            document = base
+            for layer in layers:
+                document = merge(document, load(layer, root))
+            result[name] = (document, layers, root)
             everything = merge(everything, overlay)
         elif name != BASE:
             document = load(name, root)
@@ -241,8 +265,10 @@ def image_problems(service: Mapping[str, Any], folder: Path) -> Iterator[str]:
         yield "built from an image that is not pinned to a digest"
 
 
-def service_problems(name: str, service: Mapping[str, Any], folder: Path) -> Iterator[str]:
-    for key in sorted(set(service) - SERVICE_KEYS):
+def service_problems(
+    name: str, service: Mapping[str, Any], folder: Path, layers: tuple[str, ...]
+) -> Iterator[str]:
+    for key in sorted(set(service) - SERVICE_KEYS - {"devices"}):
         yield f"unchecked setting {key}"
     user = str(service.get("user", ""))
     if name in ROOT_USER:
@@ -250,7 +276,10 @@ def service_problems(name: str, service: Mapping[str, Any], folder: Path) -> Ite
             yield "is listed as running as root but does not"
     elif not re.fullmatch(r"[1-9]\d*:[1-9]\d*", user):
         yield "does not set a non-root user and group"
-    if service.get("read_only") is not True:
+    needed = any(
+        allowed(WRITABLE_ROOT, (name, device), layers) for device in service.get("devices", [])
+    )
+    if service.get("read_only") is not True and not needed:
         yield "root filesystem is writable"
     if service.get("cap_drop") != ["ALL"]:
         yield "does not drop all capabilities"
@@ -265,6 +294,9 @@ def service_problems(name: str, service: Mapping[str, Any], folder: Path) -> Ite
         if not is_limit(service.get(key, "")):
             yield f"has no {key}"
     yield from image_problems(service, folder)
+    devices = service.get("devices", [])
+    if any(not allowed(DEVICES, (name, device), layers) for device in devices):
+        yield "is given a device that is not listed"
     if service.get("ports", []) != PUBLISHED.get(name, []):
         yield "published ports differ from the listed ones"
 
@@ -288,7 +320,9 @@ def network_problems(
     name: str, service: Mapping[str, Any], networks: Document, layers: tuple[str, ...]
 ) -> Iterator[str]:
     if "network_mode" in service:
-        if service["network_mode"] != "none" or "networks" in service:
+        mode = service["network_mode"]
+        shared = allowed(SHARED_NETWORKS, (name, str(mode)), layers)
+        if (mode != "none" and not shared) or "networks" in service:
             yield "network_mode is not none"
         return
     # Without either, or with an empty list or mapping, Compose joins the default network, which
@@ -321,7 +355,7 @@ def problems(document: Document, layers: tuple[str, ...] = (), folder: Path = RO
     ]
     for name, service in document["services"].items():
         reasons = [
-            *service_problems(name, service, folder),
+            *service_problems(name, service, folder, layers),
             *mount_problems(name, service, volumes, layers),
             *network_problems(name, service, networks, layers),
         ]
@@ -425,11 +459,18 @@ def test_an_exception_allows_only_its_own_source(service: str, mount: str) -> No
 
 
 def test_an_overlay_exception_does_not_hold_without_the_overlay() -> None:
-    exceptions = (WRITABLE_MOUNTS, HOST_PATHS, OUTBOUND)
+    exceptions = (
+        WRITABLE_MOUNTS,
+        HOST_PATHS,
+        OUTBOUND,
+        SHARED_NETWORKS,
+        DEVICES,
+        WRITABLE_ROOT,
+    )
     excepted = {layer for table in exceptions for layer, _ in table.values()} - {BASE}
     for name in OVERLAYS:
         document, layers, _ = configurations()[name]
-        assert layers == (name,)
+        assert layers == (*NEEDS.get(name, ()), name)
         assert bool(problems(document)) is (name in excepted), name
     live = configurations()[SIGNAL][0]
     assert problems(live) == ["gateway: mounts a host path at /run/relance/socket"]
@@ -446,6 +487,8 @@ def removals(document: Document) -> Iterator[tuple[str, Document]]:
         keys = ["read_only", "cap_drop", "security_opt", "mem_limit", "cpus", "pids_limit"]
         # A root service without its user line falls back to the image's non-root user.
         keys += ["user", "network_mode"]
+        if any((name, device) in WRITABLE_ROOT for device in service.get("devices", [])):
+            keys.remove("read_only")
         for key in [key for key in keys if key in service]:
             clone, services = changed()
             del services[name][key]

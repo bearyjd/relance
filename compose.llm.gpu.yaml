@@ -1,0 +1,8 @@
+# Add after compose.llm.yaml to run the model on an NVIDIA GPU. It needs the NVIDIA container
+# toolkit and its CDI file. Without this the model runs on the processor, many times slower.
+services:
+  llm:
+    devices: ["nvidia.com/gpu=all"]
+    # NVIDIA's setup hook adds links and a library cache inside the container, and fails on a
+    # read-only root. The server still runs as an unprivileged user with no capabilities.
+    read_only: false

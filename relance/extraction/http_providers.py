@@ -157,7 +157,33 @@ class HTTPProvider:
         if self._local:
             refuse_remote(body)
         content = ollama_content(body) if self._kind == "ollama" else openai_content(body)
-        return restore_output(output_json(content), sent, redactions, crm_enabled=crm_enabled)
+        result = self._repair(output_json(content), sent)
+        return restore_output(result, sent, redactions, crm_enabled=crm_enabled)
+
+    def _repair(self, result: object, request: ExtractionInput) -> object:
+        """Change nothing: an outside model's answer is accepted or refused as a whole."""
+        return result
+
+    async def complete(self, instructions: str, payload: str) -> str:
+        """One plain-text answer from a model on this computer. Refused for any other."""
+        if not self._local or self._kind != "ollama":
+            raise ValueError("Plain completions are only for a local model")
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        shown = await self._post("api/show", {"model": self._model}, deadline)
+        refuse_remote(shown)
+        body: dict[str, object] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": payload},
+            ],
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0.2, "num_predict": 300},
+        }
+        answer = await self._post(PATHS[self._kind], body, deadline)
+        refuse_remote(answer)
+        return ollama_content(answer)
 
     def _body(self, payload: str) -> dict[str, object]:
         schema = ExtractionOutput.model_json_schema()

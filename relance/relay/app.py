@@ -14,7 +14,7 @@ import httpx2
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 
-from relance.extraction.mode import simulated_extraction
+from relance.extraction.mode import extraction_mode
 from relance.ingest.pull import stop_follower
 from relance.metrics import Sample, exposition
 
@@ -84,7 +84,7 @@ def create_app(
 
 def from_env() -> FastAPI:
     origin = web_origin(os.environ.get("RELANCE_WEB_ORIGIN", "http://localhost:8000"))
-    drafts = simulated_extraction()  # Without the simulator nothing would write one.
+    drafts = extraction_mode() != "disabled"  # Without a model nothing would write one.
     return create_app(
         RelayStore(os.environ["DATABASE_URL"]),
         CommandRunner(os.environ["DATABASE_URL"], origin, drafts=drafts),
