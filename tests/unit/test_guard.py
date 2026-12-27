@@ -18,6 +18,8 @@ START = {
     "tests/smoke/check_a.sh": "true\n",
     "Containerfile": "FROM python:3.12-slim@sha256:" + "a" * 64 + '\nCMD ["app"]\n',
     "compose.yaml": "services:\n  db:\n    image: postgres:16@sha256:" + "a" * 64 + "\n",
+    "compose.backup.yaml": "services:\n  db:\n    image: postgres:16@sha256:" + "a" * 64 + "\n",
+    "Containerfile.llm": "FROM python:3.12-slim@sha256:" + "a" * 64 + '\nCMD ["app"]\n',
 }
 
 
@@ -82,6 +84,16 @@ def verdict(tmp_path: Path, after: dict[str, str | None]) -> list[str]:
         {"Containerfile": "FROM scratch\n"},
         {"compose.override.yaml": "services: {}\n"},
         {".env": "X=1\n"},
+        {"compose.backup.yaml": "services:\n  backup:\n    image: stub\n"},
+        {"compose.backup.yaml": None},
+        {"compose.extraction.yaml": "services: {}\n"},
+        {"compose.signal.yaml": "services: {}\n"},
+        {"compose.bridge.yaml": "services: {}\n"},
+        {"compose.labelling.yaml": "services: {}\n"},
+        {"compose.a-new.overlay.yml": "services: {}\n"},
+        {"docker-compose.other.yaml": "services: {}\n"},
+        {"Containerfile.llm": "FROM scratch\n"},
+        {"tools/fake-signal/Containerfile": "FROM scratch\n"},
     ],
 )
 def test_weakening_is_refused(tmp_path: Path, after: dict[str, str | None]) -> None:
@@ -98,6 +110,9 @@ def test_weakening_is_refused(tmp_path: Path, after: dict[str, str | None]) -> N
         {"tests/conftest.py": "import pytest\n"},
         {"Containerfile": START["Containerfile"].replace("a" * 64, "b" * 64)},
         {"compose.yaml": START["compose.yaml"].replace("16@", "19@").replace("a" * 64, "b" * 64)},
+        {"compose.backup.yaml": START["compose.backup.yaml"].replace("a" * 64, "b" * 64)},
+        {"Containerfile.llm": START["Containerfile.llm"].replace("a" * 64, "b" * 64)},
+        {"docs/compose.md": "n\n", "relance/compose.py": "X = 1\n"},
     ],
 )
 def test_ordinary_changes_pass(tmp_path: Path, after: dict[str, str | None]) -> None:
