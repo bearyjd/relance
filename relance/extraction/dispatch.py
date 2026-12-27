@@ -1,7 +1,7 @@
-"""Extract leased segments in process. Nothing here may hand text to an outside provider.
+"""Extract leased segments. Nothing here may hand text to an outside provider.
 
 A prepared window does not authorize a dispatch: this loop holds no lock while the model runs,
-which is safe only because the simulated model never leaves the process.
+which is safe only because the model is the simulator or one served on this computer.
 """
 
 import asyncio
@@ -197,3 +197,21 @@ def simulated(
 ) -> Extractor:
     """The only extractor a service builds: its model is rule-based and stays in the process."""
     return Extractor(url, ingest, protector, FakeLLM(), crm=crm, knowledge=knowledge, calls=calls)
+
+
+def local(
+    url: str,
+    ingest: IngestReader,
+    protector: FieldProtector,
+    model: str,
+    *,
+    crm: bool,
+    knowledge: bool,
+    calls: int = DEFAULT_CALLS,
+) -> Extractor:
+    """An extractor for a model served on this computer's loopback address."""
+    # Imported here, so that a simulator loads no code that can open a connection to a model.
+    from .local import local_provider
+
+    provider = local_provider(model)
+    return Extractor(url, ingest, protector, provider, crm=crm, knowledge=knowledge, calls=calls)

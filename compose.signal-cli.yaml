@@ -1,0 +1,68 @@
+# Optional, after compose.signal.yaml: run signal-cli here instead of installing it on the computer.
+# `signal-link` also runs from this file alone, before the other settings exist.
+# Link your account once with `signal-link`; see docs/HUMAN_STEPS.md, "Link the device". The
+# account volume is enough to impersonate you, and `down -v` deletes it. Set
+# RELANCE_LIVE_SOCKET_DIR=signal-socket in .env: the gateway then mounts the volume they share.
+x-signal: &signal
+  image: localhost/relance-signal-cli:0.14.11
+  build:
+    context: .
+    dockerfile: Containerfile.signal-cli
+  user: "10001:10001"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 1g
+  cpus: 2.0
+  pids_limit: 256
+  environment:
+    HOME: /tmp
+
+services:
+  signal-cli:
+    <<: *signal
+    command:
+      - signal-cli
+      - --data-dir=/state
+      - daemon
+      - --socket=/run/signal/signal.sock
+      - --receive-mode=manual
+      - --no-receive-stdout
+      - --ignore-attachments
+      - --ignore-stories
+      - --ignore-avatars
+      - --ignore-stickers
+    restart: unless-stopped
+    volumes:
+      - signal-account:/state
+      - signal-socket:/run/signal
+    networks: [signal-out]
+
+  # Shows the QR code to scan with your phone, then prints your account ID.
+  signal-link:
+    <<: *signal
+    profiles: [signal-link]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        signal-cli --data-dir=/state link -n Relance | while read -r line; do
+          case "$$line" in
+            sgnl://*) qrencode -t utf8 "$$line" ;;
+            *) echo "$$line" ;;
+          esac
+        done
+        ids="$$(sed -n 's/.*"uuid" *: *"\([0-9a-f-]*\)".*/RELANCE_SIGNAL_OWNER_ACI=\1/p' \
+          /state/data/accounts.json 2>/dev/null)"
+        [ -n "$$ids" ] || { echo "Not linked." >&2; exit 1; }
+        echo "Put this line in .env:"
+        echo "$$ids"
+    volumes: [signal-account:/state]
+    networks: [signal-out]
+
+networks:
+  signal-out: {}
+
+volumes:
+  signal-account: {}
+  signal-socket: {}

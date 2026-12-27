@@ -368,38 +368,47 @@ def extracting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, value)
 
 
-def test_only_the_simulator_registers_the_extraction_job(
+def test_extraction_runs_in_the_simulator_or_with_a_local_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     extracting(tmp_path, monkeypatch)
     built: list[Worker] = []
+    started: Callable[[], object] = from_env  # create_app is replaced below.
 
-    def create(worker: Worker, *_: object, simulated: bool) -> bool:
+    def create(worker: Worker, *_: object, mode: str) -> str:
         built.append(worker)
-        return simulated
+        return mode
 
     monkeypatch.setattr("relance.worker.create_app", create)
-    assert from_env() and {"extract", "write_drafts"} <= built[-1].states.keys()
+    assert started() == "simulator" and {"extract", "write_drafts"} <= built[-1].states.keys()
     # Drafts answer items, which belong to the CRM.
     monkeypatch.setenv("RELANCE_CRM_ENABLED", "false")
-    assert from_env() and "extract" in built[-1].states
+    assert started() and "extract" in built[-1].states
     assert "write_drafts" not in built[-1].states
     # With both consumers off a result would be thrown away, so the work stays queued.
     monkeypatch.setenv("RELANCE_KNOWLEDGE_ENABLED", "false")
-    assert not from_env() and "extract" not in built[-1].states
+    assert started() == "disabled" and "extract" not in built[-1].states
     monkeypatch.setenv("RELANCE_DEPLOY_MODE", "live")
     with pytest.raises(ValueError, match="only in the simulator"):
         from_env()
     monkeypatch.delenv("RELANCE_DEPLOY_MODE")
     with pytest.raises(ValueError, match="only in the simulator"):
         from_env()
+    # A local model may read real messages, and has to be named.
+    monkeypatch.setenv("RELANCE_EXTRACTION", "local")
+    monkeypatch.setenv("RELANCE_CRM_ENABLED", "true")
+    monkeypatch.delenv("RELANCE_LOCAL_MODEL", raising=False)
+    with pytest.raises(ValueError, match="RELANCE_LOCAL_MODEL"):
+        from_env()
+    monkeypatch.setenv("RELANCE_LOCAL_MODEL", "fixture:1b")
+    assert started() == "local" and {"extract", "write_drafts"} <= built[-1].states.keys()
 
 
 def test_health_names_the_simulated_dispatch(caplog: pytest.LogCaptureFixture) -> None:
     queue = MagicMock()
     queue.pending.return_value = 2
     worker = Worker([Job("fixture", 60, returning(0))])
-    with TestClient(create_app(worker, queue, AsyncMock(), simulated=True)) as client:
+    with TestClient(create_app(worker, queue, AsyncMock(), mode="simulator")) as client:
         body = client.get("/healthz").json()
     assert body["extraction"] == {"dispatch": "simulated", "pending": 2}
     assert "extraction_dispatch_simulated" in caplog.text

@@ -55,6 +55,7 @@ EVENTS = frozenset(
         "draft_failed",
         "draft_not_confirmed",
         "extraction_dispatch_disabled",
+        "extraction_dispatch_local",
         "extraction_dispatch_simulated",
         "extraction_output_at_limit",
         "extraction_segment_failed",

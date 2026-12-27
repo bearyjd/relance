@@ -1,0 +1,12 @@
+# signal-cli for a real account, used only with compose.signal-cli.yaml. The release is pinned by
+# its checksum; its version is the one the contract tests run against.
+FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates qrencode \
+    && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:ec27e647a24fc308fa538bdedc5e47bb3029d4736993f3a067e5ffa3b834310a \
+    https://github.com/AsamK/signal-cli/releases/download/v0.14.11/signal-cli-0.14.11-Linux-native.tar.gz \
+    /tmp/signal-cli.tar.gz
+RUN tar -xzf /tmp/signal-cli.tar.gz -C /usr/local/bin && rm /tmp/signal-cli.tar.gz \
+    && mkdir /state && chown 10001:10001 /state && chmod 700 /state
+USER 10001:10001

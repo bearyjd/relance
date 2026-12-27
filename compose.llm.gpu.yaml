@@ -1,0 +1,5 @@
+# Add after compose.llm.yaml to run the model on an NVIDIA GPU. It needs the NVIDIA container
+# toolkit and its CDI file. Without this the model runs on the processor, many times slower.
+services:
+  llm:
+    devices: ["nvidia.com/gpu=all"]

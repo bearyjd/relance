@@ -188,7 +188,7 @@ def test_extraction_is_refused_outside_the_simulator(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("RELANCE_DEPLOY_MODE", "simulator")
     assert deploy.deployment()[0] == "simulator"
     monkeypatch.setenv("RELANCE_EXTRACTION", "true")
-    with pytest.raises(ValueError, match="disabled or simulator"):
+    with pytest.raises(ValueError, match="disabled, simulator or local"):
         deploy.deployment()
 
 

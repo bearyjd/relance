@@ -8,7 +8,7 @@ decision, and the rest are optional. Nothing here has been run against a real ac
 
 | Decision | Why it matters |
 |---|---|
-| May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Extraction and drafts stay off on a real account until you decide. No setting turns them on there |
+| May message text go to an external provider (Claude, Codex)? Relance cannot guarantee that consent still holds at the instant text is handed over. Accept that, or require an enforceable limit first | Until you decide, only a [model on this computer](#5-choose-the-model) reads real messages |
 | Is P5-10, documents that match the code, met? A test checks the names in them. The sentences were only read | The definition of done stays unmet until you accept this or say what is missing |
 | Does "90 days" count from when Relance stored a message, as built, or from when it was sent? | An imported old chat is kept 90 days from the import |
 
@@ -70,7 +70,7 @@ podman volume exists relance_vault && podman volume rm relance_vault
    | `RELANCE_WEB_PASSWORD_HASH` | the contents of the hash file, in single quotes, so that Compose keeps its dollar signs |
    | `RELANCE_WEB_HOSTS` | your Tailscale HTTPS hostname. Add `,localhost` if you also open it on this computer |
    | `RELANCE_WEB_ORIGIN` | `https://` and that hostname, with no trailing slash. Highlights link to it |
-   | `RELANCE_LIVE_SOCKET_DIR` | the absolute path of the directory for signal-cli's socket |
+   | `RELANCE_LIVE_SOCKET_DIR` | `signal-socket` to use the signal-cli container in step 2. With your own signal-cli, the absolute path of the directory for its socket |
    | `RELANCE_SIGNAL_OWNER_ACI` | your account's ID, from step 2 |
 
 5. Serve port 8000 over HTTPS with [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve),
@@ -91,6 +91,24 @@ ones you use every time you run `up`, or they are switched off. Never repeat `co
 
 **Read [what you risk by linking Signal](RISKS.md) first.** From this step on, this computer can read all your new
 Signal messages, not only the chats you enable, and can send as you.
+
+The simplest way runs signal-cli in a container, and needs nothing else installed. It downloads
+[signal-cli v0.14.11](https://github.com/AsamK/signal-cli/releases/tag/v0.14.11) and checks it
+against a fixed checksum:
+
+```sh
+podman compose -p relance-live -f compose.signal-cli.yaml run --rm signal-link
+```
+
+A QR code appears. In Signal on your phone, open Linked devices and scan it. The command then prints
+`RELANCE_SIGNAL_OWNER_ACI=...`: put that line in `.env`. The QR code is a secret, so show it to
+nobody. The `relance-live_signal-account` volume now holds your account and is enough to impersonate
+you. `down -v` deletes it; then remove the old entry in Linked devices and link again.
+
+Add `-f compose.signal-cli.yaml` right after `relance` in every `up` command from now on. It then
+replaces the daemon below, and you can go to step 3.
+
+### Or run signal-cli yourself
 
 Install [signal-cli v0.14.11](https://github.com/AsamK/signal-cli/blob/v0.14.11/man/signal-cli.1.adoc).
 Set `SIGNAL_STATE` to a private directory outside the checkout, and `SIGNAL_SOCKET_DIR` to the same
@@ -132,6 +150,13 @@ SIGNAL_CLI_SOCKET="$SIGNAL_SOCKET_DIR/signal.sock" PYTHONPATH=. \
   uv run python tests/integration/test_signal_contract.py --live
 ```
 
+With the container, its socket is in a volume, so run the same test this way, after step 4:
+
+```sh
+SIGNAL_CLI_SOCKET="$(podman volume inspect relance-live_signal-socket --format '{{.Mountpoint}}')/signal.sock" \
+  PYTHONPATH=. podman unshare uv run python tests/integration/test_signal_contract.py --live
+```
+
 It reads the version, contacts and groups. It sends nothing and prints none of your data. If it does
 not print `Signal CLI read contract passed`, paste its one-line message into an issue or back to the
 agent, and stop here.
@@ -152,13 +177,28 @@ storage but keeps what is already stored.
 
 Then test Note to Self: send `open` to yourself, and check that one answer comes back.
 
-## 5. Choose the model: not possible yet
+## 5. Choose the model
 
-There is nothing to set. Messages wait in a queue, and the worker reports extraction as `disabled`.
-The providers for Claude, Codex, Ollama and OpenAI-compatible servers exist, but no running service
-uses them, so the `RELANCE_LLM_*` settings have no effect. This needs your decision above, and then the
-work to connect a provider. Until then, use manual notes, search and the message pages. To see items,
-note candidates and drafts on fictional data, use the [simulator](#background-worker).
+Relance can run a model on this computer. It reads the chats you enabled, finds items and note
+candidates, and writes the reply that `draft N` asks for. No message text leaves the computer: the
+model server has no network but the worker's, which has no route to the internet. Providers outside
+this computer are not used by any service, and whether they may be is still your decision above.
+
+It needs about 8 GB of memory for the model and 10 GB of disk. An NVIDIA card with 8 GB or more is
+strongly advised; on the processor alone each conversation takes minutes. Download the model once:
+
+```sh
+relance -f compose.llm.yaml run --rm llm-pull
+```
+
+Then add `-f compose.llm.yaml` to your `up -d` command, after the other files. With an NVIDIA card,
+its container toolkit and CDI file, add `-f compose.llm.gpu.yaml` after it. `RELANCE_LOCAL_MODEL`
+in `.env` names another model; download it with the command above. The worker then reports
+extraction as `local`.
+
+A small model makes mistakes. It can miss a request, or list something nobody asked of you. It never
+closes an item by itself: at most it marks one "maybe done" for you to confirm. Check the list
+against your chats before you rely on it.
 
 ## 6. Set the ntfy topic
 

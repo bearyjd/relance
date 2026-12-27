@@ -31,7 +31,8 @@ from test_command_exec_db import (
 
 from relance.crm.items import Action, ItemStore
 from relance.deploy import worker_grants
-from relance.extraction.drafts import Drafter
+from relance.extraction import drafts
+from relance.extraction.drafts import simulated as simulated_drafter
 from relance.extraction.fake import FakeLLM
 from relance.extraction.reader import IngestReader
 from relance.ingest.app import create_app as create_ingest
@@ -72,7 +73,7 @@ class Desk:
             transport = httpx2.ASGITransport(app=create_ingest(self.world.ingest, token))
             reader = IngestReader("http://ingest", token, transport=transport)
             try:
-                return await Drafter(self.worker, reader, calls=self.calls).run(NOW)
+                return await simulated_drafter(self.worker, reader, calls=self.calls).run(NOW)
             finally:
                 await reader.aclose()
 
@@ -284,7 +285,7 @@ def test_a_restart_at_any_point_neither_repeats_nor_keeps_a_draft(
     assert rows() == [(False, None)] and sent == []
     # The worker stops before it stores the text, and does the work again.
     with monkeypatch.context() as patch:
-        patch.setattr(Drafter, "_finish", stop)
+        patch.setattr(drafts.Drafter, "_finish", stop)
         with pytest.raises(Stopped):
             desk.write()
     assert rows() == [(False, None)]

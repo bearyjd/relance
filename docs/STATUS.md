@@ -6,8 +6,8 @@ pull requests.
 **In short:** Relance can store Signal conversations you choose, import WhatsApp exports, search them,
 keep notes, run commands from Note to Self, send highlights there, erase old message text, purge a
 person or conversation, log your security-relevant actions, and make encrypted backups. **It has only ever run on fictional data.** It finds
-open loops and drafts replies **only in the simulator**, with a rule-based stand-in for a model. On a
-real account extraction stays off. There, the only item a message creates by itself is "Voice note from" a contact.
+open loops and drafts replies with a [model on this computer](HUMAN_STEPS.md#5-choose-the-model), or in
+the simulator with a rule-based stand-in. The local model has been scored only on fictional conversations.
 
 **The build has stopped here.** Every roadmap item that does not wait for the owner is merged. The
 definition of done in the brief is not met: three acceptance criteria are open, one of them waived in part. See
@@ -100,7 +100,7 @@ migrations to it.
 
 | What | State | Waiting on it |
 |---|---|---|
-| External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any real model, and so extraction and drafts on a real account |
+| External provider dispatch | Undecided. A database lock cannot guarantee that consent still holds at the instant text is handed to another program. Accept that, or require an enforceable limit first | Any model outside this computer |
 | P5-10 and P5-11 | P5-10 asks that the documents match the code. Names are tested, sentences were only read. P5-11 waits for P5-10 | The definition of done: accept P5-10 as it is, or say what more it needs |
 | Real accounts | Only the owner can link Signal, export a WhatsApp chat or run a bridge: [HUMAN_STEPS](HUMAN_STEPS.md) | Every item under [Untested](#untested-against-real-services) |
 
@@ -113,7 +113,7 @@ Two are known, both in the merge checks.
 | **Medium:** `guard` does not protect other files the smoke test runs, such as `demo.sh` and `tools/fake-signal/` | A pull request can empty the end-to-end demo or its check of what was sent, and the smoke test still passes |
 | **Medium:** `guard` accepts a new smoke script, and the smoke test runs it beside the existing ones | A new script can change what the later checks find. Read any added under `tests/smoke/` |
 
-Not built from [DESIGN.md](DESIGN.md): extraction and drafts with a real model. The webhook sink is waived: the owner chose vault-only output.
+Not built from [DESIGN.md](DESIGN.md): extraction and drafts with a model outside this computer. The webhook sink is waived: the owner chose vault-only output.
 
 ## Repository
 

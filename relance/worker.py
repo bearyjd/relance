@@ -17,7 +17,7 @@ from fastapi.responses import PlainTextResponse
 from relance.crm.items import Action, ItemStore
 from relance.db.fields import FieldProtector
 from relance.extraction.budget import daily_calls
-from relance.extraction.mode import simulated_extraction
+from relance.extraction.mode import Mode, extraction_mode
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
 from relance.ingest.retention import expire_bodies, prune_drafts, retention_days
@@ -242,10 +242,10 @@ def job_app(
 
 
 def create_app(
-    worker: Worker, queue: ExtractionQueue, ingest: IngestReader, *, simulated: bool = False
+    worker: Worker, queue: ExtractionQueue, ingest: IngestReader, *, mode: Mode = "disabled"
 ) -> FastAPI:
-    dispatch = "simulated" if simulated else "disabled"
-    event = "extraction_dispatch_simulated" if simulated else "extraction_dispatch_disabled"
+    dispatch = {"disabled": "disabled", "simulator": "simulated", "local": "local"}[mode]
+    event = f"extraction_dispatch_{dispatch}"
     log_event(logger, logging.WARNING, event)
 
     def report() -> tuple[bool, dict[str, Any]]:
@@ -272,23 +272,41 @@ def enabled(name: str) -> bool:
     return value == "true"
 
 
+def local_model() -> str:
+    name = os.environ.get("RELANCE_LOCAL_MODEL", "")
+    if not name:
+        raise ValueError("Set RELANCE_LOCAL_MODEL to the name of the model to use")
+    return name
+
+
 def extraction_job(
-    url: str, ingest: IngestReader, *, crm: bool, knowledge: bool, calls: int
+    url: str, ingest: IngestReader, *, mode: Mode, crm: bool, knowledge: bool, calls: int
 ) -> Job:
     # Imported here, so a worker with extraction disabled loads no code that can run a model.
-    from relance.extraction.dispatch import simulated
+    from relance.extraction.dispatch import local, simulated
 
     # The key opens the owner's corrections. Message text comes from ingest already decrypted.
     protector = FieldProtector.from_file(Path(os.environ["RELANCE_FIELD_KEY_FILE"]))
-    extractor = simulated(url, ingest, protector, crm=crm, knowledge=knowledge, calls=calls)
+    if mode == "local":
+        extractor = local(
+            url, ingest, protector, local_model(), crm=crm, knowledge=knowledge, calls=calls
+        )
+    else:
+        extractor = simulated(url, ingest, protector, crm=crm, knowledge=knowledge, calls=calls)
     # A pass that stored something runs again at once, until no conversation has work left.
     return Job("extract", 10, extractor.run, batch=1)
 
 
-def draft_job(url: str, ingest: IngestReader, *, calls: int) -> Job:
-    from relance.extraction.drafts import Drafter  # As above: only a worker that extracts.
+def draft_job(url: str, ingest: IngestReader, *, mode: Mode, calls: int) -> Job:
+    # As above: only a worker that extracts.
+    from relance.extraction.drafts import Drafter, local, simulated
 
-    return Job("write_drafts", 5, Drafter(url, ingest, calls=calls).run)
+    writer: Drafter = (
+        local(url, ingest, local_model(), calls=calls)
+        if mode == "local"
+        else simulated(url, ingest, calls=calls)
+    )
+    return Job("write_drafts", 5, writer.run)
 
 
 def from_env() -> FastAPI:
@@ -301,9 +319,14 @@ def from_env() -> FastAPI:
     jobs = build_jobs(url, ingest, crm=crm, knowledge=knowledge, keep_days=retention_days())
     calls = daily_calls()
     # With both consumers off nothing would use a result, so the work is kept.
-    extract = simulated_extraction() and (crm or knowledge)
+    mode = extraction_mode()
+    extract = mode != "disabled" and (crm or knowledge)
     if extract:
-        jobs.append(extraction_job(url, ingest, crm=crm, knowledge=knowledge, calls=calls))
+        jobs.append(
+            extraction_job(url, ingest, mode=mode, crm=crm, knowledge=knowledge, calls=calls)
+        )
         if crm:
-            jobs.append(draft_job(url, ingest, calls=calls))
-    return create_app(Worker(jobs), ExtractionQueue(url), ingest, simulated=extract)
+            jobs.append(draft_job(url, ingest, mode=mode, calls=calls))
+    return create_app(
+        Worker(jobs), ExtractionQueue(url), ingest, mode=mode if extract else "disabled"
+    )

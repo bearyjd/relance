@@ -1,13 +1,14 @@
-"""Write the replies the owner asked for with `draft N`, in process and only in the simulator.
+"""Write the replies the owner asked for with `draft N`.
 
 Like extraction, this loop holds no lock while the model runs, so a provider that sends text
-elsewhere cannot be put behind it.
+off this computer cannot be put behind it.
 """
 
 import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol
 from uuid import UUID
 
 import psycopg
@@ -17,7 +18,6 @@ from relance.db.limits import LIMITS
 from relance.logs import log_event
 
 from .budget import DEFAULT_CALLS, BudgetSpent, CallBudget
-from .fake import FakeLLM
 from .reader import IngestReader
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,10 @@ class Request:
     sources: list[UUID]
 
 
+class ReplyModel(Protocol):
+    async def draft(self, kind: str, texts: list[str]) -> object: ...
+
+
 def checked(reply: object) -> str | None:
     """Return model output as text that can be stored, or None if there is none."""
     if not isinstance(reply, str):
@@ -41,11 +45,13 @@ def checked(reply: object) -> str | None:
 
 
 class Drafter:
-    def __init__(self, url: str, ingest: IngestReader, *, calls: int = DEFAULT_CALLS) -> None:
+    def __init__(
+        self, url: str, ingest: IngestReader, model: ReplyModel, *, calls: int = DEFAULT_CALLS
+    ) -> None:
         self._url = url
         self._budget = CallBudget(url, calls)
         self._ingest = ingest
-        self._model = FakeLLM()
+        self._model = model
 
     async def run(self, _: datetime) -> int:
         """Answer every waiting request once. A failure answers it too, without a draft."""
@@ -88,3 +94,15 @@ class Drafter:
         with psycopg.connect(self._url, **LIMITS) as connection:
             connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
             connection.execute("SELECT relay.finish_draft(%s, %s)", (request, reply))
+
+
+def simulated(url: str, ingest: IngestReader, *, calls: int = DEFAULT_CALLS) -> Drafter:
+    from .fake import FakeLLM
+
+    return Drafter(url, ingest, FakeLLM(), calls=calls)
+
+
+def local(url: str, ingest: IngestReader, model: str, *, calls: int = DEFAULT_CALLS) -> Drafter:
+    from .local import local_provider
+
+    return Drafter(url, ingest, local_provider(model), calls=calls)

@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from relance.db import backup
 from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
-from relance.extraction.mode import simulated_extraction
+from relance.extraction.mode import extraction_mode
 from relance.logs import configure
 
 ROOT = Path("/run/relance")
@@ -71,7 +71,7 @@ def deployment() -> tuple[str, str]:
     owner = str(UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]))
     if (mode, owner == SIMULATOR_OWNER) not in {("simulator", True), ("live", False)}:
         raise ValueError("Signal owner does not match the deployment mode")
-    simulated_extraction()  # Refuses to start anything if a live deployment asks for it.
+    extraction_mode()  # Refuses to start anything if the setting is not allowed here.
     return mode, owner
 
 
@@ -414,7 +414,7 @@ def provision(url: str) -> None:
                 sql.Identifier(role), sql.Literal(password)
             )
             connection.exec_driver_sql(statement.as_string())
-        for grant in worker_grants(extraction=simulated_extraction()):
+        for grant in worker_grants(extraction=extraction_mode() != "disabled"):
             connection.exec_driver_sql(grant)
 
     try:
@@ -482,7 +482,8 @@ def main(service: str, *arguments: str) -> None:
         return
     if service in {"web", "ingest", "worker", "relay", "vault"}:
         # Only a worker that extracts holds the field key.
-        keyed = service in {"web", "ingest"} or (service == "worker" and simulated_extraction())
+        extracting = service == "worker" and extraction_mode() != "disabled"
+        keyed = service in {"web", "ingest"} or extracting
         # Enough to repeat deletions in a restored copy, and nothing that takes in or sends.
         isolated = service in {"web", "worker"}
         check_binding(os.environ["DATABASE_URL"], keyed=keyed, isolated=isolated)
