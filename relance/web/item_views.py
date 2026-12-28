@@ -129,4 +129,7 @@ class ItemViews:
             revisions = source_revisions(connection, [row["id"] for row in rows])
             for row in rows:
                 row["source_revision"] = revisions[row.pop("id")]
+                # A due date is midnight in the owner's zone, which in UTC can be the day before.
+                if row["due_at"] is not None:
+                    row["due_at"] = row["due_at"].astimezone(ZONE)
             return rows

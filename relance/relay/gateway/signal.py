@@ -165,7 +165,7 @@ def one_message_failed(exception: object) -> bool:
     """
     kind = object_or_empty(exception).get("type")
     return isinstance(kind, str) and kind.startswith(
-        ("Protocol", "InvalidMetadata", "UntrustedIdentity", "SelfSend")
+        ("Protocol", "InvalidMetadata", "InvalidMessage", "UntrustedIdentity", "SelfSend")
     )
 
 

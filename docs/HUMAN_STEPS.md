@@ -177,6 +177,13 @@ storage but keeps what is already stored.
 
 Then test Note to Self: send `open` to yourself, and check that one answer comes back.
 
+Docker starts the services again after the computer restarts. Rootless Podman does not: enable
+`podman-restart.service` for your user and `loginctl enable-linger`, or run your `up -d` command from a
+unit of your own, and restart the computer once to check it.
+
+If you use ntfy: a gateway that starts while the account is unlinked stops and tries again without
+sending an alert.
+
 ## 5. Choose the model
 
 Relance can run a model on this computer. It reads the chats you enabled, finds items and note
@@ -379,8 +386,8 @@ off are applied when you turn it on again. Messages are caught up to 10,000 even
 64 MiB of text held in memory if that comes first. Older messages in that gap are not stored, their
 deletions still apply, and `bridge_history_cut_short` is logged.
 
-The overlay gives `ingest` 1 GiB for this. No service restarts by itself. One that reaches its memory limit is killed (exit code 137 in
-`relance ps -a`): `relance -f compose.bridge.yaml up -d` starts it again. If `ingest` is killed again
+The overlay gives `ingest` 1 GiB for this. A service that reaches its memory limit is killed (exit code 137 in `relance ps -a`) and started
+again. If `ingest` is killed again
 and again, raise its `mem_limit` in `compose.bridge.yaml`.
 
 Disappearing messages are kept, as for Signal: the bridge bot's "Message disappeared" redaction is

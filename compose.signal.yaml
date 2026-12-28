@@ -1,4 +1,5 @@
-# Every long-running service comes back after a crash or a restart of the computer.
+# Every long-running service comes back after a crash. After a restart of the computer Docker starts
+# them; rootless Podman needs a unit of its own: see docs/HUMAN_STEPS.md, "Start Relance".
 services:
   postgres:
     restart: unless-stopped

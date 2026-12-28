@@ -30,3 +30,17 @@ def test_every_part_uses_the_configured_zone(zone: str | None, used: str) -> Non
 
 def test_an_unknown_zone_stops_the_service() -> None:
     assert start("Europe/Nowhere").returncode != 0
+
+
+def test_a_due_date_keeps_its_day_east_of_utc() -> None:
+    program = (
+        "from datetime import datetime\n"
+        "from relance.web.item_views import ZONE\n"
+        "stored = datetime.fromisoformat('2027-01-09T23:00:00+00:00')\n"
+        "print(stored.astimezone(ZONE).date())"
+    )
+    env = {**os.environ, "RELANCE_TIMEZONE": "Europe/Zurich"}
+    result = subprocess.run(  # noqa: S603 - this interpreter and a fixed program
+        [sys.executable, "-c", program], env=env, capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "2027-01-10"
