@@ -1,9 +1,14 @@
 """Timing rules for one conversation's extraction work."""
 
+import os
 import re
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
-TIMEZONE = "UTC"  # The owner's choice, recorded in docs/DECISIONS.md.
+# The owner's time zone: days, quiet hours, the digest and words like "tomorrow" follow it. UTC
+# unless set. An unknown name stops the service at its start.
+TIMEZONE = os.environ.get("RELANCE_TIMEZONE") or "UTC"
+ZONE = ZoneInfo(TIMEZONE)
 MAX_BATCH = 30
 NORMAL_IDLE = timedelta(minutes=10)
 PRIORITY_IDLE = timedelta(minutes=2)

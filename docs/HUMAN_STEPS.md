@@ -207,6 +207,13 @@ A small model makes mistakes. It can miss a request, or list something nobody as
 closes an item by itself: at most it marks one "maybe done" for you to confirm. Check the list
 against your chats before you rely on it.
 
+### Your time zone
+
+Set `RELANCE_TIMEZONE` in `.env` to a name such as `Europe/Zurich`, then run your `up -d` command
+again. Without it everything follows UTC: the digest at 07:30, quiet hours from 21:00 to 07:00, the
+day a message means by "tomorrow", and the daily limit on model calls. The web pages that show a time
+of day still show UTC.
+
 ## 6. Set the ntfy topic
 
 Set `RELANCE_NTFY_TOPIC_URL` in `.env` to your HTTPS topic URL, then run your `up -d` command again. Use
@@ -239,7 +246,7 @@ Both are off by default. Set them in `.env`, then run your
   in the ntfy app on your phone.
 
 The ping holds no names, counts, message text or links. It is sent once for the
-highlights posted together, never in quiet hours (21:00 to 07:00 UTC) and not
+highlights posted together, never in quiet hours (21:00 to 07:00, [your time](#your-time-zone)) and not
 for command answers. It is best effort: it is tried once, so a failure loses that
 ping, never the highlight, and logs a warning without the URL. A highlight whose
 delivery was not confirmed gets no ping.
