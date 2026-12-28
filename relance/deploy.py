@@ -173,6 +173,7 @@ GRANTS = (
     "GRANT SELECT, INSERT, DELETE ON ingest.attachments TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON ingest.reactions TO relance_ingest",
     "GRANT SELECT, INSERT ON ingest.tombstones, ingest.events TO relance_ingest",
+    "GRANT SELECT, INSERT ON ingest.edit_timestamps TO relance_ingest",
     "GRANT USAGE ON SEQUENCE ingest.events_seq_seq TO relance_ingest",
     # Read and written only while the Matrix bridge adapter is on. The cursor row comes from the
     # migration.

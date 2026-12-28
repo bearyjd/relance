@@ -253,7 +253,7 @@ A message is identified by (conversation, author, sent timestamp).
 | Attachments | Never downloaded. Type, size and encrypted filename kept; the caption is the body. |
 | Voice notes | Stored as `[voice note]`. A rule (no LLM) raises a low-priority `fyi` "Voice note from X" in direct chats: see [Item rules](#item-rules). Transcription is out of scope, so asks inside voice notes are missed. |
 | Reactions | Stored. Your 👍 or ✅ on an ask's source sets "maybe done"; it never closes by itself. See [Item rules](#item-rules). |
-| Edits | Body replaced, no history kept, segment re-extracted, derived items updated when the new proposal names them. |
+| Edits | Body replaced, no history kept, segment re-extracted, derived items updated when the new proposal names them. A message is named by its own timestamp or that of any edit: see [Edit times](#edit-times). |
 | Remote and admin deletes | Body erased, derived summaries and knowledge text redacted, sinks retracted. A tombstone handles a delete arriving first. |
 | Disappearing | **Kept after the timer** (owner's choice) and treated like any other message: normal retention, extraction and knowledge. The timer length is recorded and shown as a badge. |
 | View-once | Dropped. |
@@ -262,6 +262,20 @@ A message is identified by (conversation, author, sent timestamp).
 | Calls | Ignored: a linked device cannot tell reliably whether a call was answered. |
 | Stickers, polls | `[sticker]`; poll question and options as text. |
 | Typing, receipts, payments | Ignored. |
+
+#### Edit times
+
+A second edit names the first edit's timestamp, not the message's, and a delete, reaction or quote can name
+either. `ingest.edit_timestamps` keeps one row per edit: conversation, author, its time and the time it named.
+No text. Ingest follows these rows back to the message, and stores a quote under the message's own time.
+A tombstone is checked against that time and every edit's, so a delete naming an edit that has not arrived
+is applied when the edit does. The time of an edit is kept when its body is refused or has expired. A
+disabled conversation keeps it only for a message already stored, and never its body. The rows stay while
+the message can still be deleted, so retention leaves them; a purge removes them. The upgrade recovers the
+one edit already applied to each message from `edited_at`.
+
+An edit that arrives before the edit or message it names is not applied to the body. A message whose edit
+Relance never received cannot be reached through that edit's time.
 
 **Not propagated:** "delete for me" on your phone, and disappearing timers. Only delete-for-everyone, retention and purge erase data. A sender who set a timer will expect their message to be gone; Relance keeps it up to the retention period, and derived items and notes longer.
 

@@ -421,6 +421,13 @@ class World:
         )
         self.mention = self.say(self.robin, f"Did you see DANA and {CANARY[:5]}?", group=None)
         assert first and mine and shared and plain and reply and self.mention
+        # Edit times of messages that never arrived: IDs and times a purge has to forget.
+        for group in (None, "team"):
+            data: dict[str, Any] = {"timestamp": self.sent + 500_001, "message": "Unheard edit"}
+            if group is not None:
+                data["groupInfo"] = {"groupId": group, "type": "DELIVER"}
+            edit = {"targetSentTimestamp": self.sent + 500_000, "dataMessage": data}
+            self.ingest.ingest({"sourceUuid": self.dana, "editMessage": edit})
         for sender, target, at in (
             (self.robin, self.dana, quoted),
             (self.dana, self.robin, plain_at),

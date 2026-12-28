@@ -38,6 +38,32 @@ class Target:
     erased: bool
     deleted: bool  # erased because it was deleted for everyone, not because it expired
     kind: str
+    sent: int  # the message's own time, whichever of its times named it
+
+
+# The times that name one message: its own, and those of the edits that lead back to it.
+ORIGINAL = """
+WITH RECURSIVE back(ts) AS (
+    SELECT %(sent)s::bigint
+    UNION ALL
+    SELECT link.target_ts_ms FROM ingest.edit_timestamps link JOIN back ON link.edit_ts_ms = back.ts
+     WHERE link.conversation_id = %(conversation)s AND link.author_aci = %(author)s
+)
+SELECT min(ts) AS ts FROM back
+"""
+DELETED = """
+WITH RECURSIVE family(ts) AS (
+    SELECT %(sent)s::bigint
+    UNION
+    SELECT link.edit_ts_ms FROM ingest.edit_timestamps link
+      JOIN family ON link.target_ts_ms = family.ts
+     WHERE link.conversation_id = %(conversation)s AND link.author_aci = %(author)s
+)
+SELECT EXISTS (
+    SELECT 1 FROM ingest.tombstones gone JOIN family ON gone.sent_ts_ms = family.ts
+     WHERE gone.conversation_id = %(conversation)s AND gone.author_aci = %(author)s
+) AS deleted
+"""
 
 
 class AmbiguousTarget(ValueError):
@@ -139,6 +165,8 @@ class IngestStore:
                         "('ingest.reactions', 'INSERT'), ('ingest.reactions', 'UPDATE'), "
                         "('ingest.reactions', 'DELETE'), ('ingest.reactions', 'SELECT'), "
                         "('ingest.tombstones', 'SELECT'), ('ingest.tombstones', 'INSERT'), "
+                        "('ingest.edit_timestamps', 'SELECT'), "
+                        "('ingest.edit_timestamps', 'INSERT'), "
                         "('ingest.signal_numbers', 'SELECT'), ('ingest.signal_numbers', 'INSERT'), "
                         "('ingest.signal_numbers', 'UPDATE')) "
                         "AS required(relation, privilege)"
@@ -285,11 +313,13 @@ class IngestStore:
                 group=address.conversation_type == "group",
             )
         )
+        # A disabled conversation still takes deletions, and the edit times they may name.
+        mutation = isinstance(event, Deletion) or edit_target is not None
         with self._connect() as connection:
             configured = connection.execute(
                 "SELECT id, external_id, type FROM ingest.conversations "
                 "WHERE channel = 'signal' AND (enabled OR %s)",
-                (isinstance(event, Deletion),),
+                (mutation,),
             ).fetchall()
             known = next(
                 (
@@ -305,7 +335,7 @@ class IngestStore:
             allowed = connection.execute(
                 "SELECT id, enabled FROM ingest.conversations "
                 "WHERE id = %s AND (enabled OR %s) FOR UPDATE",
-                (known, isinstance(event, Deletion)),
+                (known, mutation),
             ).fetchone()
             if allowed is None:
                 return None
@@ -321,13 +351,25 @@ class IngestStore:
                     return self._delete(connection, conversation, event, bool(allowed["enabled"]))
                 if isinstance(event, Reaction):
                     return self._react(connection, conversation, address, envelope, payload, event)
+                if edit_target is not None:
+                    sent = mutation_timestamp(envelope, payload, edit_target)
+                    if sent is None or sent <= edit_target:
+                        return None
+                    return self._edit(
+                        connection,
+                        conversation,
+                        address.author_aci,
+                        edit_target,
+                        sent,
+                        edit_body(payload),
+                        bool(allowed["enabled"]),
+                    )
                 return self._save_message(
                     connection,
                     conversation,
                     address,
                     envelope,
                     payload,
-                    edit_target,
                 )
             except AmbiguousTarget:
                 return None
@@ -339,26 +381,12 @@ class IngestStore:
         address: Address,
         envelope: Json,
         payload: Json,
-        edit_target: int | None,
     ) -> UUID | None:
-        if edit_target is not None:
-            body = edit_body(payload)
-            sent = mutation_timestamp(envelope, payload, edit_target)
-            if body is None or sent is None or sent <= edit_target:
-                return None
-            return self._edit(connection, conversation, address.author_aci, edit_target, sent, body)
         content = message_content(payload)
         sent = timestamp(payload.get("timestamp"))
         if content is None or sent is None:
             return None
-        if (
-            connection.execute(
-                "SELECT 1 FROM ingest.tombstones WHERE conversation_id = %s AND author_aci = %s "
-                "AND sent_ts_ms = %s",
-                (conversation, address.author_aci, sent),
-            ).fetchone()
-            is not None
-        ):
+        if self._deleted(connection, conversation, address.author_aci, sent):
             return None
 
         message = uuid4()
@@ -435,6 +463,36 @@ class IngestStore:
         append_event(connection, "message.created", conversation, message)
         return message
 
+    @staticmethod
+    def _original(
+        connection: psycopg.Connection[DictRow], conversation: UUID, author: str, sent: int
+    ) -> int:
+        """The time of the message that `sent` names, which may be the time of one of its edits."""
+        row = connection.execute(
+            ORIGINAL, {"conversation": conversation, "author": author, "sent": sent}
+        ).fetchone()
+        return sent if row is None else int(row["ts"])
+
+    @staticmethod
+    def _deleted(
+        connection: psycopg.Connection[DictRow], conversation: UUID, author: str, sent: int
+    ) -> bool:
+        """Whether a delete named the message sent at `sent`, or any edit of it."""
+        row = connection.execute(
+            DELETED, {"conversation": conversation, "author": author, "sent": sent}
+        ).fetchone()
+        return row is not None and bool(row["deleted"])
+
+    @staticmethod
+    def _bury(
+        connection: psycopg.Connection[DictRow], conversation: UUID, author: str, sent: int
+    ) -> None:
+        connection.execute(
+            "INSERT INTO ingest.tombstones (conversation_id, author_aci, sent_ts_ms) "
+            "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            (conversation, author, sent),
+        )
+
     def _target(
         self,
         connection: psycopg.Connection[DictRow],
@@ -442,12 +500,13 @@ class IngestStore:
         author: str,
         sent: int,
     ) -> Target | None:
+        original = self._original(connection, conversation, author, sent)
         rows = connection.execute(
             "SELECT m.id, m.from_me, m.author_key, m.erased_at, m.erased_reason, m.kind, "
             "i.value AS aci "
             "FROM ingest.messages m LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
             "WHERE conversation_id = %s AND sent_ts_ms = %s",
-            (conversation, sent),
+            (conversation, original),
         ).fetchall()
         matching = [
             row for row in rows if author == (self._owner if row["from_me"] else row["aci"])
@@ -463,6 +522,7 @@ class IngestStore:
             row["erased_at"] is not None,
             deleted_for_everyone(row),
             row["kind"],
+            original,
         )
 
     def _delete(
@@ -477,14 +537,13 @@ class IngestStore:
             return None
         target = self._target(connection, conversation, author, event.target_timestamp)
         if enabled:
-            connection.execute(
-                "INSERT INTO ingest.tombstones (conversation_id, author_aci, sent_ts_ms) "
-                "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                (conversation, author, event.target_timestamp),
-            )
+            # Both times: the one named may be an edit that has not arrived yet.
+            original = self._original(connection, conversation, author, event.target_timestamp)
+            for sent in {event.target_timestamp, original}:
+                self._bury(connection, conversation, author, sent)
         if target is None or target.deleted:
             return None
-        self._erase(connection, conversation, target.id, target.author_key, event.target_timestamp)
+        self._erase(connection, conversation, target.id, target.author_key, target.sent)
         return target.id
 
     @staticmethod
@@ -521,11 +580,35 @@ class IngestStore:
         author: str,
         target_sent: int,
         edit_sent: int,
-        body: str,
+        body: str | None,
+        enabled: bool,
     ) -> UUID | None:
-        target = self._target(connection, conversation, author, target_sent)
+        """Remember the edit's time, then apply its body, or the delete that already named it.
+
+        The time is kept even when the body is refused or has expired, because a delete can name
+        it later. A disabled conversation keeps it only for a message that is already stored.
+        """
+        original = self._original(connection, conversation, author, target_sent)
+        target = self._target(connection, conversation, author, original)
+        if not enabled and target is None:
+            return None
+        connection.execute(
+            "INSERT INTO ingest.edit_timestamps "
+            "(conversation_id, author_aci, edit_ts_ms, target_ts_ms) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (conversation, author, edit_sent, target_sent),
+        )
+        if self._deleted(connection, conversation, author, original):
+            if enabled:
+                self._bury(connection, conversation, author, original)
+            if target is None or target.deleted:
+                return None
+            self._erase(connection, conversation, target.id, target.author_key, target.sent)
+            return target.id
         if (
-            target is None
+            not enabled
+            or body is None
+            or target is None
             or target.erased
             or target.kind not in {"text", "attachment"}
             or (target.kind == "text" and not body)
@@ -616,6 +699,7 @@ class IngestStore:
         sent = timestamp(quote.get("id"))
         if author is None or sent is None:
             return None, None
+        sent = self._original(connection, conversation, author, sent)
         rows = connection.execute(
             "SELECT m.author_key, i.value AS aci FROM ingest.messages m "
             "LEFT JOIN ingest.identities i ON i.id = m.author_identity_id "
