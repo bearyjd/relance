@@ -233,6 +233,12 @@ service (#69) writes it out.
 | The default is `qwen3:8b` | it did better than `qwen2.5:7b-instruct` on the synthetic set and fits an 8 GB card |
 | A local model's "done" only makes an item "maybe done" | it too often takes an answer for a completion |
 
+## Time zone (28 December 2026)
+
+| Decision | Reason |
+|---|---|
+| `RELANCE_TIMEZONE` sets the zone; UTC stays the default | with UTC fixed, an owner far from it gets quiet hours in the afternoon and "tomorrow" as the wrong day |
+
 ## Providers and labelling (#59, #63, #104)
 
 | Decision | Reason |

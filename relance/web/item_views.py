@@ -2,15 +2,14 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from relance.crm.items import source_revisions
 from relance.crm.scoring import score
+from relance.extraction.schedule import ZONE as ZONE
 
-ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
 LIMIT = 101  # One more than a page shows.
 
 VIEWS = {

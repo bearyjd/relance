@@ -11,11 +11,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 import httpx2
 import psycopg
 
+from relance.extraction.schedule import ZONE as ZONE
 from relance.ingest.envelope import Json
 from relance.ingest.pull import IngestUnavailable, stream_frames
 from relance.ingest.store import timestamp
@@ -35,7 +35,6 @@ RETRY_INTERVAL = 2.0
 PING_WITHIN = 5.0  # Longer than the gateway allows the ntfy server.
 FAILED = "That command failed. Check the web before sending it again."
 TOO_MANY = "Too many commands. Wait a minute, then send it again."
-ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
 
 
 class RelayUnavailable(RuntimeError):

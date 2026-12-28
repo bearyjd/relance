@@ -544,7 +544,7 @@ service does not start with any other value.
   when it ends. The worker logs `model_calls_used_up` once.
 - **Drafts over the limit.** `draft N` is answered with "No draft for item 12: today's model calls are used up.
   Ask again tomorrow." Such a request is not kept.
-- **The day** is the calendar day in the owner's time zone (`TIMEZONE` in `relance/extraction/schedule.py`, UTC), so it
+- **The day** is the calendar day in the owner's time zone (`RELANCE_TIMEZONE`, UTC unless set), so it
   has 23 or 25 hours where summer time starts or ends. Only a later day starts at zero: a clock that goes back
   keeps the count. A clock that was far ahead blocks calls until the end of tomorrow at most: the worker's next
   check saves tomorrow in place of the wrong day. It also keeps the replaced day in `later_day` until a new day
