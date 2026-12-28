@@ -184,19 +184,22 @@ candidates, and writes the reply that `draft N` asks for. No message text leaves
 model server has no network but the worker's, which has no route to the internet. Providers outside
 this computer are not used by any service, and whether they may be is still your decision above.
 
-It needs an NVIDIA card with 8 GB, its container toolkit and CDI file, about 8 GB of memory and
-10 GB of disk. On the processor alone a reading may not finish in the 150 seconds allowed, and is
-then tried again for ever; this is untested. Download the model once:
+It needs about 8 GB of memory for the model and 10 GB of disk. A graphics card is optional: with an
+NVIDIA card of 8 GB, its container toolkit and CDI file, a conversation takes a few seconds. Without
+one, on an 8-core desktop-class processor, a batch of 8 short messages took about 40 seconds. A reading
+that takes longer than 150 seconds is abandoned and tried again, so a much slower computer, or very
+long messages, may never finish. Download the model once:
 
 ```sh
 relance -f compose.llm.yaml --profile llm-pull run --rm llm-pull
 ```
 
-Then add `-f compose.llm.yaml -f compose.llm.gpu.yaml` to your `up -d` command, after the other
-files. Name them in every command from then on, `down` too, or the model server stays behind and
-holds up the next `up`. The easiest way is to put them in your `relance` shorthand; then leave
-`-f compose.llm.yaml` out of the commands here, as a file named twice does not work. To switch the
-model off, run `down` with the files first, then `up` without. `RELANCE_LOCAL_MODEL` in `.env` names
+Then add `-f compose.llm.yaml` to your `up -d` command, after the other files, and with an NVIDIA card
+`-f compose.llm.gpu.yaml` after it. Name them in every command from then on, `down` too, or the model
+server stays behind and holds up the next `up`. The easiest way is to put them in your `relance`
+shorthand; then leave `-f compose.llm.yaml` out of the commands here, as a file named twice does not
+work. To switch the model off, run `down` with the files first, then `up` without.
+`RELANCE_LOCAL_MODEL` in `.env` names
 another model; download it with the command above. The worker then reports
 extraction as `local`.
 
