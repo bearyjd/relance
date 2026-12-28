@@ -281,7 +281,10 @@ def create_app(
         return token, fields_with_csrf
 
     def login_page(request: Request, *, denied: bool = False) -> Response:
-        challenge = secrets.token_urlsafe(32)
+        # Keep a challenge the browser already has, so a second tab does not spoil the first.
+        challenge = request.cookies.get(LOGIN_CSRF, "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge):
+            challenge = secrets.token_urlsafe(32)
         response = display(
             request,
             "login.html",

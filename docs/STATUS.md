@@ -7,7 +7,9 @@ pull requests.
 keep notes, run commands from Note to Self, send highlights there, erase old message text, purge a
 person or conversation, log your security-relevant actions, and make encrypted backups. **It has only ever run on fictional data.** It finds
 open loops and drafts replies with a [model on this computer](HUMAN_STEPS.md#5-choose-the-model), or in
-the simulator with a rule-based stand-in. The local model has been scored only on fictional conversations.
+the simulator with a rule-based stand-in. The local model has been scored only on fictional conversations. On tidy ones it meets the targets
+in [EVAL](EVAL.md); on 30 messy, realistic ones it found about 6 open loops in 10, and about 4 in 10 of
+those it listed were right (`eval/synthetic/messy.jsonl`).
 
 **The build has stopped here.** Every roadmap item that does not wait for the owner is merged. The
 definition of done in the brief is not met: three acceptance criteria are open, one of them waived in part. See
