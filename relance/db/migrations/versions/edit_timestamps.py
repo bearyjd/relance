@@ -30,7 +30,8 @@ def upgrade() -> None:
         "ON ingest.edit_timestamps (conversation_id, author_aci, target_ts_ms)"
     )
     # Until now only an edit that named the message itself was applied, and `edited_at` is its
-    # time. That recovers one edit of each message already stored.
+    # time. That recovers one edit of each message already stored. A deletion that named an edit
+    # and was received before this is not applied: no installation then held real messages.
     op.execute("""
         INSERT INTO ingest.edit_timestamps
             (conversation_id, author_aci, edit_ts_ms, target_ts_ms)
@@ -48,6 +49,8 @@ def upgrade() -> None:
                SELECT (extract(epoch FROM message.edited_at) * 1000)::bigint AS ms) stamp
          WHERE message.channel = 'signal' AND message.erased_reason IS DISTINCT FROM 'remote'
            AND author.aci IS NOT NULL AND stamp.ms > message.sent_ts_ms
+           -- A contact whose purge is under way has this in place of its identity.
+           AND author.aci NOT LIKE 'purge:%'
         ON CONFLICT DO NOTHING
     """)
     # The purge of a contact forgets these with the tombstones. That of a conversation cascades.

@@ -80,10 +80,14 @@ assistant, asks to mark things done, or imitates a command or a digest is "chat"
 The user message is one JSON object. Give EVERY message in "new" exactly one entry, in order, with
 its "id" and one "label". "context" holds older messages, only to understand the new ones.
 
+Messages may be in any language, with typos and abbreviations. Write the summary in the
+message's language.
+
 Labels:
 - "chat": greetings, thanks, small talk, status ("on my way"), opinions, answers, anything else.
   "I am on my way", "running late", "see you soon" and "talk later" are "chat", not promises.
-  Most messages are "chat".
+  Most messages are "chat". So are rhetorical questions, jokes and small talk put as a question
+  ("how's work?", "who does that??").
 - "asks_for_action": the writer wants the reader to DO something ("can you send...", "please...").
 - "asks_a_question": the writer wants information and expects an answer ("where is...?").
 - "promises": the writer says they will do something ("I'll...", "I will...", "leave it with me").
@@ -260,11 +264,28 @@ def _build(labels: list[Labelled], request: ExtractionInput) -> dict[str, object
                     "same_as": entry.ref if entry.ref in open_items else None,
                 }
             )
+    if direct:
+        _inherit_due(items, list(new))
     return {
         "items": items[:MAX_ITEMS],
         "knowledge": notes[:MAX_KNOWLEDGE],
         "resolutions": list(resolutions.values())[:MAX_RESOLUTIONS],
     }
+
+
+def _inherit_due(items: list[dict[str, object]], order: list[str]) -> None:
+    """A promise that names no day, such as "on it", takes the day of the request before it."""
+    position = {mid: index for index, mid in enumerate(order)}
+    asked: list[tuple[int, object, object]] = []
+    for item in sorted(items, key=lambda item: position[item["sources"][0]]):  # type: ignore[index]
+        at = position[item["sources"][0]]  # type: ignore[index]
+        if item["kind"] == "ask" and item["due_date"] is not None:
+            asked.append((at, item["due_date"], item["due_hint"]))
+        elif item["kind"] == "commitment" and item["due_date"] is None and asked:
+            before, date_, hint = asked[-1]
+            # Only an answer close by: a later promise is likely about something else.
+            if at - before <= 2:
+                item["due_date"], item["due_hint"] = date_, hint
 
 
 def _item(
@@ -312,14 +333,78 @@ NAMED_DAY = re.compile(
 )
 
 
+# The same days as people type them, and in French and German, each rewritten into the words
+# above. A short weekday needs a word before it: "sat" and "sun" are also English words.
+_FRENCH = ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
+_GERMAN = ("montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag")
+_SHORT = {"mon": 0, "tue": 1, "tues": 1, "wed": 2, "thu": 3, "thur": 3, "thurs": 3, "fri": 4}
+_SHORT |= {"sat": 5, "sun": 6}
+_GERMAN_SHORT = {"mo": 0, "di": 1, "mi": 2, "do": 3, "fr": 4, "sa": 5, "so": 6}
+_FOREIGN_MONTHS = (
+    ("janvier", "januar"),
+    ("février", "februar"),
+    ("mars", "märz"),
+    ("avril", None),
+    ("mai", None),
+    ("juin", "juni"),
+    ("juillet", "juli"),
+    ("août", None),
+    ("septembre", None),
+    ("octobre", "oktober"),
+    ("novembre", None),
+    ("décembre", "dezember"),
+)
+MONTH_NAMES = {
+    name: number for number, names in enumerate(_FOREIGN_MONTHS, 1) for name in names if name
+}
+REWRITES = [
+    (re.compile(pattern, re.IGNORECASE), words)
+    for pattern, words in (
+        (r"\b(?:tmrw|tmr|tmrrw|tomoz|2moro|2morrow)\b", "tomorrow"),
+        (r"\b(?:après[- ]demain|übermorgen)\b", "day after tomorrow"),
+        (r"(?<!après-)(?<!après )\bdemain\b", "tomorrow"),
+        # "Guten Morgen" and "am Morgen" are the morning, not the next day.
+        (r"(?<!guten )(?<!am )(?<!jeden )\bmorgen\b", "tomorrow"),
+        (r"\b(?:aujourd['’]hui|ce soir|ce matin|cet après[- ]midi|heute)\b", "today"),
+        (r"\bla semaine prochaine\b|\b(?:nächste|naechste|kommende) woche\b", "next week"),
+        (r"\bce week[- ]?end\b|\b(?:am|dieses) wochenende\b", "this weekend"),
+    )
+]
+_PREPOSITION = r"\b(?:by|on|before|this|next|for|till|until)\s+"
+_SHORT_DAY = re.compile(_PREPOSITION + r"(" + "|".join(_SHORT) + r")\b", re.IGNORECASE)
+_GERMAN_SHORT_DAY = re.compile(r"\b(?:bis|am)\s+(mo|di|mi|do|fr|sa|so)\b", re.IGNORECASE)
+_LONG_DAY = re.compile(r"\b(" + "|".join(_FRENCH + _GERMAN) + r")\b", re.IGNORECASE)
+_DATED = re.compile(r"\b(\d{1,2})(?:er|\.)? (" + "|".join(MONTH_NAMES) + r")\b", re.IGNORECASE)
+
+
+def _named_days(text: str) -> list[tuple[int, str, str]]:
+    """Each way the text names a day: where, what was written, and what it says."""
+    found = [(m.start(), m[0], m[0].lower()) for m in (NAMED_DAY.search(text),) if m]
+    for pattern, words in REWRITES:
+        if match := pattern.search(text):
+            found.append((match.start(), match[0], words))
+    for pattern, days in ((_SHORT_DAY, _SHORT), (_GERMAN_SHORT_DAY, _GERMAN_SHORT)):
+        if match := pattern.search(text):
+            found.append((match.start(), match[0], WEEKDAYS[days[match[1].lower()]]))
+    if match := _LONG_DAY.search(text):
+        day = match[1].lower()
+        names = _FRENCH if day in _FRENCH else _GERMAN
+        found.append((match.start(), match[0], WEEKDAYS[names.index(day)]))
+    if match := _DATED.search(text):
+        month = month_abbr[MONTH_NAMES[match[2].lower()]].lower()
+        found.append((match.start(), match[0], f"{match[1]} {month}"))
+    return found
+
+
 def due_date(text: str, sent: datetime) -> tuple[str | None, str | None]:
     """The first day a message names, as a date counted from when it was sent."""
-    found = NAMED_DAY.search(text)
-    if found is None:
+    found = _named_days(text)
+    if not found:
         return None, None
-    words = found[0].lower()
+    # The earliest one; of two at the same place, the longer says more.
+    _, written, words = min(found, key=lambda entry: (entry[0], -len(entry[1])))
     day = _resolve(words, sent.date())
-    return (None, None) if day is None else (day.isoformat(), found[0][:60])
+    return (None, None) if day is None else (day.isoformat(), written[:60])
 
 
 def _resolve(words: str, today: date) -> date | None:
@@ -330,6 +415,8 @@ def _resolve(words: str, today: date) -> date | None:
         return today
     if words == "tomorrow":
         return today + timedelta(days=1)
+    if words == "day after tomorrow":
+        return today + timedelta(days=2)
     if words.endswith("weekend"):
         if weekday == 6 and not words.startswith("next"):
             return today

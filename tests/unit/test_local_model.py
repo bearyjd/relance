@@ -238,3 +238,44 @@ def test_a_reading_and_a_reply_ask_for_the_same_context_and_few_threads() -> Non
     assert 1 <= options[0]["num_thread"] <= 6
     for key in ("num_thread", "num_ctx"):
         assert options[0][key] == options[1][key]
+
+
+@pytest.mark.parametrize(
+    ("text", "day"),
+    [
+        ("will pick some up tmrw", "2026-03-05"),
+        ("veggie or not for fri?", "2026-03-06"),
+        ("send it by wed pls", "2026-03-04"),
+        ("the plumber can do thurs 9-12", None),
+        ("I sat there in the sun", None),
+        ("je te dis demain", "2026-03-05"),
+        ("après-demain si tu veux", "2026-03-06"),
+        ("tu peux garder le chat mardi soir ?", "2026-03-10"),
+        ("envoie le mail avant jeudi", "2026-03-05"),
+        ("je regarde ça ce soir", "2026-03-04"),
+        ("le 2 avril", "2026-04-02"),
+        ("kannst du mir bis fr die Unterlagen schicken?", "2026-03-06"),
+        ("und kommst du am Samstag mit?", "2026-03-07"),
+        ("wann soll ich morgen da sein", "2026-03-05"),
+        ("Guten Morgen!", None),
+        ("heute noch", "2026-03-04"),
+        ("do you have the keys", None),
+        ("am 3. Mai", "2026-05-03"),
+    ],
+)
+def test_days_as_people_type_them(text: str, day: str | None) -> None:
+    assert due_date(text, SENT)[0] == day
+
+
+def test_a_promise_without_a_day_takes_the_day_of_the_request_it_answers() -> None:
+    data = request(row(1, "Ana", "can you send it by friday?"), row(2, "me", "on it"))
+    result = extract(data, labelled(1, "asks_for_action"), labelled(2, "promises"))
+    assert [item["due_date"] for item in result["items"]] == ["2026-03-06"] * 2
+    later = request(
+        row(1, "Ana", "can you send it by friday?"),
+        *[row(number, "Ana", "ha") for number in (2, 3)],
+        row(4, "me", "I'll water your plants"),
+    )
+    labels = [labelled(2, "chat"), labelled(3, "chat"), labelled(4, "promises")]
+    result = extract(later, labelled(1, "asks_for_action"), *labels)
+    assert [item["due_date"] for item in result["items"]] == ["2026-03-06", None]
