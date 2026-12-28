@@ -484,7 +484,7 @@ def test_the_linking_file_is_complete_on_its_own() -> None:
     """Linking runs it alone, and Docker refuses a service it cannot build or pull."""
     for name, service in load(SIGNAL_CLI, ROOT)["services"].items():
         assert "image" in service, name
-        assert service["tmpfs"] == ["/tmp:exec"], name  # signal-cli loads a library from it
+        assert service["tmpfs"] == TMPFS[name], name  # signal-cli loads a library from /tmp
 
 
 def removals(document: Document) -> Iterator[tuple[str, Document]]:
