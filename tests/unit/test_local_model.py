@@ -219,3 +219,22 @@ def test_short_messages_leave_their_room_to_a_long_one() -> None:
     _shorten([], huge)
     assert len(huge[0]["text"]) == 12000
     assert huge[0]["text"].startswith("start ") and huge[0]["text"].endswith(" end")
+
+
+def test_a_reading_and_a_reply_ask_for_the_same_context_and_few_threads() -> None:
+    provider = local_provider("fixture")
+    options: list[dict[str, int]] = []
+
+    async def post(path: str, body: dict[str, Any], deadline: float) -> dict[str, object]:
+        if path == "api/show":
+            return {"details": {}}
+        options.append(body["options"])
+        answer = {"messages": [labelled(1, "chat")]}
+        return {"done": True, "message": {"role": "assistant", "content": json.dumps(answer)}}
+
+    provider._post = post  # type: ignore[method-assign]
+    asyncio.run(provider.extract(request(row(1, "Ana", "hello"))))
+    asyncio.run(provider.draft("ask", ["Could you call?"]))
+    assert 1 <= options[0]["num_thread"] <= 6
+    for key in ("num_thread", "num_ctx"):
+        assert options[0][key] == options[1][key]

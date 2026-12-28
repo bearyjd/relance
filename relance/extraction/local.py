@@ -7,6 +7,7 @@ settled here. The result goes through the same checks as any other provider's.
 """
 
 import json
+import os
 import re
 from calendar import month_abbr, monthrange
 from copy import deepcopy
@@ -30,6 +31,9 @@ LOCAL_ENDPOINT = "http://127.0.0.1:11434"
 TIMEOUT = 150
 # New messages read in one pass, so that one answer stays within the time and the context.
 MAX_NEW_PER_PASS = 8
+# Ollama starts a thread for each core of the machine. A container may be allowed fewer processors,
+# and the threads then wait on each other until every reading times out.
+THREADS = max(1, min(6, len(os.sched_getaffinity(0))))
 # Characters of message text shown to the model. Items are built from the whole text.
 MAX_NEW_TEXT = 12000
 MAX_CONTEXT_TEXT = 4000
@@ -153,6 +157,7 @@ class LocalProvider(HTTPProvider):
             "temperature": 0,
             "num_ctx": CONTEXT_TOKENS,
             "num_predict": ANSWER_TOKENS,
+            "num_thread": THREADS,
         }
         return body
 
@@ -169,7 +174,10 @@ class LocalProvider(HTTPProvider):
     async def draft(self, kind: str, texts: list[str]) -> object:
         """Suggest the owner's next message about these messages."""
         payload = json.dumps({"kind": kind, "messages": texts}, ensure_ascii=True)
-        return await self.complete(REPLY_PROMPT, payload[:MAX_REPLY_INPUT])
+        # The same context and threads as a reading, or Ollama loads the model again.
+        return await self.complete(
+            REPLY_PROMPT, payload[:MAX_REPLY_INPUT], num_ctx=CONTEXT_TOKENS, num_thread=THREADS
+        )
 
 
 def _answer_schema(ids: list[str]) -> dict[str, object]:

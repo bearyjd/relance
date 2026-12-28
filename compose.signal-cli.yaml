@@ -34,18 +34,10 @@ services:
       - --ignore-avatars
       - --ignore-stickers
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "test", "-S", "/run/signal/signal.sock"]
-      interval: 2s
-      retries: 30
     volumes:
       - signal-account:/state
       - signal-socket:/run/signal
     networks: [signal-out]
-
-  gateway:
-    depends_on:
-      signal-cli: {condition: service_healthy}
 
   # Shows the QR code to scan with your phone, then prints your account ID.
   signal-link:
