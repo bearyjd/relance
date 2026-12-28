@@ -76,9 +76,15 @@ def attachment_record(value: object) -> Attachment | None:
     )
 
 
+CONTROL_FLAGS = ("isExpirationUpdate", "isEndSession", "isProfileKeyUpdate")
+
+
 def message_content(payload: Json) -> Content | None:
     """Drop ignored variants and pick a single body representation."""
     if payload.get("viewOnce", False) is not False:
+        return None
+    # signal-cli states these on every message; one that is true is a control message.
+    if any(payload.get(flag, False) is not False for flag in CONTROL_FLAGS):
         return None
     group = payload.get("groupInfo")
     if isinstance(group, dict) and group.get("type") != "DELIVER":
@@ -94,6 +100,7 @@ def message_content(payload: Json) -> Content | None:
         "previews",
         "textStyles",
         "hasProfileKey",
+        *CONTROL_FLAGS,
         "destination",
         "destinationNumber",
         "destinationUuid",

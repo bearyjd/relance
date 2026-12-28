@@ -124,7 +124,8 @@ class GatewayDiscovery:
         self._token = token
 
     async def list_conversations(self) -> list[Json]:
-        async with httpx2.AsyncClient(base_url=self.origin, timeout=4, trust_env=False) as client:
+        # The gateway allows each of its two listings a minute.
+        async with httpx2.AsyncClient(base_url=self.origin, timeout=130, trust_env=False) as client:
             result = await client.get(
                 "/conversations",
                 headers={"Authorization": f"Bearer {self._token}"},

@@ -2,20 +2,30 @@
 
 import asyncio
 import json
+import logging
 import re
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
 from relance.json_wire import decode_wire
+from relance.logs import log_event
 
+logger = logging.getLogger(__name__)
 Json = dict[str, Any]
 Stream = Literal["ingest", "self"]
-MAX_FRAME = 1024 * 1024
+# A contact list is one frame, and a large one is several megabytes.
+MAX_FRAME = 16 * 1024 * 1024
 TIMEOUT = 5
+# signal-cli refreshes stale profiles over the network before it lists contacts, so those
+# calls get this many times the usual limit.
+LISTING_PATIENCE = 12
+LISTINGS = {"listContacts", "listGroups"}
+# An unlinked account sends a subscriber nothing at all, so it is asked for this often.
+ACCOUNT_CHECK_SECONDS = 300
 BUFFERED_FRAMES = 16
 MAX_TEXT = 4096
 NOT_SENT = "relance-not-sent"  # Response header: Signal was never asked to send.
@@ -131,6 +141,32 @@ def matches_address(
     if number is not None and (number in identifiers) != owner:
         return False
     return legacy is None or (isinstance(legacy, str) and legacy in (aci, number))
+
+
+def display_name(row: Json) -> str:
+    """The saved name, or what the person calls themselves. A new link often has only the latter."""
+    profile = object_or_empty(row.get("profile"))
+    for source, keys in (
+        (row, ("name",)),
+        (row, ("nickName",)),
+        (row, ("givenName", "familyName")),
+        (profile, ("givenName", "familyName")),
+    ):
+        parts = [part for key in keys if isinstance(part := source.get(key), str) and part]
+        if parts:
+            return " ".join(parts)
+    return ""
+
+
+def one_message_failed(exception: object) -> bool:
+    """signal-cli could not read one message, such as one with no session yet.
+
+    It names the error's class. Anything else, a lost authorization among them, ends the stream.
+    """
+    kind = object_or_empty(exception).get("type")
+    return isinstance(kind, str) and kind.startswith(
+        ("Protocol", "InvalidMetadata", "UntrustedIdentity", "SelfSend")
+    )
 
 
 def positive_int(value: object) -> bool:
@@ -271,7 +307,8 @@ class SignalConnection:
         request_id = self._request_id
         encoded = request_frame(request_id, method, params)
         try:
-            async with asyncio.timeout(TIMEOUT):
+            patience = LISTING_PATIENCE if method in LISTINGS else 1
+            async with asyncio.timeout(TIMEOUT * patience):
                 self._writer.write(encoded)
                 await self._writer.drain()
                 while True:
@@ -335,18 +372,26 @@ class SignalConnection:
                 row = object_or_empty(entry)
                 identifier = row.get(key)
                 if isinstance(identifier, str):
-                    name = row.get("name")
-                    rows.append(
-                        {
-                            "id": identifier,
-                            "type": kind,
-                            "name": name if isinstance(name, str) else "",
-                        }
-                    )
+                    rows.append({"id": identifier, "type": kind, "name": display_name(row)})
         return rows
 
+    async def _next(self, check: Callable[[], Awaitable[None]] | None) -> Json:
+        if self._buffered:
+            return self._buffered.popleft()
+        while True:
+            try:
+                # Cancelling a read takes nothing from the stream, so no frame is lost.
+                async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
+                    return await self._read()
+            except TimeoutError:
+                if check is not None:
+                    await check()
+
     async def subscribe(
-        self, identifiers: set[str], opened: Callable[[], None] = lambda: None
+        self,
+        identifiers: set[str],
+        opened: Callable[[], None] = lambda: None,
+        check: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[Json, None]:
         try:
             subscription = await self._call("subscribeReceive")
@@ -359,7 +404,7 @@ class SignalConnection:
         try:
             opened()
             while True:
-                frame = self._buffered.popleft() if self._buffered else await self._read()
+                frame = await self._next(check)
                 params = object_or_empty(frame.get("params"))
                 if (
                     frame.get("method") != "receive"
@@ -370,12 +415,14 @@ class SignalConnection:
                     raise SignalUnavailable("Unexpected Signal subscription frame")
                 result = object_or_empty(params.get("result"))
                 account = result.get("account")
-                if (
-                    not isinstance(account, str)
-                    or account not in identifiers
-                    or "exception" in result
-                ):
+                if not isinstance(account, str) or account not in identifiers:
                     raise SignalUnavailable("Signal receive failed")
+                if "exception" in result:
+                    if not one_message_failed(result["exception"]):
+                        raise SignalUnavailable("Signal receive failed")
+                    # The subscription goes on, and ending it would lose what follows.
+                    log_event(logger, logging.WARNING, "signal_message_unreadable")
+                    continue
                 envelope = object_or_empty(result.get("envelope"))
                 if envelope:
                     yield envelope
@@ -429,7 +476,7 @@ class SignalAdapter:
     async def events(self) -> AsyncGenerator[tuple[Stream, Json], None]:
         try:
             async with self._connect() as (connection, identifiers):
-                subscription = connection.subscribe(identifiers, self._opened)
+                subscription = connection.subscribe(identifiers, self._opened, self._still_linked)
                 async with aclosing(subscription) as events:
                     async for event in events:
                         classified = classify(event, self._owner_aci, identifiers)
@@ -441,6 +488,13 @@ class SignalAdapter:
         finally:
             if self.link == "up":
                 self.link = "unknown"
+
+    async def _still_linked(self) -> None:
+        try:
+            await self.verify_owner()
+        except SignalNotReached as error:
+            # The stream was open, so what was on its way counts as interrupted.
+            raise SignalUnavailable(str(error)) from None
 
     def _opened(self) -> None:
         self.link = "up"
