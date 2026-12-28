@@ -23,17 +23,15 @@ x-signal: &signal
 services:
   signal-cli:
     <<: *signal
+    # signal-cli does not replace a socket left by a hard stop, and would then fail at every start.
     command:
-      - signal-cli
-      - --data-dir=/state
-      - daemon
-      - --socket=/run/signal/signal.sock
-      - --receive-mode=manual
-      - --no-receive-stdout
-      - --ignore-attachments
-      - --ignore-stories
-      - --ignore-avatars
-      - --ignore-stickers
+      - sh
+      - -c
+      - >-
+        rm -f /run/signal/signal.sock;
+        exec signal-cli --data-dir=/state daemon --socket=/run/signal/signal.sock
+        --receive-mode=manual --no-receive-stdout --ignore-attachments --ignore-stories
+        --ignore-avatars --ignore-stickers
     restart: unless-stopped
     volumes:
       - signal-account:/state

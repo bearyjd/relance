@@ -1,4 +1,7 @@
+# Every long-running service comes back after a crash or a restart of the computer.
 services:
+  postgres:
+    restart: unless-stopped
   fake-signal:
     profiles: [simulator]
   migrate:
@@ -17,17 +20,22 @@ services:
     volumes:
       - ${RELANCE_LIVE_SOCKET_DIR:?provide the live Signal socket directory}:/run/relance/socket:ro
   ingest:
+    restart: unless-stopped
     environment:
       RELANCE_DEPLOY_MODE: live
   worker:
+    restart: unless-stopped
     environment:
       RELANCE_DEPLOY_MODE: live
   vault:
+    restart: unless-stopped
     environment:
       RELANCE_DEPLOY_MODE: live
   relay:
+    restart: unless-stopped
     environment:
       RELANCE_DEPLOY_MODE: live
   web:
+    restart: unless-stopped
     environment:
       RELANCE_DEPLOY_MODE: live

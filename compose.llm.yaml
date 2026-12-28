@@ -49,7 +49,8 @@ services:
       OLLAMA_NO_CLOUD: "1"
     volumes: [llm-models:/models:ro]
     depends_on:
-      worker: {condition: service_started}
+      # A restarted worker has a new network; the model server must move to it.
+      worker: {condition: service_started, restart: true}
 
   llm-pull:
     <<: *model
