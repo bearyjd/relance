@@ -390,6 +390,11 @@ bridge redacts it like any other deletion.
 
 # Reference
 
+The commands below are written for rootless Podman. With Docker as root, use `docker` for `podman`,
+drop `podman unshare`, and read `podman volume export VOLUME > FILE` as
+`docker run --rm -v VOLUME:/v:ro debian:trixie-slim tar -C /v -c . > FILE`. Define `relance` with
+`docker compose`, and name in it every Compose file you use, or the next command drops a service.
+
 ## Upgrade
 
 The database only moves forward: no version can be rolled back, and an older program cannot use a newer
