@@ -519,18 +519,20 @@ def test_the_upgrade_dates_stored_messages_by_their_first_event() -> None:
                 config.attributes["connection"] = connection
                 command.upgrade(config, "0024")
             engine.dispose()
-            store = MatrixStore(url, FieldProtector(bytes(32)), OWNER, set(), set())
             sender = str(uuid4())
-            # Written directly: the current enable() needs a newer schema.
+            # Written directly: the current writer needs a newer schema.
             with psycopg.connect(url) as connection:
                 connection.execute(
-                    "INSERT INTO ingest.conversations (channel, external_id, type, title, enabled, "
-                    "enabled_at) VALUES ('signal', %s, 'direct', 'Synthetic', true, now())",
-                    (sender,),
+                    "WITH scope AS (INSERT INTO ingest.conversations (channel, external_id, type, "
+                    "title, enabled, enabled_at) VALUES ('signal', %s, 'direct', 'Synthetic', "
+                    "true, now()) RETURNING id), message AS (INSERT INTO ingest.messages "
+                    "(conversation_id, channel, from_me, author_key, sent_ts_ms, sent_at, kind, "
+                    "body_enc, writer_revision) SELECT id, 'signal', true, 'me', %s, now(), "
+                    "'text', 'x', 4 FROM scope RETURNING id, conversation_id) "
+                    "INSERT INTO ingest.events (type, conversation_id, message_id) "
+                    "SELECT 'message.created', conversation_id, id FROM message",
+                    (sender, SENT),
                 )
-            store.ingest(
-                {"sourceUuid": sender, "dataMessage": {"timestamp": SENT, "message": "Synthetic"}}
-            )
             with psycopg.connect(url) as connection:
                 connection.execute("UPDATE ingest.events SET created_at = %s", (STORED,))
             migrate(url)

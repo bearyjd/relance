@@ -62,7 +62,8 @@ def test_allowed_write_binds_protected_text_and_no_quote_body() -> None:
         [{"id": known, "external_id": SENDER, "type": "direct"}],
         [{"author_key": "me", "aci": None}],
     ]
-    result.fetchone.side_effect = [{"id": known}, None, None, {"id": uuid4()}]
+    # Allowlist, no delete, the identity, the quote's own time, the insert.
+    result.fetchone.side_effect = [{"id": known}, None, None, None, {"id": uuid4()}]
     frame = envelope(
         quote={"id": 99, "authorUuid": str(OWNER), "text": "Synthetic secret quote"},
         mentions=[{"uuid": str(OWNER)}],
@@ -204,7 +205,14 @@ def test_edit_protects_replacement_and_appends_event() -> None:
             }
         ],
     ]
-    result.fetchone.side_effect = [{"id": known}, {"id": message}]
+    # Allowlist, the named time twice, no delete, the stored edit.
+    result.fetchone.side_effect = [
+        {"id": known, "enabled": True},
+        None,
+        None,
+        None,
+        {"id": message},
+    ]
     edited = {
         "sourceUuid": SENDER,
         "editMessage": {
@@ -243,7 +251,7 @@ def test_delete_can_erase_after_disable_without_recording_a_missing_message() ->
             else [],
             [],
         ]
-        result.fetchone.return_value = {"id": known, "enabled": False}
+        result.fetchone.return_value = {"id": known, "enabled": False, "ts": 55}
         assert store.ingest(envelope(remoteDelete={"targetTimestamp": 55})) == target
         calls = [call.args for call in connection.execute.call_args_list]
         assert not any("INSERT INTO ingest.tombstones" in call[0] for call in calls)
@@ -252,6 +260,23 @@ def test_delete_can_erase_after_disable_without_recording_a_missing_message() ->
             assert calls[-1][1] == ("message.erased", known, message)
         else:
             assert not any("INSERT" in call[0] for call in calls)
+
+
+def test_a_disabled_conversation_keeps_no_edit_time_of_an_unknown_message() -> None:
+    store, connection, _ = setup()
+    result = connection.execute.return_value
+    known = uuid4()
+    result.fetchall.side_effect = [[{"id": known, "external_id": SENDER, "type": "direct"}], []]
+    result.fetchone.return_value = {"id": known, "enabled": False, "ts": 100}
+    edited = {
+        "sourceUuid": SENDER,
+        "editMessage": {
+            "targetSentTimestamp": 100,
+            "dataMessage": {"timestamp": 120, "message": "Example edit"},
+        },
+    }
+    assert store.ingest(edited) is None
+    assert not any("INSERT" in call.args[0] for call in connection.execute.call_args_list)
 
 
 def test_reaction_removal_is_timestamped_and_scoped_to_author() -> None:
@@ -271,7 +296,7 @@ def test_reaction_removal_is_timestamped_and_scoped_to_author() -> None:
             }
         ],
     ]
-    result.fetchone.side_effect = [{"id": known}, {"id": identity}, {"message_id": message}]
+    result.fetchone.side_effect = [{"id": known}, None, {"id": identity}, {"message_id": message}]
     frame = envelope(
         reaction={
             "targetAuthorUuid": str(OWNER),
