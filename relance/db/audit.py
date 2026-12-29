@@ -14,6 +14,7 @@ LABELS = {
     "conversation.enabled": "Conversation enabled",
     "conversation.disabled": "Conversation disabled",
     "conversation.knowledge_set": "Knowledge setting saved",
+    "settings.new_chats": "Switching on new chats changed",
     "conversation.imported": "Export imported",
     "conversation.purge_requested": "Conversation purge requested",
     "contact.merged": "Contact merged",

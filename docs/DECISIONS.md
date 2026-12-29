@@ -233,6 +233,15 @@ service (#69) writes it out.
 | The default is `qwen3:8b` | it did better than `qwen2.5:7b-instruct` on the synthetic set and fits an 8 GB card |
 | A local model's "done" only makes an item "maybe done" | it too often takes an answer for a completion |
 
+## Every new chat (29 December 2026)
+
+| Decision | Reason |
+|---|---|
+| The owner may switch on every Signal chat at its first message; it is off by default | the owner asked for it: enabling about a thousand contacts by hand is not workable |
+| Only a message with something to store switches a chat on, and never a member seen only in a group | the owner does not want individuals added for being in a group |
+| Ingest can only call a database function that checks the switch | it keeps ingest without the right to add a conversation |
+| A purged chat is remembered by a digest of its Signal ID and stays off | otherwise the next message would undo the purge |
+
 ## Time zone (28 December 2026)
 
 | Decision | Reason |

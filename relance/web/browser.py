@@ -987,6 +987,7 @@ def create_app(
                 row for row in configured if not row["enabled"] and row["channel"] != "whatsapp"
             ],
             running=running,
+            new_chats=await asyncio.to_thread(store.new_chats_enabled),
             available=matching[:MAX_OFFERED],
             offered=len(offered),
             matched=len(matching),
@@ -1016,6 +1017,18 @@ def create_app(
             entries=entries,
             older=older,
         )
+
+    @app.post("/settings/new-chats")
+    async def new_chats(request: Request) -> Response:
+        token, values = await authorized_form(request, {"enable"})
+        if values["enable"] not in {"yes", "no"}:
+            raise HTTPException(status_code=422, detail="Invalid setting")
+        await asyncio.to_thread(
+            sessions.authorized_write,
+            token,
+            lambda tx: store.set_new_chats(values["enable"] == "yes", transaction=tx),
+        )
+        return RedirectResponse("/settings", 303)
 
     @app.post("/settings/enable")
     async def enable(request: Request) -> Response:

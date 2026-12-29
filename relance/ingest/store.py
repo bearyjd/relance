@@ -102,6 +102,10 @@ def deleted_for_everyone(message: DictRow) -> bool:
     return message["erased_at"] is not None and message["erased_reason"] != "retention"
 
 
+# The title of a chat switched on before anyone named it, as auto_enable_chat writes it.
+NEW_CHAT = "New chat"
+
+
 class IngestStore:
     def __init__(self, database_url: str, protector: FieldProtector, owner: UUID) -> None:
         self._database_url = database_url
@@ -282,6 +286,66 @@ class IngestStore:
         audit.append(transaction, "conversation.enabled", identifier, knowledge=knowledge)
         return identifier
 
+    def _auto_enable(
+        self,
+        connection: psycopg.Connection[DictRow],
+        address: Any,
+        envelope: Json,
+        group: object,
+    ) -> UUID | None:
+        """Add this chat if the owner switches on every chat at its first message."""
+        if isinstance(group, dict):
+            name = group.get("groupName")
+        else:  # The envelope names the sender, who for the owner's own message is the owner.
+            name = None if address.from_me else envelope.get("sourceName")
+        row = connection.execute(
+            "SELECT ingest.auto_enable_chat(%s, %s, %s) AS id",
+            (
+                address.conversation_type,
+                address.external_id,
+                name.replace("\x00", "") if isinstance(name, str) else "",
+            ),
+        ).fetchone()
+        return None if row is None or row["id"] is None else UUID(str(row["id"]))
+
+    @staticmethod
+    def _name_new_chat(
+        connection: psycopg.Connection[DictRow],
+        configured: list[DictRow],
+        conversation: UUID,
+        address: Any,
+        envelope: Json,
+    ) -> None:
+        """A chat the owner started has no name until the other person writes."""
+        name = envelope.get("sourceName")
+        if (
+            address.conversation_type != "direct"
+            or address.from_me
+            or not isinstance(name, str)
+            or not name.replace("\x00", "")
+            or not any(
+                row["id"] == conversation and row.get("title") == NEW_CHAT for row in configured
+            )
+        ):
+            return
+        connection.execute(
+            "UPDATE ingest.conversations SET title = %s WHERE id = %s AND title = %s",
+            (name.replace("\x00", "")[:200], conversation, NEW_CHAT),
+        )
+
+    def new_chats_enabled(self) -> bool:
+        with self._connect() as connection:
+            return connection.execute("SELECT 1 FROM ingest.auto_enable").fetchone() is not None
+
+    def set_new_chats(self, on: bool, *, transaction: psycopg.Connection[DictRow]) -> None:
+        changed = transaction.execute(
+            "INSERT INTO ingest.auto_enable DEFAULT VALUES ON CONFLICT DO NOTHING RETURNING one"
+            if on
+            else "DELETE FROM ingest.auto_enable RETURNING one"
+        ).fetchone()
+        if changed is not None:
+            audit.append(transaction, "settings.new_chats", None, enabled=on)
+
     def disable(
         self, conversation: UUID, *, transaction: psycopg.Connection[DictRow] | None = None
     ) -> bool:
@@ -317,8 +381,11 @@ class IngestStore:
         mutation = isinstance(event, Deletion) or edit_target is not None
         with self._connect() as connection:
             configured = connection.execute(
-                "SELECT id, external_id, type FROM ingest.conversations "
-                "WHERE channel = 'signal' AND (enabled OR %s)",
+                "SELECT id, external_id, type, title FROM ingest.conversations "
+                "WHERE channel = 'signal' AND (enabled OR %s) "
+                # One more row while the owner switches on new chats. Asked here, so that an
+                # unknown sender's identity goes to the database only then.
+                "UNION ALL SELECT NULL, NULL, 'new-chats', NULL FROM ingest.auto_enable",
                 (mutation,),
             ).fetchall()
             known = next(
@@ -330,6 +397,14 @@ class IngestStore:
                 ),
                 None,
             )
+            if (
+                known is None
+                and any(row["type"] == "new-chats" for row in configured)
+                and not mutation
+                and event is None
+                and message_content(payload)
+            ):
+                known = self._auto_enable(connection, address, envelope, group)
             if known is None:
                 return None
             allowed = connection.execute(
@@ -340,6 +415,7 @@ class IngestStore:
             if allowed is None:
                 return None
             conversation = UUID(str(allowed["id"]))
+            self._name_new_chat(connection, configured, conversation, address, envelope)
             try:
                 if isinstance(event, Deletion):
                     if mutation_timestamp(envelope, payload, event.target_timestamp) is None:

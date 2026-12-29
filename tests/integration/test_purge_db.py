@@ -72,6 +72,8 @@ TOKEN = "synthetic-purge-token"  # noqa: S105 - fixture value
 # Columns that cannot hold anything about a person. Everything else must be seeded.
 WITHOUT_TRACES: dict[str, str | set[str]] = {
     "core.settings": "deployment settings, written once by the migration",
+    "ingest.auto_enable": "the switch for new chats: a flag and a time",
+    "ingest.purged_chats": "a digest of a purged chat's Signal ID, which keeps it from returning",
     "core.web_sessions": "the owner's own logins",
     "core.llm_calls": "counts and model names, no column refers to a message",
     "core.audit_log": "IDs and counts that outlive a purge by design; `left` checks the rest of it",

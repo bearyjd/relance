@@ -118,6 +118,8 @@ GRANTS = (
     "GRANT SELECT ON core.audit_log TO relance_web",
     "GRANT EXECUTE ON FUNCTION core.append_audit(text, uuid, jsonb) TO relance_web",
     "GRANT SELECT, INSERT, UPDATE ON ingest.conversations TO relance_web",
+    # The switch for new chats. Ingest can only ask the function, which checks it.
+    "GRANT SELECT, INSERT, DELETE ON ingest.auto_enable TO relance_web",
     "GRANT SELECT ON ingest.messages TO relance_web",
     "GRANT USAGE ON SCHEMA crm TO relance_web",
     # Settings counts the waiting extraction work of each conversation, and reads nothing else.
@@ -167,6 +169,8 @@ GRANTS = (
     "core.web_purge_people(uuid, integer) TO relance_web",
     "GRANT SELECT (id, kind, requested_at, cleared_at, failures) ON core.purges TO relance_web",
     "GRANT SELECT, UPDATE ON ingest.conversations TO relance_ingest",
+    "GRANT SELECT ON ingest.auto_enable TO relance_ingest",
+    "GRANT EXECUTE ON FUNCTION ingest.auto_enable_chat(text, text, text) TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.messages TO relance_ingest",

@@ -49,6 +49,7 @@ FORMS: dict[str, dict[str, str]] = {
     "/settings/enable": {"id": "example", "kind": "group", "knowledge": "no"},
     "/settings/{conversation}/knowledge": {"knowledge": "yes"},
     "/settings/{conversation}/disable": {},
+    "/settings/new-chats": {"enable": "yes"},
     "/settings/whatsapp": {"title": "Example", "kind": "direct", "knowledge": "no"},
     "/settings/{conversation}/enable": {"knowledge": "no"},
     "/settings/bridge": {

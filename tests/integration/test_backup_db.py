@@ -146,6 +146,8 @@ def test_a_restore_brings_back_every_row_and_body(setup: Setup) -> None:
     world = setup.world
     world.rows("INSERT INTO relay.commands (received_ts_ms, verb, outcome) VALUES (1, 'done', 'x')")
     world.sessions.record_failure(known_device=False)
+    world.rows("INSERT INTO ingest.auto_enable DEFAULT VALUES")
+    world.rows("INSERT INTO ingest.purged_chats VALUES (encode(sha256('fictional'), 'hex'))")
     before = contents(world)
     # Nothing is compared between empty tables, except those named here.
     empty = {"core.llm_calls", "core.purges", "core.extraction_pending"}
@@ -175,6 +177,8 @@ def test_a_restore_brings_back_every_row_and_body(setup: Setup) -> None:
     assert before.pop("relay.drafts") and after.pop("relay.drafts") == []
     # The deliberate changes: the copy is marked, takes in no conversation, and sweeps the vault.
     assert before.pop("core.settings") != after.pop("core.settings")
+    # The switch for new chats goes off; what was purged is still remembered.
+    assert before.pop("ingest.auto_enable") and after.pop("ingest.auto_enable") == []
     old, new = before.pop("ingest.conversations"), after.pop("ingest.conversations")
     assert len(old) == len(new) and any('"enabled": true' in row for row in old)
     assert all('"enabled": false' in row for row in new)
