@@ -56,8 +56,14 @@
 <h2>Available in Signal</h2>
 <p>Enabling a conversation stores its messages and associated contact information.</p>
 {% if discovery_unavailable %}<p role="status">Signal is unavailable. You can still disable existing conversations.</p>
-{% elif not available %}<p>No additional conversations are available.</p>
+{% elif not offered %}<p>No additional conversations are available.</p>
 {% else %}
+<form action="/settings" method="get" class="enable">
+  <label>Name <input type="search" name="q" value="{{ query }}" maxlength="100"></label>
+  <button>Search</button>
+</form>
+{% if not matched %}<p role="status">No conversation has that in its name.</p>
+{% elif matched > available | length %}<p>Showing {{ available | length }} of {{ matched }}. Search by name to find another.</p>{% endif %}
 <ul class="rows">
 {% for row in available %}
   <li>

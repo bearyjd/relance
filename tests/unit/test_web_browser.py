@@ -290,3 +290,25 @@ def test_a_second_sign_in_tab_does_not_spoil_the_first() -> None:
         assert form_token(client.get("/login").text) == first
         client.cookies.clear()
         assert form_token(client.get("/login").text) != first
+
+
+def test_settings_sorts_and_searches_a_long_contact_list() -> None:
+    store = MagicMock(spec=IngestStore)
+    store.configured_conversations.return_value = []
+    sessions = MagicMock(spec=Sessions)
+    sessions.active.return_value = True
+    sessions.csrf.return_value = "fixture-csrf"
+    discovery = MagicMock()
+    names = ["", "zed", "Bea", "ana", *(f"contact {number:03d}" for number in range(150))]
+    discovery.list_conversations = AsyncMock(
+        return_value=[{"id": str(uuid4()), "type": "direct", "name": name} for name in names]
+    )
+    app = create_app(store, sessions, discovery, ["relance.example.test"])
+    with TestClient(app, base_url="https://relance.example.test") as client:
+        client.cookies.set("__Host-relance_session", "fixture-session")
+        page = client.get("/settings").text
+        assert page.index("<div>ana") < page.index("<div>Bea") < page.index("<div>contact 000")
+        assert "Showing 100 of 154" in page and "<div>zed" not in page
+        found = client.get("/settings", params={"q": " ZE "}).text
+        assert "<div>zed" in found and "<div>ana" not in found
+        assert "No conversation has that" in client.get("/settings", params={"q": "nobody"}).text
