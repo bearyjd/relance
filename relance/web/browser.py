@@ -112,6 +112,8 @@ CANDIDATE_REFUSALS = {
     "state": "That action is not available for this candidate now.",
 }
 RECONCILE_SECONDS = 60
+# Conversations offered on one settings page. A name search finds the rest.
+MAX_OFFERED = 100
 
 
 class Discovery(Protocol):
@@ -939,7 +941,7 @@ def create_app(
         return RedirectResponse("/label", 303)
 
     @app.get("/settings")
-    async def settings(request: Request) -> Response:
+    async def settings(request: Request, q: Annotated[str, Query(max_length=100)] = "") -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
@@ -965,6 +967,13 @@ def create_app(
                 if row["enabled"] and row["id"] in backlog
             ]
         spent = None if budget is None else await asyncio.to_thread(budget.spent_until)
+        # A linked phone brings every contact it knows, so the list is sorted and searched.
+        offered = [row for row in available if row["id"] not in enabled]
+        wanted = q.strip().casefold()
+        matching = sorted(
+            (row for row in offered if wanted in row["name"].casefold()),
+            key=lambda row: (not row["name"], row["name"].casefold()),
+        )
         return display(
             request,
             "settings.html",
@@ -978,7 +987,10 @@ def create_app(
                 row for row in configured if not row["enabled"] and row["channel"] != "whatsapp"
             ],
             running=running,
-            available=[row for row in available if row["id"] not in enabled],
+            available=matching[:MAX_OFFERED],
+            offered=len(offered),
+            matched=len(matching),
+            query=q.strip(),
             discovery_unavailable=unavailable,
             bridge_enabled=bridge,
             waiting=waiting,
