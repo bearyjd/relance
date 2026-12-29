@@ -191,7 +191,10 @@ them one by one. It is off until you press it. With it on:
 
 - A direct chat switches on when a message passes between you and that person, either way. Someone you
   only see in a group does not. A group switches on with its first message.
-- Knowledge is off for these chats. A chat you disable or purge stays off.
+- Knowledge is off for these chats. A chat you disable or purge stays off. A chat you purged before
+  upgrading to this version is not remembered and can switch on again.
+- A chat you start is called "New chat" until that person writes.
+- Restoring a backup turns the switch off.
 - Anyone who writes to you is stored and read by the model, people you do not know too, and work chats.
   Disable what you do not want, or purge it.
 - Each reading counts towards the day's limit of model calls, `RELANCE_DAILY_MODEL_CALLS`.

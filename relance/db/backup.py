@@ -376,6 +376,10 @@ def restore(
     def after(connection: Connection) -> None:
         # The vault volume may be newer than the backup. No purge ends before the sweep has.
         connection.exec_driver_sql(SWEEP)
+        # A chat added and then disabled after the backup has no row here, so nothing would keep
+        # it off. The owner switches new chats on again if they still want that. Done after
+        # migration, which gives an older backup the table.
+        connection.exec_driver_sql("DELETE FROM ingest.auto_enable")
 
     try:
         migrate(url, before=before, after=after)

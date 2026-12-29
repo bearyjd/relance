@@ -27,7 +27,7 @@ def upgrade() -> None:
     # A digest of the chat's Signal ID: enough to refuse it, and not to say who it was.
     op.execute("""
         CREATE TABLE ingest.purged_chats (
-            key_sha256  bytea PRIMARY KEY CHECK (octet_length(key_sha256) = 32)
+            key_sha256  text PRIMARY KEY CHECK (key_sha256 ~ '^[0-9a-f]{64}$')
         )
     """)
     op.execute("""
@@ -35,7 +35,7 @@ def upgrade() -> None:
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
         BEGIN
             INSERT INTO ingest.purged_chats
-            VALUES (sha256(convert_to(OLD.external_id, 'UTF8')))
+            VALUES (encode(sha256(convert_to(OLD.external_id, 'UTF8')), 'hex'))
             ON CONFLICT DO NOTHING;
             RETURN NEW;
         END;
@@ -62,7 +62,7 @@ def upgrade() -> None:
                 RETURN NULL;
             END IF;
             IF EXISTS (SELECT 1 FROM ingest.purged_chats
-                        WHERE key_sha256 = sha256(convert_to(external, 'UTF8'))) THEN
+                        WHERE key_sha256 = encode(sha256(convert_to(external, 'UTF8')), 'hex')) THEN
                 RETURN NULL;
             END IF;
             INSERT INTO ingest.conversations
@@ -71,6 +71,13 @@ def upgrade() -> None:
                     coalesce(nullif(left(name, 200), ''), 'New chat'), true, false, now())
             ON CONFLICT (channel, external_id) DO NOTHING
             RETURNING id INTO added;
+            -- A purge that committed while the insert waited for its old row is seen only now.
+            IF added IS NOT NULL AND EXISTS (
+                SELECT 1 FROM ingest.purged_chats
+                 WHERE key_sha256 = encode(sha256(convert_to(external, 'UTF8')), 'hex')) THEN
+                DELETE FROM ingest.conversations WHERE id = added;
+                RETURN NULL;
+            END IF;
             IF added IS NOT NULL THEN
                 PERFORM core.append_audit('conversation.enabled', added, '{"knowledge": false}');
             END IF;

@@ -1,5 +1,7 @@
 """The owner's switch for new chats: what turns on at its first message, and what never does."""
 
+import threading
+import time
 from collections.abc import Iterator
 from uuid import uuid4
 
@@ -62,6 +64,8 @@ def test_a_first_direct_message_either_way_switches_the_chat_on(chat: Chat) -> N
     envelope = {"sourceUuid": str(OWNER), "syncMessage": {"sentMessage": sent}}
     assert chat.ingest.ingest({**envelope, "sourceName": "The Owner"}) is not None
     assert rows(chat, written_to)[0]["title"] == "New chat"
+    assert direct(chat, written_to, sourceName="Sam Example") is not None
+    assert rows(chat, written_to)[0]["title"] == "Sam Example"
 
 
 def test_a_group_switches_on_without_its_members(chat: Chat) -> None:
@@ -110,6 +114,27 @@ def test_a_disabled_or_purged_chat_stays_off(chat: Chat) -> None:
         connection.execute("DELETE FROM ingest.conversations WHERE purging")
     assert direct(chat, disabled) is None and direct(chat, purged) is None
     assert rows(chat, disabled)[0]["enabled"] is False and rows(chat, purged) == []
+
+
+def test_a_purge_that_commits_while_a_message_waits_wins(chat: Chat) -> None:
+    other = str(uuid4())
+    switch(chat, True)
+    assert direct(chat, other) is not None
+    purge = psycopg.connect(chat.url)
+    purge.execute(
+        "UPDATE ingest.conversations SET purging = true, enabled = false, "
+        "external_id = 'purge:' || id WHERE external_id = %s",
+        (other,),
+    )
+    found: list[object] = []
+    # It cannot see the purge yet, and waits on the row the purge is changing.
+    message = threading.Thread(target=lambda: found.append(direct(chat, other)))
+    message.start()
+    time.sleep(1)
+    purge.commit()
+    purge.close()
+    message.join(timeout=30)
+    assert found == [None] and rows(chat, other) == []
 
 
 def test_switching_off_stops_new_chats_and_is_logged_once(chat: Chat) -> None:
