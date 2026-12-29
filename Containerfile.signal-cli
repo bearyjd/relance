@@ -1,6 +1,6 @@
 # signal-cli for a real account, used only with compose.signal-cli.yaml. The release is pinned by
 # its checksum; its version is the one the contract tests run against.
-FROM docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates qrencode \
     && rm -rf /var/lib/apt/lists/*
