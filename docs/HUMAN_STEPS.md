@@ -184,6 +184,18 @@ unit of your own, and restart the computer once to check it.
 If you use ntfy: a gateway that starts while the account is unlinked stops and tries again without
 sending an alert.
 
+### Switching on every new chat
+
+Settings has a switch that turns on each Signal chat at its first new message, so you need not enable
+them one by one. It is off until you press it. With it on:
+
+- A direct chat switches on when a message passes between you and that person, either way. Someone you
+  only see in a group does not. A group switches on with its first message.
+- Knowledge is off for these chats. A chat you disable or purge stays off.
+- Anyone who writes to you is stored and read by the model, people you do not know too, and work chats.
+  Disable what you do not want, or purge it.
+- Each reading counts towards the day's limit of model calls, `RELANCE_DAILY_MODEL_CALLS`.
+
 ## 5. Choose the model
 
 Relance can run a model on this computer. It reads the chats you enabled, finds items and note
@@ -475,7 +487,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0036:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0037:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.

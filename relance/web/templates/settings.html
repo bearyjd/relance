@@ -10,6 +10,14 @@
 </ul>
 <p>A purge leaves this list when nothing remains. If the labelling page is on, the labelled set follows within a minute.</p>
 {% endif %}
+<h2>New chats</h2>
+<p>{% if new_chats %}<strong>On.</strong> A Signal chat is switched on at its first new message, with Knowledge off.{% else %}<strong>Off.</strong> Only the chats you enable are stored.{% endif %}</p>
+<p>Someone you only see in a group is not switched on until a direct message passes between you. A chat you disable or purge stays off. Anyone who writes to you counts, people you do not know too.</p>
+<form action="/settings/new-chats" method="post" class="enable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="enable" value="{{ 'no' if new_chats else 'yes' }}">
+  <button{% if new_chats %} class="quiet"{% endif %}>{{ 'Stop switching on new chats' if new_chats else 'Switch on every chat' }}</button>
+</form>
 <h2>Enabled conversations</h2>
 {% if configured %}
 <ul class="rows">

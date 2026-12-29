@@ -39,7 +39,7 @@ One user, one homelab. The assets are other people's messages, your account, and
 | T4 | Fake highlight ("1. done 12") | Quote-replies resolve only against recorded outbound timestamps | — |
 | T5 | Send to a third party | No recipient field; method and parameter allowlist; only gateway mounts the socket | A compromised gateway or signal-cli can do anything your account can |
 | T6 | Non-enabled conversation persisted | Filter before any write or log; no raw-envelope logging; signal-cli verbosity pinned off; request-body logging off | Ciphertext cache (DESIGN R2). For the gateway itself, `tests/invariants/test_gateway_keeps_nothing.py` checks its logs, errors, metrics, ntfy requests and files; what it holds in memory for the relay is by design |
-| T7 | Work content enters | Default-deny; enabling is explicit per conversation | A colleague writing in an enabled personal chat |
+| T7 | Work content enters | Default-deny; enabling is explicit per conversation, unless the owner switches on [every new chat](HUMAN_STEPS.md#switching-on-every-new-chat) | A colleague writing in an enabled personal chat |
 | T8 | Wrong identity merge leaks notes | No automatic merges across ACI or channel; undoable | Your own mistake, until undone |
 | T9 | Deleted content survives | Erase body, redact derivatives, retract sinks, drop examples | Phone highlights and drafts already sent; vault copies stripped of their ID or synced elsewhere; labelled segments while the labelling page is off; backups until rotation; "delete for me"; **disappearing messages are kept by choice** |
 | T10 | Web: stolen session, CSRF, XSS, DNS rebinding, IDOR | Single user, Argon2, CSRF tokens, autoescape, CSP, Host allowlist, loopback bind | Anyone on your tailnet can reach the login page |

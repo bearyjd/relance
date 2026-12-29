@@ -282,6 +282,41 @@ class IngestStore:
         audit.append(transaction, "conversation.enabled", identifier, knowledge=knowledge)
         return identifier
 
+    def _auto_enable(
+        self,
+        connection: psycopg.Connection[DictRow],
+        address: Any,
+        envelope: Json,
+        group: object,
+    ) -> UUID | None:
+        """Add this chat if the owner switches on every chat at its first message."""
+        if isinstance(group, dict):
+            name = group.get("groupName")
+        else:  # The envelope names the sender, who for the owner's own message is the owner.
+            name = None if address.from_me else envelope.get("sourceName")
+        row = connection.execute(
+            "SELECT ingest.auto_enable_chat(%s, %s, %s) AS id",
+            (
+                address.conversation_type,
+                address.external_id,
+                name.replace("\x00", "") if isinstance(name, str) else "",
+            ),
+        ).fetchone()
+        return None if row is None or row["id"] is None else UUID(str(row["id"]))
+
+    def new_chats_enabled(self) -> bool:
+        with self._connect() as connection:
+            return connection.execute("SELECT 1 FROM ingest.auto_enable").fetchone() is not None
+
+    def set_new_chats(self, on: bool, *, transaction: psycopg.Connection[DictRow]) -> None:
+        changed = transaction.execute(
+            "INSERT INTO ingest.auto_enable DEFAULT VALUES ON CONFLICT DO NOTHING RETURNING one"
+            if on
+            else "DELETE FROM ingest.auto_enable RETURNING one"
+        ).fetchone()
+        if changed is not None:
+            audit.append(transaction, "settings.new_chats", None, enabled=on)
+
     def disable(
         self, conversation: UUID, *, transaction: psycopg.Connection[DictRow] | None = None
     ) -> bool:
@@ -318,7 +353,10 @@ class IngestStore:
         with self._connect() as connection:
             configured = connection.execute(
                 "SELECT id, external_id, type FROM ingest.conversations "
-                "WHERE channel = 'signal' AND (enabled OR %s)",
+                "WHERE channel = 'signal' AND (enabled OR %s) "
+                # One more row while the owner switches on new chats. Asked here, so that an
+                # unknown sender's identity goes to the database only then.
+                "UNION ALL SELECT NULL, NULL, 'new-chats' FROM ingest.auto_enable",
                 (mutation,),
             ).fetchall()
             known = next(
@@ -330,6 +368,14 @@ class IngestStore:
                 ),
                 None,
             )
+            if (
+                known is None
+                and any(row["type"] == "new-chats" for row in configured)
+                and not mutation
+                and event is None
+                and message_content(payload)
+            ):
+                known = self._auto_enable(connection, address, envelope, group)
             if known is None:
                 return None
             allowed = connection.execute(
