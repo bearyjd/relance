@@ -124,7 +124,8 @@ class GatewayDiscovery:
         self._token = token
 
     async def list_conversations(self) -> list[Json]:
-        async with httpx2.AsyncClient(base_url=self.origin, timeout=4, trust_env=False) as client:
+        # The gateway allows each of its two listings a minute.
+        async with httpx2.AsyncClient(base_url=self.origin, timeout=130, trust_env=False) as client:
             result = await client.get(
                 "/conversations",
                 headers={"Authorization": f"Bearer {self._token}"},
@@ -280,7 +281,10 @@ def create_app(
         return token, fields_with_csrf
 
     def login_page(request: Request, *, denied: bool = False) -> Response:
-        challenge = secrets.token_urlsafe(32)
+        # Keep a challenge the browser already has, so a second tab does not spoil the first.
+        challenge = request.cookies.get(LOGIN_CSRF, "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge):
+            challenge = secrets.token_urlsafe(32)
         response = display(
             request,
             "login.html",

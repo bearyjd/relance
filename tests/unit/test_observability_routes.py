@@ -146,7 +146,7 @@ def test_gateway_reports_only_the_link_state(tmp_path: Path) -> None:
 def test_the_link_is_up_only_while_a_subscription_is_open(monkeypatch: pytest.MonkeyPatch) -> None:
     class Connection:
         async def subscribe(
-            self, identifiers: set[str], opened: Any
+            self, identifiers: set[str], opened: Any, check: Any
         ) -> AsyncGenerator[dict[str, Any], None]:
             opened()
             while True:

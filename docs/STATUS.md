@@ -7,7 +7,9 @@ pull requests.
 keep notes, run commands from Note to Self, send highlights there, erase old message text, purge a
 person or conversation, log your security-relevant actions, and make encrypted backups. **It has only ever run on fictional data.** It finds
 open loops and drafts replies with a [model on this computer](HUMAN_STEPS.md#5-choose-the-model), or in
-the simulator with a rule-based stand-in. The local model has been scored only on fictional conversations.
+the simulator with a rule-based stand-in. The local model has been scored only on fictional conversations. On tidy ones it meets the targets
+in [EVAL](EVAL.md); on 30 messy, realistic ones it found about 6 open loops in 10, and about 4 in 10 of
+those it listed were right (`eval/synthetic/messy.jsonl`).
 
 **The build has stopped here.** Every roadmap item that does not wait for the owner is merged. The
 definition of done in the brief is not met: three acceptance criteria are open, one of them waived in part. See
@@ -145,7 +147,7 @@ comes first here:
    documentation.
 7. **ntfy**, for both the link alert and the ping.
 8. **Upgrade of a database with real data.** The written steps were run once, from revision 0015 to 0023,
-   on a simulator stack with no conversations stored. `main` is now at 0035. The step that moves notes to the
+   on a simulator stack with no conversations stored. `main` is now at 0036. The step that moves notes to the
    renamed volume was run on its own, with one fictional note.
 9. **Any language model.** Claude, Codex, Ollama and OpenAI-compatible providers were tested with
    responses written by hand. Eval numbers, items and drafts come from the rule-based `FakeLLM` and say

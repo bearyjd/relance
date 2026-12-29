@@ -177,6 +177,13 @@ storage but keeps what is already stored.
 
 Then test Note to Self: send `open` to yourself, and check that one answer comes back.
 
+Docker starts the services again after the computer restarts. Rootless Podman does not: enable
+`podman-restart.service` for your user and `loginctl enable-linger`, or run your `up -d` command from a
+unit of your own, and restart the computer once to check it.
+
+If you use ntfy: a gateway that starts while the account is unlinked stops and tries again without
+sending an alert.
+
 ## 5. Choose the model
 
 Relance can run a model on this computer. It reads the chats you enabled, finds items and note
@@ -206,6 +213,13 @@ extraction as `local`.
 A small model makes mistakes. It can miss a request, or list something nobody asked of you. It never
 closes an item by itself: at most it marks one "maybe done" for you to confirm. Check the list
 against your chats before you rely on it.
+
+### Your time zone
+
+Set `RELANCE_TIMEZONE` in `.env` to a name such as `Europe/Zurich`, then run your `up -d` command
+again. Without it everything follows UTC: the digest at 07:30, quiet hours from 21:00 to 07:00, the
+day a message means by "tomorrow", and the daily limit on model calls. The web pages that show a time
+of day still show UTC.
 
 ## 6. Set the ntfy topic
 
@@ -239,7 +253,7 @@ Both are off by default. Set them in `.env`, then run your
   in the ntfy app on your phone.
 
 The ping holds no names, counts, message text or links. It is sent once for the
-highlights posted together, never in quiet hours (21:00 to 07:00 UTC) and not
+highlights posted together, never in quiet hours (21:00 to 07:00, [your time](#your-time-zone)) and not
 for command answers. It is best effort: it is tried once, so a failure loses that
 ping, never the highlight, and logs a warning without the URL. A highlight whose
 delivery was not confirmed gets no ping.
@@ -372,8 +386,8 @@ off are applied when you turn it on again. Messages are caught up to 10,000 even
 64 MiB of text held in memory if that comes first. Older messages in that gap are not stored, their
 deletions still apply, and `bridge_history_cut_short` is logged.
 
-The overlay gives `ingest` 1 GiB for this. No service restarts by itself. One that reaches its memory limit is killed (exit code 137 in
-`relance ps -a`): `relance -f compose.bridge.yaml up -d` starts it again. If `ingest` is killed again
+The overlay gives `ingest` 1 GiB for this. A service that reaches its memory limit is killed (exit code 137 in `relance ps -a`) and started
+again. If `ingest` is killed again
 and again, raise its `mem_limit` in `compose.bridge.yaml`.
 
 Disappearing messages are kept, as for Signal: the bridge bot's "Message disappeared" redaction is
@@ -382,6 +396,11 @@ no timer badge. A message you "delete for me" on your phone may be erased here t
 bridge redacts it like any other deletion.
 
 # Reference
+
+The commands below are written for rootless Podman. With Docker as root, use `docker` for `podman`,
+drop `podman unshare`, and read `podman volume export VOLUME > FILE` as
+`docker run --rm -v VOLUME:/v:ro debian:trixie-slim tar -C /v -c . > FILE`. Define `relance` with
+`docker compose`, and name in it every Compose file you use, or the next command drops a service.
 
 ## Upgrade
 
@@ -456,7 +475,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0035:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0036:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.

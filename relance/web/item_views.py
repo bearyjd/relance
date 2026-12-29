@@ -2,15 +2,14 @@
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from relance.crm.items import source_revisions
 from relance.crm.scoring import score
+from relance.extraction.schedule import ZONE as ZONE
 
-ZONE = ZoneInfo("UTC")  # The owner's choice, recorded in docs/DECISIONS.md.
 LIMIT = 101  # One more than a page shows.
 
 VIEWS = {
@@ -130,4 +129,7 @@ class ItemViews:
             revisions = source_revisions(connection, [row["id"] for row in rows])
             for row in rows:
                 row["source_revision"] = revisions[row.pop("id")]
+                # A due date is midnight in the owner's zone, which in UTC can be the day before.
+                if row["due_at"] is not None:
+                    row["due_at"] = row["due_at"].astimezone(ZONE)
             return rows

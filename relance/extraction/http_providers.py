@@ -164,7 +164,7 @@ class HTTPProvider:
         """Change nothing: an outside model's answer is accepted or refused as a whole."""
         return result
 
-    async def complete(self, instructions: str, payload: str) -> str:
+    async def complete(self, instructions: str, payload: str, **options: int) -> str:
         """One plain-text answer from a model on this computer. Refused for any other."""
         if not self._local or self._kind != "ollama":
             raise ValueError("Plain completions are only for a local model")
@@ -179,7 +179,7 @@ class HTTPProvider:
             ],
             "stream": False,
             "think": False,
-            "options": {"temperature": 0.2, "num_predict": 300},
+            "options": {"temperature": 0.2, "num_predict": 300, **options},
         }
         answer = await self._post(PATHS[self._kind], body, deadline)
         refuse_remote(answer)

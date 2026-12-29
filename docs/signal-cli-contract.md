@@ -23,6 +23,11 @@ The result contains `account`, an `envelope` when available, and an `exception` 
 receive errors. A numbered account can be represented by its phone number. The
 simulator uses a synthetic ACI for its numberless account.
 
+An `exception` whose `type` names a failure to read one message (`Protocol…`, `InvalidMetadata…`, `InvalidMessage…`,
+`UntrustedIdentity…`, `SelfSend…`) is logged without its text and passed over. Any other ends the
+stream. An unlinked account sends a subscriber nothing, so the gateway asks `listAccounts` every five
+quiet minutes while subscribed.
+
 The [pinned JSON records](https://github.com/AsamK/signal-cli/tree/v0.14.11/src/main/java/org/asamk/signal/json)
 describe envelope source IDs and timestamps, direct data, flattened sent-message
 sync data, edits, deletes, reactions, quotes, attachments, and group metadata.

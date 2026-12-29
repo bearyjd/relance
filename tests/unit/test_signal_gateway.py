@@ -21,6 +21,8 @@ from relance.relay.gateway.signal import (
     SignalUnavailable,
     Stream,
     classify,
+    display_name,
+    one_message_failed,
 )
 
 OWNER = UUID("00000000-0000-4000-8000-000000000001")
@@ -58,6 +60,8 @@ async def daemon(
                     result = [{"aci": str(OWNER), "number": None}]
                     if mode == "second-account":
                         result.append({"aci": OTHER, "number": None})
+                    if mode == "unlinked" and len(calls) > 2:
+                        result = []
                 elif method == "listContacts":
                     result = [{"uuid": OTHER, "name": "Synthetic contact", "privateNote": "omit"}]
                 elif method == "listGroups":
@@ -77,8 +81,19 @@ async def daemon(
                     }
                 elif method == "subscribeReceive":
                     result = 0
-                    if mode == "silent":
+                    if mode in ("silent", "unlinked"):
                         await write(id=request_id, result=result)
+                        continue
+                    if mode == "unreadable":
+                        await write(id=request_id, result=result)
+                        good = {"sourceUuid": OTHER, "dataMessage": {"timestamp": 125}}
+                        extras: tuple[Json, ...] = (
+                            {"exception": {"type": "ProtocolNoSessionException"}},
+                            {"envelope": good},
+                        )
+                        for extra in extras:
+                            params = {"subscription": 0, "result": {"account": str(OWNER), **extra}}
+                            await write(method="receive", params=params)
                         continue
                     # The self envelope may arrive before the subscription response.
                     await write(
@@ -120,6 +135,11 @@ async def daemon(
                                 "exception": {"message": "private fixture"},
                             },
                         },
+                    )
+                    # An unreadable message is passed over; another account's ends the stream.
+                    await write(
+                        method="receive",
+                        params={"subscription": 0, "result": {"account": OTHER}},
                     )
         finally:
             writer.close()
@@ -689,3 +709,62 @@ def test_notify_self_reaches_signal_only_when_set(
             assert calls[-1]["params"]["notifySelf"] is notify
 
     asyncio.run(run())
+
+
+def test_an_unreadable_message_does_not_end_the_stream(tmp_path: Path) -> None:
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, mode="unreadable"):
+            events = SignalAdapter(path, OWNER).events()
+            async with asyncio.timeout(2):
+                stream, envelope = await anext(events)
+            assert (stream, envelope["sourceUuid"]) == ("ingest", OTHER)
+            await events.aclose()
+
+    asyncio.run(run())
+
+
+def test_an_account_unlinked_in_silence_ends_the_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("relance.relay.gateway.signal.ACCOUNT_CHECK_SECONDS", 0.05)
+
+    async def run() -> None:
+        path = tmp_path / "signal.sock"
+        async with daemon(path, mode="unlinked") as calls:
+            adapter = SignalAdapter(path, OWNER)
+            with pytest.raises(SignalUnavailable) as error:
+                async with asyncio.timeout(2):
+                    await anext(adapter.events())
+            assert type(error.value) is SignalUnavailable and adapter.link == "down"
+            assert [call["method"] for call in calls].count("listAccounts") == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("row", "name"),
+    [
+        ({"name": "Ana B", "givenName": "Ana"}, "Ana B"),
+        ({"name": "", "nickName": "Nan"}, "Nan"),
+        ({"name": "", "givenName": "Ana", "familyName": "Berg"}, "Ana Berg"),
+        ({"name": "", "profile": {"givenName": "Ana", "familyName": None}}, "Ana"),
+        ({"profile": None}, ""),
+    ],
+)
+def test_a_contact_is_named_as_well_as_signal_knows_them(row: Json, name: str) -> None:
+    assert display_name(row) == name
+
+
+@pytest.mark.parametrize(
+    ("exception", "passed_over"),
+    [
+        ({"type": "ProtocolInvalidMessageException"}, True),
+        ({"type": "UntrustedIdentityException"}, True),
+        ({"type": "AuthorizationFailedException"}, False),
+        ({"message": "no type"}, False),
+        (None, False),
+    ],
+)
+def test_only_a_failure_of_one_message_is_passed_over(exception: object, passed_over: bool) -> None:
+    assert one_message_failed(exception) is passed_over

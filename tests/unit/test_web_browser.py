@@ -279,3 +279,14 @@ def test_password_cli_creates_private_verifier(
     assert Sessions("postgresql:///synthetic_test", target.read_text().strip()).password_matches(
         password
     )
+
+
+def test_a_second_sign_in_tab_does_not_spoil_the_first() -> None:
+    sessions = MagicMock(spec=Sessions)
+    sessions.active.return_value = False
+    app = create_app(MagicMock(spec=IngestStore), sessions, MagicMock(), ["relance.example.test"])
+    with TestClient(app, base_url="https://relance.example.test") as client:
+        first = form_token(client.get("/login").text)
+        assert form_token(client.get("/login").text) == first
+        client.cookies.clear()
+        assert form_token(client.get("/login").text) != first

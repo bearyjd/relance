@@ -40,7 +40,19 @@ services:
   llm:
     <<: *model
     network_mode: "service:worker"
-    restart: on-failure
+    restart: unless-stopped
+    # A worker that crashes and restarts gets a new network, and leaves this server alone in the
+    # old one, which then holds only loopback. It stops, so that its restart joins the new one.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama serve & server=$$!
+        trap 'kill $$server' TERM INT
+        while kill -0 $$server 2>/dev/null; do
+          tail -n +3 /proc/net/dev | grep -qv '^ *lo:' || { kill $$server; exit 1; }
+          sleep 10 & wait $$!
+        done
+        exit 1
     environment:
       HOME: /tmp
       OLLAMA_HOST: 127.0.0.1:11434
@@ -49,7 +61,8 @@ services:
       OLLAMA_NO_CLOUD: "1"
     volumes: [llm-models:/models:ro]
     depends_on:
-      worker: {condition: service_started}
+      # A restarted worker has a new network; the model server must move to it.
+      worker: {condition: service_started, restart: true}
 
   llm-pull:
     <<: *model

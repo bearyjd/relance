@@ -76,9 +76,29 @@ def attachment_record(value: object) -> Attachment | None:
     )
 
 
+CONTROL_FLAGS = ("isExpirationUpdate", "isEndSession", "isProfileKeyUpdate")
+
+
+LONG_TEXT = "text/x-signal-plain"
+
+
+def without_long_text(attachments: Any) -> Any:
+    """A long message carries its own text again as a file; the whole text is in `message`."""
+    if not isinstance(attachments, list):
+        return attachments
+    return [
+        row
+        for row in attachments
+        if not (isinstance(row, dict) and row.get("contentType") == LONG_TEXT)
+    ]
+
+
 def message_content(payload: Json) -> Content | None:
     """Drop ignored variants and pick a single body representation."""
     if payload.get("viewOnce", False) is not False:
+        return None
+    # signal-cli states these on every message; one that is true is a control message.
+    if any(payload.get(flag, False) is not False for flag in CONTROL_FLAGS):
         return None
     group = payload.get("groupInfo")
     if isinstance(group, dict) and group.get("type") != "DELIVER":
@@ -94,6 +114,7 @@ def message_content(payload: Json) -> Content | None:
         "previews",
         "textStyles",
         "hasProfileKey",
+        *CONTROL_FLAGS,
         "destination",
         "destinationNumber",
         "destinationUuid",
@@ -101,9 +122,11 @@ def message_content(payload: Json) -> Content | None:
         "contacts",
         "sticker",
         "pollCreate",
+        # A reply to one of your stories. The story itself is not stored.
+        "storyContext",
     }:
         return None
-    raw_attachments = payload.get("attachments", [])
+    raw_attachments = without_long_text(payload.get("attachments", []))
     contacts = payload.get("contacts", [])
     sticker = payload.get("sticker")
     poll = payload.get("pollCreate")
@@ -148,7 +171,7 @@ def edit_body(payload: Json) -> str | None:
     """Accept an explicit body change without attachment metadata changes."""
     body = payload.get("message")
     # Empty text is meaningful for an attachment caption.
-    if not isinstance(body, str) or payload.get("attachments"):
+    if not isinstance(body, str) or without_long_text(payload.get("attachments")):
         return None
     if message_content({**payload, "message": "text"}) != Content("text", "text"):
         return None

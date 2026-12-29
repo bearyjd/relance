@@ -11,7 +11,18 @@ START = 1760000000000
 
 
 def data(timestamp: int, **fields: Any) -> Json:
-    return {"timestamp": timestamp, "message": None, "expiresInSeconds": 0, **fields}
+    """A data message with the fields signal-cli 0.14.11 states on every one."""
+    return {
+        "timestamp": timestamp,
+        "message": None,
+        "expiresInSeconds": 0,
+        "isExpirationUpdate": False,
+        "viewOnce": False,
+        "isEndSession": False,
+        "isProfileKeyUpdate": False,
+        "hasProfileKey": True,
+        **fields,
+    }
 
 
 def sent(destination: str, **fields: Any) -> Json:

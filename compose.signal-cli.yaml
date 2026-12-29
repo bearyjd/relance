@@ -10,7 +10,8 @@ x-signal: &signal
     dockerfile: Containerfile.signal-cli
   user: "10001:10001"
   read_only: true
-  tmpfs: [/tmp]
+  # signal-cli unpacks its native library here and loads it. Docker's tmpfs forbids that by default.
+  tmpfs: ["/tmp:exec"]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   mem_limit: 1g
@@ -22,30 +23,20 @@ x-signal: &signal
 services:
   signal-cli:
     <<: *signal
+    # signal-cli does not replace a socket left by a hard stop, and would then fail at every start.
     command:
-      - signal-cli
-      - --data-dir=/state
-      - daemon
-      - --socket=/run/signal/signal.sock
-      - --receive-mode=manual
-      - --no-receive-stdout
-      - --ignore-attachments
-      - --ignore-stories
-      - --ignore-avatars
-      - --ignore-stickers
+      - sh
+      - -c
+      - >-
+        rm -f /run/signal/signal.sock;
+        exec signal-cli --data-dir=/state daemon --socket=/run/signal/signal.sock
+        --receive-mode=manual --no-receive-stdout --ignore-attachments --ignore-stories
+        --ignore-avatars --ignore-stickers
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "test", "-S", "/run/signal/signal.sock"]
-      interval: 2s
-      retries: 30
     volumes:
       - signal-account:/state
       - signal-socket:/run/signal
     networks: [signal-out]
-
-  gateway:
-    depends_on:
-      signal-cli: {condition: service_healthy}
 
   # Shows the QR code to scan with your phone, then prints your account ID.
   signal-link:
