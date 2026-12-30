@@ -177,6 +177,7 @@ GRANTS = (
     "GRANT SELECT ON ingest.auto_enable TO relance_ingest",
     "GRANT EXECUTE ON FUNCTION ingest.auto_enable_chat(text, text, text) TO relance_ingest",
     "GRANT INSERT ON ingest.contacts TO relance_ingest",
+    "GRANT SELECT (id, display_name), UPDATE (display_name) ON ingest.contacts TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.identities, ingest.signal_numbers TO relance_ingest",
     "GRANT SELECT, INSERT, UPDATE ON ingest.messages TO relance_ingest",
     "GRANT SELECT, INSERT, DELETE ON ingest.attachments TO relance_ingest",

@@ -114,6 +114,26 @@ def upgrade() -> None:
         END;
         $$
     """)
+    # Until now someone the owner wrote to, who never wrote, had a chat and no contact.
+    op.execute("""
+        WITH missing AS (
+            SELECT chat.external_id, chat.title, gen_random_uuid() AS contact_id
+              FROM ingest.conversations chat
+             WHERE chat.channel = 'signal' AND chat.type = 'direct' AND chat.enabled
+               AND NOT chat.purging
+               AND NOT EXISTS (
+                   SELECT 1 FROM ingest.identities identity
+                    WHERE identity.channel = 'signal' AND identity.kind = 'aci'
+                      AND identity.value = chat.external_id)
+        ), added AS (
+            INSERT INTO ingest.contacts (id, display_name)
+            SELECT contact_id,
+                   CASE WHEN title IN ('', 'New chat') THEN 'Signal contact' ELSE title END
+              FROM missing
+        )
+        INSERT INTO ingest.identities (id, contact_id, channel, kind, value)
+        SELECT gen_random_uuid(), contact_id, 'signal', 'aci', external_id FROM missing
+    """)
     for signature in (CHATS, SAVE):
         op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
     # A purge of a contact forgets the profile at once, like the other things only the owner

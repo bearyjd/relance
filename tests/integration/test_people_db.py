@@ -313,3 +313,24 @@ def test_the_owner_fills_a_profile_and_acts_on_items_from_the_pages(world: World
     done = {"csrf": csrf, "action": "done", **fields}
     assert client.post(action, data=done).status_code == 303
     assert world.rows("SELECT status FROM crm.items") == [("done",)]
+
+
+def test_someone_written_to_who_never_answers_is_a_person(world: World) -> None:
+    quiet = str(uuid4())
+    world.ingest.enable(quiet, "direct", "New chat")
+    world.say(quiet, 0, "nice to meet you", mine=True)
+    contact = world.contact(quiet)
+    person = world.people()[contact]
+    assert person.name == "Signal contact" and person.last_mine is not None
+    assert person.last_theirs is None
+    world.say(quiet, 5, "likewise")
+    assert world.people()[contact].name == f"Example {quiet[:4]}"
+
+
+def test_a_message_dated_far_ahead_does_not_break_the_list(world: World) -> None:
+    far = str(uuid4())
+    world.ingest.enable(far, "direct", "Far")
+    world.say(far, 0, "hello")
+    world.save(world.contact(far), Profile(cadence_days=30))
+    world.rows("UPDATE ingest.messages SET sent_at = '9999-12-30T00:00:00Z' RETURNING id")
+    assert world.people()[world.contact(far)].due is not None

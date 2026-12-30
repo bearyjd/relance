@@ -333,6 +333,19 @@ class IngestStore:
             (name.replace("\x00", "")[:200], conversation, NEW_CHAT),
         )
 
+    @staticmethod
+    def _name_person(
+        connection: psycopg.Connection[DictRow], identity: UUID | None, name: object
+    ) -> None:
+        """Name someone the owner wrote to first, once they write."""
+        if isinstance(name, str) and name.replace("\x00", ""):
+            connection.execute(
+                "UPDATE ingest.contacts SET display_name = %s "
+                "WHERE display_name = 'Signal contact' AND id = "
+                "(SELECT contact_id FROM ingest.identities WHERE id = %s)",
+                (name.replace("\x00", "")[:200], identity),
+            )
+
     def new_chats_enabled(self) -> bool:
         with self._connect() as connection:
             return connection.execute("SELECT 1 FROM ingest.auto_enable").fetchone() is not None
@@ -479,6 +492,11 @@ class IngestStore:
                 observed_at_ms=sent,
             )
         )
+        if address.from_me and address.conversation_type == "direct":
+            # Someone the owner wrote to is a person even before they answer.
+            resolve_identity(connection, address.external_id, None, protector=self._protector)
+        elif not address.from_me:
+            self._name_person(connection, identity, envelope.get("sourceName"))
         quote_author, quote_time = self._quote(connection, conversation, payload.get("quote"))
         mentions = payload.get("mentions")
         mentions_me = isinstance(mentions, list) and any(

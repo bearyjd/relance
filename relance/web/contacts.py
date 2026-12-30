@@ -121,7 +121,8 @@ def _traffic(
     rows: dict[UUID, list[DictRow]] = {}
     for row in connection.execute(
         """
-        SELECT conversation_id, author_identity_id, from_me, max(sent_at) AS last,
+        -- A sender sets the time; one far ahead would overflow a due date.
+        SELECT conversation_id, author_identity_id, from_me, max(least(sent_at, now())) AS last,
                count(*) FILTER (WHERE sent_at >= %s) AS recent
           FROM ingest.messages
          WHERE conversation_id = ANY(%s) AND erased_reason IS DISTINCT FROM 'remote'
