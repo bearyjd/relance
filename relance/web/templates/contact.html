@@ -1,24 +1,85 @@
 {% extends "base.html" %}
+{% macro when(moment) %}{{ moment.astimezone(zone).strftime('%d %b %Y') if moment else 'never' }}{% endmacro %}
 {% block content %}
+{% set profile = page.profile %}
+{% if page.authored %}
 <form action="/contacts/{{ contact_id }}/vip" method="post">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <button name="vip" value="{{ 'off' if page.contact.vip else 'on' }}">
     {{ 'Remove VIP status' if page.contact.vip else 'Mark as VIP' }}
   </button>
 </form>
+{% endif %}
+<h2>Contact</h2>
+<dl class="facts">
+  <dt>They last wrote</dt><dd>{{ when(page.facts.last_theirs) }}</dd>
+  <dt>You last wrote</dt><dd>{{ when(page.facts.last_mine) }}</dd>
+  <dt>Messages, last 90 days</dt><dd>{{ page.facts.recent }}</dd>
+  <dt>Who starts</dt>
+  <dd>{% if page.facts.theirs_started or page.facts.mine_started %}In the last year: they started {{ page.facts.theirs_started }}, you started {{ page.facts.mine_started }}.{% else %}No exchanges in the last year.{% endif %}</dd>
+  <dt>Reach out</dt><dd>{{ page.facts.due.strftime('%d %b %Y') if page.facts.due else 'not set' }}</dd>
+</dl>
+<h2>Profile</h2>
+<form class="contact-note" action="/contacts/{{ contact_id }}/profile" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Value to you
+    <select name="tier">
+      <option value="">Not set</option>
+      {% for value, name in tiers.items() %}
+        <option value="{{ value }}"{% if value == profile.tier %} selected{% endif %}>{{ value }}. {{ name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Company <input name="company" maxlength="200" value="{{ profile.company }}"></label>
+  <label>Role <input name="role" maxlength="200" value="{{ profile.role }}"></label>
+  <label>How you met <input name="met" maxlength="500" value="{{ profile.met }}"></label>
+  <label>Tags, separated by commas <input name="tags" maxlength="900" value="{{ profile.tags | join(', ') }}"></label>
+  <label>Notes <textarea name="notes" rows="4" maxlength="4000">
+{{ profile.notes }}</textarea></label>
+  <label>Reach out every N days <input type="number" name="cadence_days" min="1" max="3650" value="{{ profile.cadence_days or '' }}"></label>
+  <label>Next date (optional) <input type="date" name="next_on" min="2000-01-01" max="2100-12-31" value="{{ profile.next_on.isoformat() if profile.next_on else '' }}"></label>
+  <button>Save profile</button>
+</form>
+{% if page.merged %}
+  <h2>Kept with merged records</h2>
+  <ul class="messages">
+    {% for other in page.merged %}
+      <li>
+        <p>{{ tiers[other.tier] if other.tier else '' }} {{ other.role }} {{ other.company }}</p>
+        {% if other.met %}<p>{{ other.met }}</p>{% endif %}
+        {% if other.tags %}<p>{{ other.tags | join(', ') }}</p>{% endif %}
+        {% if other.notes %}<p>{{ other.notes }}</p>{% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+{% endif %}
+{% if page.messages %}
+  <h2>Latest messages</h2>
+  <ol class="messages">
+    {% for row in page.messages %}
+      <li class="{{ 'outgoing' if row.from_me else 'incoming' }}">
+        <time datetime="{{ row.sent_at.isoformat() }}">{{ row.channel | channel_tag }}{{ row.sent_at.strftime('%d %b %Y, %H:%M %Z') }}</time>
+        <p>{{ row.text if row.text is not none else 'Message removed' }}</p>
+      </li>
+    {% endfor %}
+  </ol>
+{% endif %}
+{% if page.conversations %}
 <h2>Conversations</h2>
 <ul class="rows">
   {% for conversation in page.conversations %}
     <li><a href="/conversations/{{ conversation.id }}">{{ conversation.channel | channel_tag }}{{ conversation.title }}</a></li>
   {% endfor %}
 </ul>
+{% endif %}
 {% if page.items %}
   <h2>Items</h2>
-  <ul class="rows">
-    {% for item in page.items %}
+  <ul class="messages">
+    {% for row in page.items %}
       <li>
-        <span>{{ item.channel | channel_tag }}{{ item.summary }} <small>{{ item.status | capitalize }}</small></span>
-        <a href="/conversations/{{ item.conversation_id }}">{{ item.channel | channel_tag }}{{ item.title }}</a>
+        <small><a href="/conversations/{{ row.conversation_id }}">{{ row.channel | channel_tag }}{{ row.title }}</a> · {{ row.status | capitalize }}{% if row.maybe_done %} · Maybe done{% endif %}</small>
+        <p>{{ row.channel | channel_tag }}{{ row.summary }}</p>
+        {% if items_enabled and row.updated_at %}{% include "_item_actions.html" %}{% endif %}
       </li>
     {% endfor %}
   </ul>
@@ -31,13 +92,14 @@
     {% endfor %}
   </ul>
 {% endif %}
+{% if page.authored %}
 <form class="contact-note" action="/contacts/{{ contact_id }}/notes" method="post">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <p>Notes and VIP status stay with this contact record when identities move.</p>
+  <p>Notes, VIP status and the profile stay with this contact record when identities move.</p>
   <label>Conversation
     <select name="conversation" required>
       <option value="" selected disabled>Choose a conversation</option>
-      {% for conversation in page.conversations %}
+      {% for conversation in page.authored %}
         <option value="{{ conversation.id }}">{{ conversation.channel | channel_tag }}{{ conversation.title }}</option>
       {% endfor %}
     </select>
@@ -46,5 +108,6 @@
   <label>Note <textarea name="body" rows="4" maxlength="4000" required></textarea></label>
   <button>Add note</button>
 </form>
+{% endif %}
 {% if purges_enabled %}<p><a href="/purge/contact/{{ contact_id }}">Purge this contact</a></p>{% endif %}
 {% endblock %}

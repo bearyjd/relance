@@ -72,6 +72,8 @@ TOKEN = "synthetic-purge-token"  # noqa: S105 - fixture value
 # Columns that cannot hold anything about a person. Everything else must be seeded.
 WITHOUT_TRACES: dict[str, str | set[str]] = {
     "core.settings": "deployment settings, written once by the migration",
+    # A day the owner chose. It goes with the rest of the row.
+    "crm.contact_profiles": {"next_on"},
     "ingest.auto_enable": "the switch for new chats: a flag and a time",
     "ingest.purged_chats": "a digest of a purged chat's Signal ID, which keeps it from returning",
     "core.web_sessions": "the owner's own logins",
@@ -493,6 +495,17 @@ class World:
                 "INSERT INTO crm.contact_prefs VALUES (%s, true), (%s, true), (%s, true)",
                 (self.dana_contact, self.imported_contact, self.robin_contact),
             )
+            for contact, words in (
+                (self.dana_contact, CANARY),
+                (self.imported_contact, CANARY),
+                (self.robin_contact, "Robin profile"),
+            ):
+                connection.execute(
+                    "INSERT INTO crm.contact_profiles (contact_id, tier, company, role, met, "
+                    "tags, notes, cadence_days, next_on) "
+                    "VALUES (%s, 1, %s, %s, %s, %s::text[], %s, 30, '2026-04-01')",
+                    (contact, words, words, words, [words], words),
+                )
             connection.execute(
                 "INSERT INTO ingest.events (type, contact_id) VALUES ('x', %s)",
                 (self.dana_contact,),
@@ -1506,7 +1519,11 @@ def test_everyone_can_be_purged_from_the_web_pages(
     )
     for scope in (world.direct, world.team, world.whatsapp, world.room):
         assert world.ingest.disable(scope)
-    assert world.client.get(f"/contacts/{world.dana_contact}").status_code == 404
+    # The owner's profile keeps her page, with nothing from the disabled conversations.
+    kept = world.client.get(f"/contacts/{world.dana_contact}")
+    assert kept.status_code == 200
+    assert "/conversations/" not in kept.text and "My answer" not in kept.text
+    assert world.client.get(f"/contacts/{lee_contact}").status_code == 404
     for start in ("/settings", "/contacts"):
         assert 'href="/purge/contact"' in world.client.get(start).text
 

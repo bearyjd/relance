@@ -836,9 +836,14 @@ class IngestStore:
             ).fetchall()
 
     def messages(
-        self, conversation: UUID, limit: int, *, only: UUID | None = None
+        self,
+        conversation: UUID,
+        limit: int,
+        *,
+        only: UUID | None = None,
+        transaction: psycopg.Connection[DictRow] | None = None,
     ) -> list[dict[str, Any]] | None:
-        with self._connect() as connection:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "SELECT id FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
                 (conversation,),

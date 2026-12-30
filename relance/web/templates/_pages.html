@@ -1,0 +1,6 @@
+{% if previous or following %}
+  <nav aria-label="Pages">
+    {% if previous %}<a href="{{ previous }}">Previous page</a>{% endif %}
+    {% if following %}<a href="{{ following }}">Next page</a>{% endif %}
+  </nav>
+{% endif %}

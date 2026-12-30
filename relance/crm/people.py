@@ -1,0 +1,176 @@
+"""What the owner keeps about a person, and when that person is due to hear from them."""
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from uuid import UUID
+
+from relance.extraction.schedule import ZONE
+
+# 1 is the highest.
+TIERS = {1: "Key", 2: "Important", 3: "Casual"}
+SORTS = {
+    "name": "Name",
+    "tier": "Tier",
+    "recent": "Latest contact",
+    "quiet": "Longest without contact",
+    "due": "Due date",
+    "items": "Open items",
+}
+SHOWS = {"": "Everyone", "due": "Due to reach out", "waiting": "Waiting on my reply"}
+TIER_FILTERS = {
+    "": "Any tier",
+    **{str(key): name for key, name in TIERS.items()},
+    "none": "No tier",
+}
+MAX_TAGS = 20
+MAX_TAG = 40
+MAX_CADENCE = 3650
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Everything here is the owner's own, and none of it may be logged."""
+
+    tier: int | None = None
+    company: str = field(default="", repr=False)
+    role: str = field(default="", repr=False)
+    met: str = field(default="", repr=False)
+    tags: tuple[str, ...] = field(default=(), repr=False)
+    notes: str = field(default="", repr=False)
+    cadence_days: int | None = None
+    next_on: date | None = None
+
+    @property
+    def filled(self) -> bool:
+        return self != Profile()
+
+
+FIELDS = frozenset({"tier", "company", "role", "met", "tags", "notes", "cadence_days", "next_on"})
+
+
+def parse_profile(values: dict[str, str]) -> Profile:
+    """Read the profile form. Raises ValueError without repeating what was typed."""
+    text = {key: values[key].replace("\r\n", "\n").strip() for key in FIELDS}
+    if any("\x00" in value for value in text.values()):
+        raise ValueError("Invalid profile")
+    tags: dict[str, str] = {}
+    for part in text["tags"].split(","):
+        tag = " ".join(part.split())
+        if tag:
+            tags.setdefault(tag.casefold(), tag)
+    profile = Profile(
+        tier=int(text["tier"]) if text["tier"] else None,
+        company=text["company"],
+        role=text["role"],
+        met=text["met"],
+        tags=tuple(tags.values()),
+        notes=text["notes"],
+        cadence_days=int(text["cadence_days"]) if text["cadence_days"] else None,
+        next_on=date.fromisoformat(text["next_on"]) if text["next_on"] else None,
+    )
+    if (
+        (profile.tier is not None and profile.tier not in TIERS)
+        or len(profile.company) > 200
+        or len(profile.role) > 200
+        or len(profile.met) > 500
+        or len(profile.tags) > MAX_TAGS
+        or any(len(tag) > MAX_TAG for tag in profile.tags)
+        or len(profile.notes) > 4000
+        or (profile.cadence_days is not None and not 1 <= profile.cadence_days <= MAX_CADENCE)
+        or (profile.next_on is not None and not 2000 <= profile.next_on.year <= 2100)
+    ):
+        raise ValueError("Invalid profile")
+    return profile
+
+
+def day(moment: datetime) -> date:
+    """The day in the owner's time zone."""
+    return moment.astimezone(ZONE).date()
+
+
+def due_on(
+    profile: Profile, last_theirs: datetime | None, last_mine: datetime | None, today: date
+) -> date | None:
+    """The day to reach out: the next date, else the last contact plus the cadence.
+
+    A next date is spent once the owner has written on or after it. With a cadence and no contact
+    on record, the person is due today.
+    """
+    chosen = profile.next_on
+    if chosen is not None and (last_mine is None or day(last_mine) < chosen):
+        return chosen
+    if profile.cadence_days is None:
+        return None
+    last = max((moment for moment in (last_theirs, last_mine) if moment), default=None)
+    return today if last is None else day(last) + timedelta(days=profile.cadence_days)
+
+
+@dataclass(frozen=True)
+class Person:
+    id: UUID
+    name: str = field(repr=False)
+    vip: bool = False
+    profile: Profile = field(default_factory=Profile)
+    last_theirs: datetime | None = None
+    last_mine: datetime | None = None
+    open_items: int = 0
+    due: date | None = None
+
+    @property
+    def last(self) -> datetime | None:
+        return max(
+            (moment for moment in (self.last_theirs, self.last_mine) if moment), default=None
+        )
+
+    @property
+    def waiting(self) -> bool:
+        """They wrote last in a direct chat."""
+        return self.last_theirs is not None and (
+            self.last_mine is None or self.last_theirs > self.last_mine
+        )
+
+
+def _named(person: Person) -> tuple[str, UUID]:
+    return (person.name.casefold(), person.id)
+
+
+def reach_out(people: Iterable[Person], today: date) -> list[Person]:
+    """Everyone due today or overdue: highest tier first, then the longest overdue."""
+    return sorted(
+        (person for person in people if person.due is not None and person.due <= today),
+        key=lambda person: (person.profile.tier or 4, person.due or today, *_named(person)),
+    )
+
+
+def arrange(
+    people: Iterable[Person], today: date, *, term: str, show: str, tier: str, sort: str
+) -> list[Person]:
+    """Search by name, company or tag, filter, and sort."""
+    wanted = term.strip().casefold()
+    found = [
+        person
+        for person in people
+        if (
+            not wanted
+            or any(
+                wanted in value.casefold()
+                for value in (person.name, person.profile.company, *person.profile.tags)
+            )
+        )
+        and (show != "due" or (person.due is not None and person.due <= today))
+        and (show != "waiting" or person.waiting)
+        and (not tier or str(person.profile.tier or "none") == tier)
+    ]
+    found.sort(key=_named)
+    if sort == "tier":
+        found.sort(key=lambda person: person.profile.tier or 4)
+    elif sort == "recent":
+        found.sort(key=lambda p: (p.last is None, -p.last.timestamp() if p.last else 0))
+    elif sort == "quiet":
+        found.sort(key=lambda p: (p.last is None, p.last.timestamp() if p.last else 0))
+    elif sort == "due":
+        found.sort(key=lambda person: (person.due is None, person.due or today))
+    elif sort == "items":
+        found.sort(key=lambda person: -person.open_items)
+    return found

@@ -491,7 +491,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0037:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0038:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -505,6 +505,9 @@ From a version before 22 December 2026 (database revision 0015 or earlier) to re
 - Settings links to an activity log of sign-ins, consent changes, imports, merges, purges and commands. It holds no
   names or text and starts empty.
 - Today is ordered by urgency, VIP and age instead of oldest first.
+- Contacts is now **People**, with a profile for each person that only you fill in (value to you, company,
+  role, how you met, tags, notes, how often to reach out or a next date), and a **Reach out** page. Due
+  days follow `RELANCE_TIMEZONE`. Nothing reminds you on Signal: open the page.
 - Message text is erased for good 90 days after Relance stored it, counted from before the upgrade too.
   To keep it longer, set `RELANCE_RETENTION_DAYS` in `.env` **before** you start the new version.
 - Wrong passwords are now counted in the database, so restarting the web service does not reset the limit.
@@ -702,7 +705,7 @@ or for a retry. While `retrying` is above zero, look for `vault_delivery_failed`
 
 ## Purge a contact or conversation
 
-Use the Purge link on a contact's page or in Settings. For someone without a contact page, use "Choose a
+Use the Purge link on a person's page or in Settings. Purging a person also deletes your profile of them. For someone without a contact page, use "Choose a
 contact to purge" in Settings. The worker does the removing, and Settings shows the purge until the
 vault has finished too. Encrypted [backups](#backups) keep the data until they expire after 14 days: to be rid
 of it now, make a new backup and delete the older files. A WhatsApp chat in which only you wrote is not linked to anyone: purge it

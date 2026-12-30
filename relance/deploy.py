@@ -146,6 +146,11 @@ GRANTS = (
     "GRANT SELECT, INSERT, UPDATE (undone_at) ON ingest.merge_log TO relance_web",
     "GRANT SELECT, INSERT ON ingest.merge_dismissals TO relance_web",
     "GRANT EXECUTE ON FUNCTION crm.web_set_vip(uuid, boolean) TO relance_web",
+    # The owner's profiles of people: read here, written only through the function.
+    "GRANT SELECT ON crm.contact_profiles TO relance_web",
+    "GRANT EXECUTE ON FUNCTION ingest.web_person_chats(uuid), "
+    "crm.web_save_profile(uuid, integer, text, text, text, text[], text, integer, date) "
+    "TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.web_add_contact_note(uuid, uuid, text, text) "
     "TO relance_web",
     # Decisions and notes are written only by knowledge.decide_candidate. Remove any broader
