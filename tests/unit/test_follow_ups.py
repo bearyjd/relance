@@ -45,7 +45,7 @@ def test_a_tier_alone_sets_the_cadence_and_a_number_of_days_replaces_it(
     assert due_on(Profile(), last, None, TODAY) is None
 
 
-def test_waiting_is_old_enough_and_unanswered_by_tier_then_age() -> None:
+def test_waiting_is_old_enough_and_unanswered_by_tier_then_newest() -> None:
     people = [
         person("Untiered", hours=900),
         person("Newer key", 1, hours=30),
@@ -56,7 +56,7 @@ def test_waiting_is_old_enough_and_unanswered_by_tier_then_age() -> None:
         person("Casual", 3),
     ]
     found = waiting_on_me(people, NOW)
-    assert [p.name for p in found] == ["Older key", "Newer key", "Casual", "Untiered"]
+    assert [p.name for p in found] == ["Newer key", "Older key", "Casual", "Untiered"]
 
 
 def test_each_line_has_a_number_a_name_an_age_and_a_link() -> None:
@@ -67,7 +67,7 @@ def test_each_line_has_a_number_a_name_an_age_and_a_link() -> None:
         "Waiting on you (skip N: no reply needed):\n"
         "1. Dana Example (Key), 2 days waiting\n"
         f"{ORIGIN}/p/1\n"
-        "Reach out (key N, important N, casual N set the tier):\n"
+        "Reach out (skip N: later; key N, important N, casual N set the tier):\n"
         "2. Robin Sample (Important), 2 days overdue\n"
         f"{ORIGIN}/p/2\n"
         "3. Sam Sample, due today\n"
@@ -121,3 +121,36 @@ def test_the_lists_hold_names_tiers_and_dates_only() -> None:
 def test_the_new_commands_need_exactly_what_they_say(text: str) -> None:
     for quoted in (False, True):
         assert parse(text, now=NOW, zone=ZoneInfo("UTC"), quoted=quoted) is None
+
+
+def test_a_backlog_is_counted_and_hides_no_new_wait() -> None:
+    old = [person(f"Old {n}", hours=24 * 40) for n in range(7)]
+    fresh = person("Fresh Fictive")
+    kept = person("Old Key", 1, hours=24 * 90)
+    waiting = waiting_on_me([*old, fresh, kept], NOW)
+    text = render(FollowUps(NOW, tuple(waiting), (), {fresh.id: 1, kept.id: 2}), ORIGIN, ROOM)
+    assert "2. Old Key (Key), 90 days waiting" in text and "1. Fresh Fictive" in text
+    assert f"and 7 older: {ORIGIN}/contacts?show=waiting" in text and "Old 0" not in text
+    assert "more" not in text
+    alone = render(FollowUps(NOW, tuple(old), ()), ORIGIN, ROOM)
+    assert alone.endswith(f"and 7 older: {ORIGIN}/contacts?show=waiting")
+
+
+def test_writing_again_does_not_restart_the_wait() -> None:
+    again = person("Dana Example", hours=1, since=NOW - timedelta(days=4))
+    assert waiting_on_me([again], NOW) == [again]
+    assert "4 days waiting" in render(listed([again]), ORIGIN, ROOM)
+
+
+def test_nothing_is_due_before_the_day_it_was_put_off_to() -> None:
+    last = NOW - timedelta(days=100)
+    later = TODAY + timedelta(days=30)
+    assert due_on(Profile(tier=1), last, None, TODAY, later) == later
+    assert due_on(Profile(tier=1), NOW, None, TODAY, TODAY) == TODAY + timedelta(days=30)
+    assert due_on(Profile(), last, None, TODAY, later) is None
+
+
+def test_later_is_another_word_for_skip() -> None:
+    zone = ZoneInfo("UTC")
+    assert parse("Later 2", now=NOW, zone=zone) == parse("skip 2", now=NOW, zone=zone)
+    assert parse("later", now=NOW, zone=zone, quoted=True) is None

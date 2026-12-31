@@ -558,20 +558,24 @@ page, searched by name, company or tag, filtered and sorted. `/contacts/reach-ou
 
 The daily digest and the `people` command list two things, five people each, then "and N more".
 
-- **Waiting on you:** the latest direct message is theirs, is at least 20 hours old, and you have
-  neither written nor reacted since (or to it). Highest tier first, then longest waiting.
+- **Waiting on you:** the latest direct message is theirs, and you have neither written nor
+  reacted since (or to it). The wait runs from their first such message, and counts after 20 hours.
+  Highest tier first, then the newest wait. An untiered wait older than 30 days gets no line, only
+  "and N older".
 - **Reach out:** everyone due, as above, except those with an unanswered message. Highest tier
   first, then longest overdue.
 
-Contacts you `ignore` are in neither. Each line has a number, the name, the tier and how long, and a
+Contacts you `ignore` are in neither, nor is anyone with no enabled conversation. Each line has a number, the name, the tier and how long, and a
 link `/p/N` to the person if `RELANCE_WEB_ORIGIN` is not a loopback address. The number belongs to
 the person and never changes, so it does not matter which list you read it from.
 
-- `skip N`: their messages need no reply, up to what had been sent when you wrote the command. A
-  newer message puts them back.
+- `skip N`, or `later N`: for someone waiting, their messages need no reply, up to what had been
+  sent when you wrote the command, and a newer message puts them back. For someone due, reaching
+  out is put off by their N days (30 if only a date made them due), on the pages too. Saving another
+  tier, number of days or date ends the put-off.
 - `key N`, `important N`, `casual N`: set the tier, as saving the profile page would.
 
-`crm.follow_ups` holds the number and the skip. The relay reads the lists through
+`crm.follow_ups` holds the number, the skip and the put-off. The relay reads the lists through
 `crm.follow_people()`, which returns names, tiers and dates and no message text. A purge deletes
 the row.
 
@@ -642,7 +646,7 @@ Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 pass
 ```
 done N | snooze N WHEN | why N | who NAME | open | digest | approve N | reject N
 note TEXT | find QUERY | ignore CONTACT | draft N
-people | skip N | key N | important N | casual N
+people | skip N | later N | key N | important N | casual N
 WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 ```
 

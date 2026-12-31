@@ -246,7 +246,8 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION core.relay_audit_command(text) TO relance_relay",
     # The follow-up lists: names, tiers and dates. It can skip a reply and set a tier.
     "GRANT EXECUTE ON FUNCTION crm.follow_people(), crm.relay_number_people(uuid[]), "
-    "crm.relay_skip(bigint, timestamptz), crm.relay_set_tier(bigint, integer) TO relance_relay",
+    "crm.relay_skip(bigint, timestamptz), crm.relay_set_tier(bigint, integer), "
+    "crm.relay_put_off(bigint, date) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",

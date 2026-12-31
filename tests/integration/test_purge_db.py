@@ -74,6 +74,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     "core.settings": "deployment settings, written once by the migration",
     # A day the owner chose. It goes with the rest of the row.
     "crm.contact_profiles": {"next_on"},
+    "crm.follow_ups": {"later_on"},
     "ingest.auto_enable": "the switch for new chats: a flag and a time",
     "ingest.purged_chats": "a digest of a purged chat's Signal ID, which keeps it from returning",
     "core.web_sessions": "the owner's own logins",

@@ -6,7 +6,8 @@ command refers to, plans item transitions with the shared state machine, and wor
 
 import asyncio
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
+from uuid import UUID
 
 import psycopg
 from psycopg.rows import DictRow, dict_row
@@ -30,6 +31,7 @@ MAX_NAME = 60
 MAX_SUMMARY = 120
 MAX_TITLE = 80
 MIN_TERM = 2
+LATER_DAYS = 30
 REFUSALS = {
     "not_found": "There is no candidate {ref} to review.",
     "deleted": "A source of candidate {ref} was deleted, so it can no longer be changed.",
@@ -328,10 +330,32 @@ class CommandRunner:
             raise Refused(f"There is no person {command.ref} to skip. Send people for the list.")
         name = clean(row["name"], MAX_NAME)
         if row["code"] == "not_waiting":
-            raise Refused(f"{name} is not waiting on a reply.")
+            return self._put_off(connection, command, row["contact_id"], name)
         if row["code"] == "newer":
             raise Refused(f"{name} wrote after you sent that. Check it, then send skip again.")
         return Message("ack", f"No reply needed for {name} until they write again.")
+
+    def _put_off(
+        self, connection: Connection, command: Command, contact: UUID, name: str
+    ) -> Message:
+        """Leave someone who is due for one cadence, or 30 days if only a date made them due."""
+        listed = connection.execute(
+            "SELECT * FROM crm.follow_people() WHERE contact_id = %s", (contact,)
+        ).fetchone()
+        today = self._clock().astimezone(ZONE).date()
+        person = None if listed is None else follow_ups.person_from(listed, today)
+        if person is None or person.due is None or person.due > today:
+            raise Refused(f"{name} is not waiting on a reply or due.")
+        until = today + timedelta(days=person.profile.every or LATER_DAYS)
+        saved = connection.execute(
+            "SELECT crm.relay_put_off(%s, %s) AS saved", (command.ref, until)
+        ).fetchone()
+        if saved is None or not saved["saved"]:
+            raise Refused(f"There is no person {command.ref} to skip. Send people for the list.")
+        return Message(
+            "ack",
+            f"Put off. {name} will be on the reach out list again on {until.day} {until:%b %Y}.",
+        )
 
     def _tier(self, connection: Connection, command: Command) -> Message:
         tier = next(key for key, name in TIERS.items() if name.lower() == command.verb.value)

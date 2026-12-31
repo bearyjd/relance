@@ -99,20 +99,26 @@ def day(moment: datetime) -> date:
 
 
 def due_on(
-    profile: Profile, last_theirs: datetime | None, last_mine: datetime | None, today: date
+    profile: Profile,
+    last_theirs: datetime | None,
+    last_mine: datetime | None,
+    today: date,
+    later_on: date | None = None,
 ) -> date | None:
     """The day to reach out: the next date, else the last contact plus `Profile.every` days.
 
     A next date is spent once the owner has written on or after it. With a cadence and no contact
-    on record, the person is due today.
+    on record, the person is due today. Nothing is due before `later_on`, the day the owner put it
+    off to.
     """
+    due = None
     chosen = profile.next_on
     if chosen is not None and (last_mine is None or day(last_mine) < chosen):
-        return chosen
-    if profile.every is None:
-        return None
-    last = max((moment for moment in (last_theirs, last_mine) if moment), default=None)
-    return today if last is None else day(last) + timedelta(days=profile.every)
+        due = chosen
+    elif profile.every is not None:
+        last = max((moment for moment in (last_theirs, last_mine) if moment), default=None)
+        due = today if last is None else day(last) + timedelta(days=profile.every)
+    return due if due is None or later_on is None else max(due, later_on)
 
 
 @dataclass(frozen=True)
@@ -127,6 +133,8 @@ class Person:
     due: date | None = None
     # Their latest messages need no reply: the owner reacted to them, or said so.
     settled: bool = False
+    # Their first message the owner has not answered.
+    since: datetime | None = None
 
     @property
     def last(self) -> datetime | None:
@@ -157,15 +165,16 @@ def reach_out(people: Iterable[Person], today: date) -> list[Person]:
 
 
 def waiting_on_me(people: Iterable[Person], now: datetime) -> list[Person]:
-    """Those left unanswered for a while: highest tier first, then the longest waiting."""
-    return sorted(
-        (
-            person
-            for person in people
-            if person.waiting and now - (person.last_theirs or now) >= UNANSWERED_AFTER
-        ),
-        key=lambda p: (p.profile.tier or 4, p.last_theirs or now, *_named(p)),
-    )
+    """Those left unanswered for a while: highest tier first, then the newest wait.
+
+    A wait is measured from their first unanswered message, so writing again does not restart it.
+    """
+    found = []
+    for person in people:
+        since = person.since or person.last_theirs
+        if person.waiting and since and now - since >= UNANSWERED_AFTER:
+            found.append((person.profile.tier or 4, now - since, *_named(person), person))
+    return [row[-1] for row in sorted(found, key=lambda row: row[:-1])]
 
 
 def arrange(

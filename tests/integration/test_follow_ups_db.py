@@ -5,7 +5,8 @@ import re
 import secrets
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -143,8 +144,8 @@ def test_waiting_ends_with_a_message_a_reaction_or_skip_until_they_write_again(
     closer = world.say(robin, 1, name="Robin Sample")
     world.say(sam, 2, name="Sam Sample")
     text = world.run(Verb.PEOPLE)
-    assert [text.index(n) for n in ("Dana", "Robin", "Sam")] == sorted(
-        text.index(n) for n in ("Dana", "Robin", "Sam")
+    assert [text.index(n) for n in ("Sam", "Robin", "Dana")] == sorted(
+        text.index(n) for n in ("Sam", "Robin", "Dana")
     )
     assert "canary" not in text and f"{ORIGIN}/p/" in text
     numbers = {name: world.number(name) for name in ("Dana", "Robin", "Sam")}
@@ -156,7 +157,7 @@ def test_waiting_ends_with_a_message_a_reaction_or_skip_until_they_write_again(
 
     assert "No reply needed for Dana Example" in world.run(Verb.SKIP, numbers["Dana"])
     assert world.run(Verb.PEOPLE) == "No one is waiting on you, and no one is due."
-    assert "is not waiting" in world.run(Verb.SKIP, numbers["Dana"])
+    assert "is not waiting on a reply or due" in world.run(Verb.SKIP, numbers["Dana"])
     assert "no person 999" in world.run(Verb.SKIP, 999)
 
     world.say(dana, 50, name="Dana Example")
@@ -261,3 +262,77 @@ def test_the_digest_and_the_web_pages_agree(world: World) -> None:
     sessions.authorized_write(token, lambda tx: views.save_profile(tx, contact, Profile(tier=3)))
     rows = sessions.authorized_read(token, lambda tx: views.render_index(tx, lambda r: r))
     assert rows[0].due is not None and rows[0].due > NOW.date() + timedelta(days=100)
+
+
+def test_the_wait_starts_at_the_first_message_left_unanswered(world: World) -> None:
+    dana = world.person("a")
+    world.say(dana, 0, name="Dana Example")
+    world.say(dana, 455, name="Dana Example")  # An hour before now.
+    assert "19 days waiting" in world.run(Verb.PEOPLE)
+    world.say(dana, 24, mine=True)
+    world.say(dana, 120, name="Dana Example")
+    assert "14 days waiting" in world.run(Verb.PEOPLE)
+    answered = world.say(dana, 144, name="Dana Example")
+    world.react(dana, answered, 145)
+    world.say(dana, 240, name="Dana Example")
+    assert "9 days waiting" in world.run(Verb.PEOPLE)
+
+
+def test_someone_with_no_enabled_chat_is_on_the_web_and_in_no_list(world: World) -> None:
+    dana = world.person("a")
+    world.say(dana, 0, name="Dana Example")
+    contact = world.contact(dana)
+    number = world.number("Dana")
+    world.run(Verb.KEY, number)
+    world.rows("UPDATE ingest.conversations SET enabled = false RETURNING id")
+    assert world.run(Verb.PEOPLE) == "No one is waiting on you, and no one is due."
+    assert "no person" in world.run(Verb.SKIP, number)
+    assert "no person" in world.run(Verb.CASUAL, number)
+    sessions = Sessions(world.web, PasswordHasher().hash(secrets.token_urlsafe(32)))
+    views = Contacts(clock=lambda: NOW)
+    rows = sessions.authorized_read(
+        sessions.create(), lambda tx: views.render_index(tx, lambda found: found)
+    )
+    assert [person.id for person in rows] == [contact]
+
+
+def test_skip_puts_off_someone_due_by_one_cadence_on_the_pages_too(world: World) -> None:
+    dana = world.person("a")
+    world.say(dana, 0, name="Dana Example")
+    world.say(dana, 1, mine=True)
+    contact = world.contact(dana)
+    world.rows("INSERT INTO crm.contact_profiles (contact_id, tier) VALUES (%s, 3)", contact)
+    world.rows("UPDATE crm.contact_profiles SET cadence_days = 7 RETURNING tier")
+    number = world.number("Dana")
+    assert world.run(Verb.SKIP, number) == (
+        "Put off. Dana Example will be on the reach out list again on 27 Mar 2026."
+    )
+    assert "No one" in world.run(Verb.PEOPLE)
+    assert "not waiting on a reply or due" in world.run(Verb.SKIP, number)
+
+    sessions = Sessions(world.web, PasswordHasher().hash(secrets.token_urlsafe(32)))
+    token = sessions.create()
+    views = Contacts(clock=lambda: NOW)
+
+    def due() -> tuple[object, object]:
+        listed = sessions.authorized_read(
+            token, lambda tx: views.render_index(tx, lambda found: found[0].due)
+        )
+        page = sessions.authorized_read(
+            token, lambda tx: views.render(tx, contact, lambda found: found.facts.due)
+        )
+        return listed, page
+
+    assert due() == (date(2026, 3, 27), date(2026, 3, 27))
+    # Saving notes keeps the put-off; a new number of days replaces it.
+    for profile, expected in (
+        (Profile(tier=3, cadence_days=7, notes="invented"), date(2026, 3, 27)),
+        (Profile(tier=3, cadence_days=10), date(2026, 3, 11)),
+    ):
+        sessions.authorized_write(
+            token, partial(views.save_profile, contact=contact, profile=profile)
+        )
+        assert due() == (expected, expected)
+    assert "will be on the reach out list again on 30 Mar 2026" in world.run(Verb.SKIP, number)
+    world.run(Verb.KEY, number)
+    assert "Dana Example (Key)" in world.run(Verb.PEOPLE)

@@ -311,6 +311,7 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
             "crm.relay_items",
             "crm.relay_lock_item",
             "crm.relay_number_people",
+            "crm.relay_put_off",
             "crm.relay_save_item",
             "crm.relay_set_tier",
             "crm.relay_skip",

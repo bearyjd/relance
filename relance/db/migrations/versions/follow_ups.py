@@ -1,7 +1,8 @@
 """Let the relay list who is waiting or due, and take `skip` and a tier for someone it listed.
 
 The list holds names, numbers and dates, never message text. `crm.follow_ups` keeps the number the
-owner types for a person, and up to when their messages need no reply. A purge deletes the row.
+owner types for a person, up to when their messages need no reply, and until when reaching out to
+them is put off. A purge deletes the row.
 """
 
 from alembic import op
@@ -14,6 +15,8 @@ PEOPLE = "crm.follow_people()"
 NUMBER = "crm.relay_number_people(uuid[])"
 SKIP = "crm.relay_skip(bigint, timestamptz)"
 TIER = "crm.relay_set_tier(bigint, integer)"
+PUT_OFF = "crm.relay_put_off(bigint, date)"
+SAVE = "crm.web_save_profile(uuid, integer, text, text, text, text[], text, integer, date)"
 REQUEST = "core.web_request_purge(text, uuid, text)"
 ADVANCE = "core.advance_purge(integer)"
 
@@ -32,17 +35,21 @@ def upgrade() -> None:
         CREATE TABLE crm.follow_ups (
             contact_id    uuid PRIMARY KEY,
             ref           bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
-            skipped_upto  timestamptz
+            skipped_upto  timestamptz,
+            later_on      date
         )
     """)
     # One row per person the People pages list. A profile is chosen as those pages choose it: the
     # person's own, else that of the latest contact merged into them. `settled` means their latest
-    # direct messages need no reply: the owner reacted, or skipped them.
+    # direct messages need no reply: the owner reacted, or skipped them. `waiting_since` is their
+    # first direct message after the owner last wrote, reacted or skipped. `reachable` means an
+    # enabled conversation, without which nothing can tell whether the owner wrote.
     op.execute("""
         CREATE FUNCTION crm.follow_people() RETURNS TABLE (
             contact_id uuid, name text, tier smallint, cadence_days integer, next_on date,
             last_theirs timestamptz, theirs_sent timestamptz, last_mine timestamptz,
-            settled boolean, ignored boolean
+            settled boolean, ignored boolean, waiting_since timestamptz, reachable boolean,
+            later_on date
         ) LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
             WITH RECURSIVE links AS (
                 SELECT log.id, log.source_contact_id AS source, log.target_contact_id AS target
@@ -85,10 +92,19 @@ def upgrade() -> None:
             ), traffic AS (
                 -- A sender sets the time; one far ahead would overflow a due date.
                 SELECT sent.contact_id,
+                       max(sent.sent_at) FILTER (WHERE sent.from_me) AS mine_sent,
                        max(least(sent.sent_at, now())) FILTER (WHERE NOT sent.from_me) AS theirs,
                        max(sent.sent_at) FILTER (WHERE NOT sent.from_me) AS theirs_sent,
                        max(least(sent.sent_at, now())) FILTER (WHERE sent.from_me) AS mine
                   FROM sent GROUP BY sent.contact_id
+            ), reacted AS (
+                -- A reaction answers up to when it was made, and at least the message it is on.
+                SELECT sent.contact_id,
+                       max(greatest(reaction.reacted_at,
+                                    CASE WHEN NOT sent.from_me THEN sent.sent_at END)) AS upto
+                  FROM sent JOIN ingest.reactions reaction ON reaction.message_id = sent.id
+                 WHERE reaction.author_key = 'me' AND NOT reaction.removed
+                 GROUP BY sent.contact_id
             )
             SELECT contact.id, contact.display_name,
                    CASE WHEN own.contact_id IS NULL THEN inherited.tier ELSE own.tier END,
@@ -103,11 +119,19 @@ def upgrade() -> None:
                           AND NOT reaction.removed
                           AND (reaction.reacted_at >= traffic.theirs_sent
                                OR (NOT sent.from_me AND sent.sent_at >= traffic.theirs_sent))),
-                   COALESCE(pref.ignored, false)
+                   COALESCE(pref.ignored, false),
+                   (SELECT min(least(sent.sent_at, now())) FROM sent
+                     WHERE sent.contact_id = contact.id AND NOT sent.from_me
+                       AND sent.sent_at > COALESCE(
+                           greatest(traffic.mine_sent, reacted.upto, kept.skipped_upto),
+                           '-infinity')),
+                   EXISTS (SELECT 1 FROM chats WHERE chats.contact_id = contact.id),
+                   kept.later_on
               FROM ingest.contacts contact
               LEFT JOIN crm.contact_profiles own ON own.contact_id = contact.id
               LEFT JOIN inherited ON inherited.root = contact.id
               LEFT JOIN traffic ON traffic.contact_id = contact.id
+              LEFT JOIN reacted ON reacted.contact_id = contact.id
               LEFT JOIN crm.follow_ups kept ON kept.contact_id = contact.id
               LEFT JOIN crm.contact_prefs pref ON pref.contact_id = contact.id
              WHERE contact.display_name <> ''
@@ -144,7 +168,7 @@ def upgrade() -> None:
     # What the owner had seen is what was sent by the time they wrote, give or take a phone clock.
     op.execute("""
         CREATE FUNCTION crm.relay_skip(person bigint, written timestamptz)
-        RETURNS TABLE (code text, name text)
+        RETURNS TABLE (code text, name text, contact_id uuid)
         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
         #variable_conflict use_column
         DECLARE
@@ -154,17 +178,35 @@ def upgrade() -> None:
             SELECT kept.contact_id INTO key FROM crm.follow_ups kept WHERE kept.ref = person;
             PERFORM ingest.web_lock_contacts(ARRAY[key]);
             SELECT * INTO listing FROM crm.follow_people() listed WHERE listed.contact_id = key;
-            IF NOT FOUND THEN
-                RETURN QUERY SELECT 'unknown'::text, ''::text;
+            IF NOT FOUND OR NOT listing.reachable THEN
+                RETURN QUERY SELECT 'unknown'::text, ''::text, NULL::uuid;
             ELSIF listing.settled OR listing.theirs_sent IS NULL
                   OR listing.last_mine >= listing.last_theirs THEN
-                RETURN QUERY SELECT 'not_waiting'::text, listing.name;
+                RETURN QUERY SELECT 'not_waiting'::text, listing.name, key;
             ELSIF listing.theirs_sent > written + interval '2 minutes' THEN
-                RETURN QUERY SELECT 'newer'::text, listing.name;
+                RETURN QUERY SELECT 'newer'::text, listing.name, key;
             ELSE
                 UPDATE crm.follow_ups SET skipped_upto = listing.theirs_sent WHERE contact_id = key;
-                RETURN QUERY SELECT 'skipped'::text, listing.name;
+                RETURN QUERY SELECT 'skipped'::text, listing.name, key;
             END IF;
+        END;
+        $$
+    """)
+    # The relay works out who is due, and by how long to put them off.
+    op.execute("""
+        CREATE FUNCTION crm.relay_put_off(person bigint, until date) RETURNS boolean
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        DECLARE
+            key uuid;
+        BEGIN
+            SELECT kept.contact_id INTO key FROM crm.follow_ups kept WHERE kept.ref = person;
+            PERFORM ingest.web_lock_contacts(ARRAY[key]);
+            IF NOT EXISTS (SELECT 1 FROM crm.follow_people() listed
+                            WHERE listed.contact_id = key AND listed.reachable) THEN
+                RETURN false;
+            END IF;
+            UPDATE crm.follow_ups SET later_on = until WHERE contact_id = key;
+            RETURN true;
         END;
         $$
     """)
@@ -181,9 +223,12 @@ def upgrade() -> None:
             SELECT kept.contact_id INTO key FROM crm.follow_ups kept WHERE kept.ref = person;
             PERFORM ingest.web_lock_contacts(ARRAY[key]);
             SELECT * INTO listing FROM crm.follow_people() listed WHERE listed.contact_id = key;
-            IF NOT FOUND THEN
+            IF NOT FOUND OR NOT listing.reachable THEN
                 RETURN;
             END IF;
+            -- A new tier is a new cadence, so an earlier put-off no longer stands.
+            UPDATE crm.follow_ups SET later_on = NULL
+             WHERE contact_id = key AND listing.tier IS DISTINCT FROM new_tier;
             WITH RECURSIVE merged(id, depth, link) AS (
                 SELECT key, 0, 0::bigint
                 UNION
@@ -212,8 +257,20 @@ def upgrade() -> None:
         END;
         $$
     """)
-    for signature in (PEOPLE, NUMBER, SKIP, TIER):
+    for signature in (PEOPLE, NUMBER, SKIP, TIER, PUT_OFF):
         op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
+    # Choosing a tier, a number of days or a date replaces an earlier put-off.
+    _revise(
+        SAVE,
+        "INSERT INTO crm.contact_profiles AS profile",
+        """UPDATE crm.follow_ups SET later_on = NULL
+             WHERE contact_id = contact_key AND NOT EXISTS (
+                   SELECT 1 FROM crm.contact_profiles saved
+                    WHERE saved.contact_id = contact_key
+                      AND (saved.tier, saved.cadence_days, saved.next_on)
+                          IS NOT DISTINCT FROM (new_tier, new_cadence, new_next));
+            """,
+    )
     _revise(
         REQUEST,
         "DELETE FROM crm.contact_profiles WHERE contact_id = ANY(scope.contact_ids);",

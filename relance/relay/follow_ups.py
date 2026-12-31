@@ -6,7 +6,7 @@ person's page on the owner's own web UI.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -20,6 +20,8 @@ from .highlights import plain
 
 LISTED = 5  # People in each list.
 MAX_NAME = 40
+# An untiered wait older than this is counted, not listed, so that a backlog hides nothing new.
+OLD_AFTER = timedelta(days=30)
 
 
 @dataclass(frozen=True)
@@ -31,32 +33,43 @@ class FollowUps:
     numbers: Mapping[UUID, int] = field(default_factory=dict)
 
 
+def _since(person: Person, now: datetime) -> datetime:
+    return person.since or person.last_theirs or now
+
+
+def _split(waiting: tuple[Person, ...], now: datetime) -> tuple[list[Person], int]:
+    """Those who get a line, and how many are too old for one."""
+    listed = [p for p in waiting if p.profile.tier or now - _since(p, now) <= OLD_AFTER]
+    return listed, len(waiting) - len(listed)
+
+
+def person_from(row: Mapping[str, Any], today: date) -> Person:
+    """One row of `crm.follow_people()`, with the day they are due."""
+    profile = Profile(tier=row["tier"], cadence_days=row["cadence_days"], next_on=row["next_on"])
+    return Person(
+        row["contact_id"],
+        row["name"],
+        profile=profile,
+        last_theirs=row["last_theirs"],
+        last_mine=row["last_mine"],
+        due=due_on(profile, row["last_theirs"], row["last_mine"], today, row["later_on"]),
+        settled=row["settled"],
+        since=row["waiting_since"],
+    )
+
+
 def read(connection: psycopg.Connection[Any], now: datetime) -> FollowUps:
     """Read both lists, and give a number to everyone who may be shown."""
     today = day(now)
     people = []
     with connection.cursor(row_factory=dict_row) as cursor:
         for row in cursor.execute("SELECT * FROM crm.follow_people()"):
-            if row["ignored"]:
-                continue
-            profile = Profile(
-                tier=row["tier"], cadence_days=row["cadence_days"], next_on=row["next_on"]
-            )
-            people.append(
-                Person(
-                    row["contact_id"],
-                    row["name"],
-                    profile=profile,
-                    last_theirs=row["last_theirs"],
-                    last_mine=row["last_mine"],
-                    due=due_on(profile, row["last_theirs"], row["last_mine"], today),
-                    settled=row["settled"],
-                )
-            )
+            if row["reachable"] and not row["ignored"]:
+                people.append(person_from(row, today))
         waiting = tuple(waiting_on_me(people, now))
         # Someone whose message is unanswered is not also asked to be written to.
         due = tuple(reach_out((person for person in people if not person.waiting), today))
-        shown = [person.id for person in (*waiting[:LISTED], *due[:LISTED])]
+        shown = [person.id for person in (*_split(waiting, now)[0][:LISTED], *due[:LISTED])]
         numbers = {}
         if shown:
             for row in cursor.execute("SELECT * FROM crm.relay_number_people(%s)", (shown,)):
@@ -75,8 +88,7 @@ def _days(number: int) -> str:
 
 
 def _waiting(person: Person, now: datetime) -> str:
-    since = person.last_theirs or now
-    return f"{_days(max(1, (day(now) - day(since)).days))} waiting"
+    return f"{_days(max(1, (day(now) - day(_since(person, now))).days))} waiting"
 
 
 def _due(person: Person, now: datetime) -> str:
@@ -86,11 +98,18 @@ def _due(person: Person, now: datetime) -> str:
 
 def _lines(people: FollowUps, origin: str | None, cap: int) -> str:
     lines: list[str] = []
-    for title, rows, when, more in (
-        ("Waiting on you (skip N: no reply needed)", people.waiting, _waiting, "?show=waiting"),
-        ("Reach out (key N, important N, casual N set the tier)", people.due, _due, "/reach-out"),
+    waiting, older = _split(people.waiting, people.now)
+    for title, rows, old, when, more in (
+        ("Waiting on you (skip N: no reply needed)", waiting, older, _waiting, "?show=waiting"),
+        (
+            "Reach out (skip N: later; key N, important N, casual N set the tier)",
+            people.due,
+            0,
+            _due,
+            "/reach-out",
+        ),
     ):
-        if not rows:
+        if not rows and not old:
             continue
         lines.append(f"{title}:")
         shown = [person for person in rows[:cap] if person.id in people.numbers]
@@ -101,9 +120,11 @@ def _lines(people: FollowUps, origin: str | None, cap: int) -> str:
             lines.append(f"{number}. {name}{tier}, {when(person, people.now)}")
             if origin:
                 lines.append(f"{origin}/p/{number}")
+        link = f": {origin}/contacts{more}" if origin else ""
         if hidden := len(rows) - len(shown):
-            link = f": {origin}/contacts{more}" if origin else ""
             lines.append(f"and {hidden} more{link}")
+        if old:
+            lines.append(f"and {old} older{link}")
     return "\n".join(lines)
 
 
