@@ -368,6 +368,8 @@ def test_home_is_read_well_within_the_statement_timeout(world: World) -> None:  
             INSERT INTO crm.contact_profiles (contact_id, tier, circle)
             SELECT contact, 1 + n % 3, (ARRAY['', 'work', 'personal', 'network'])[1 + n % 4]
               FROM many WHERE n % 2 = 0;
+            INSERT INTO crm.answered (identity_id, snoozed_upto, snoozed_until)
+            SELECT identity, timestamptz '2025-01-02', '2026-03-25' FROM many WHERE n % 4 = 1;
         """)
     with psycopg.connect(world.admin, autocommit=True) as connection:
         connection.execute("ANALYZE")
@@ -383,3 +385,99 @@ def test_home_is_read_well_within_the_statement_timeout(world: World) -> None:  
         read(connection, NOW)
     print(f"pick {picking:.2f}s, home {loading:.2f}s, {len(page) // 1024} kB")
     assert "Reconnect this week" in page and picking < 5 and loading < 5
+
+
+def waits(world: World, site: Site, name: str) -> bool:  # noqa: F811
+    """On the phone and on the home page alike."""
+    listed = name in world.run(Verb.PEOPLE)
+    page = site.get()
+    lane = site.lane("Overdue") + site.lane("This week")
+    assert listed == (name in lane and "Your reply" in lane), page
+    return listed
+
+
+@pytest.mark.parametrize("answer", ["talked", "later", "skip", "talked from the phone"])
+def test_a_merge_never_lets_one_records_answer_cover_the_other(world: World, answer: str) -> None:  # noqa: F811
+    dana, other = world.person("a"), world.person("b")
+    world.say(other, 200, name="Dana Other")  # Older, and never answered.
+    world.say(dana, 300, name="Dana Example")
+    kept, merged = world.contact(dana), world.contact(other)
+    site = Site(world)
+    number = world.number("Dana Example")
+    if answer == "skip":
+        world.run(Verb.SKIP, number)
+    elif answer == "talked from the phone":
+        world.run(Verb.TALKED, number)
+    else:
+        assert site.post(kept, answer) == 303
+    merge = ContactBook(world.admin).merge(merged, kept)
+    assert waits(world, site, "Dana Example")
+    ContactBook(world.admin).undo(merge)
+    assert waits(world, site, "Dana Other") and not waits(world, site, "Dana Example")
+
+
+def test_an_answer_after_a_merge_covers_both_and_the_undo_keeps_it(world: World) -> None:  # noqa: F811
+    dana, other = world.person("a"), world.person("b")
+    world.say(other, 200, name="Dana Other")
+    world.say(dana, 300, name="Dana Example")
+    kept = world.contact(dana)
+    site = Site(world)
+    merge = ContactBook(world.admin).merge(world.contact(other), kept)
+    assert site.post(kept, "talked") == 303
+    assert not waits(world, site, "Dana")
+    ContactBook(world.admin).undo(merge)
+    assert not waits(world, site, "Dana")
+
+
+def test_a_clock_running_ahead_hides_nothing_and_can_be_skipped(world: World) -> None:  # noqa: F811
+    dana = world.person("a")
+    world.say(dana, 0, name="Dana Example")
+    world.say(dana, 24 * 3000, name="Dana Example")  # Years ahead.
+    # It counts from when it was stored, which the test moves to before the clock it uses.
+    world.rows(
+        "UPDATE ingest.messages SET stored_at = %s WHERE sent_at > %s RETURNING id",
+        NOW - timedelta(days=2),
+        NOW,
+    )
+    site = Site(world)
+    contact = world.contact(dana)
+    number = world.number("Dana")
+    assert world.run(Verb.SKIP, number).startswith("No reply needed")
+    assert not waits(world, site, "Dana Example")
+    world.say(dana, 430, name="Dana Example")  # An honest one, after the future one arrived.
+    assert waits(world, site, "Dana Example")
+    for button in ("talked", "later"):
+        assert site.post(contact, button) == 303
+        assert "No one" in world.run(Verb.PEOPLE)
+        world.say(dana, 431 if button == "talked" else 432, name="Dana Example")
+        assert "Dana Example" in world.run(Verb.PEOPLE)
+
+
+def test_the_number_is_the_one_of_the_enabled_chat_latest_observed(world: World) -> None:  # noqa: F811
+    dana, other, third = (world.person(n) for n in "abc")
+    for hour, who in enumerate((dana, other, third)):
+        world.say(who, hour, name="Dana Example")
+    contact = world.contact(dana)
+    for who, number, observed in (
+        (dana, "+12025550101", 1),
+        (other, "+12025550102", 2),
+        (third, "+12025550103", 3),
+    ):
+        [(identity,)] = world.rows("SELECT id FROM ingest.identities WHERE value = %s", who)
+        world.rows(
+            "INSERT INTO ingest.signal_numbers "
+            "(identity_id, number_enc, key_version, observed_at_ms) "
+            "VALUES (%s, %s, %s, %s) RETURNING identity_id",
+            identity,
+            world.protector.protect("signal_number", identity, number),
+            world.protector.key_version,
+            observed,
+        )
+    for who in (other, third):
+        ContactBook(world.admin).merge(world.contact(who), contact)
+    site = Site(world)
+    assert "+12025550103" in site.get(f"/contacts/{contact}")
+    world.rows(
+        "UPDATE ingest.conversations SET enabled = false WHERE external_id = %s RETURNING id", third
+    )
+    assert "+12025550102" in site.get(f"/contacts/{contact}")

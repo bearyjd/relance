@@ -185,8 +185,12 @@ class World:
         Other test files leave people behind in the shared database.
         """
         self.execute(
-            "INSERT INTO crm.follow_ups (contact_id, skipped_upto, later_on) "
-            "SELECT id, 'infinity', '9999-01-01' FROM ingest.contacts"
+            "INSERT INTO crm.follow_ups (contact_id, later_on) "
+            "SELECT id, '9999-01-01' FROM ingest.contacts"
+        )
+        self.execute(
+            "INSERT INTO crm.answered (identity_id, upto) "
+            "SELECT id, 'infinity' FROM ingest.identities"
         )
 
     def vip(self) -> None:
@@ -197,7 +201,7 @@ class World:
 
 CLEAR = (
     "TRUNCATE relay.outbound, relay.outbound_refs, relay.commands, relay.highlights, "
-    "crm.follow_ups, crm.items, knowledge.candidates CASCADE"
+    "crm.follow_ups, crm.answered, crm.items, knowledge.candidates CASCADE"
 )
 
 

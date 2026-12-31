@@ -607,7 +607,11 @@ the person and never changes, so it does not matter which list you read it from.
   still counts until the merge is undone.
 - `key N`, `important N`, `casual N`: set the tier, as saving the profile page would.
 
-`crm.follow_ups` holds the number, the skip, the put-off and the last talk. The relay reads the lists through
+`crm.follow_ups` holds the number, the put-off and the last talk. `crm.answered` holds, for each
+identity, up to which message no reply is needed or a reply is put off, so a merge never lets one
+record's skip, talk or Later cover the other's messages, and its undo gives each its own back. A
+message counts from the earlier of its sender's time and when it was stored, so a clock running
+ahead neither hides later messages nor stops a skip. The relay reads the lists through
 `crm.follow_people()`, which returns names, tiers and dates and no message text. A purge deletes
 the row.
 

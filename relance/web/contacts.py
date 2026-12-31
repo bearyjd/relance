@@ -111,10 +111,10 @@ def _talked(connection: Connection) -> dict[UUID, datetime]:
     }
 
 
-def _snoozed(connection: Connection) -> dict[UUID, tuple[datetime, date | None]]:
+def _snoozed(connection: Connection, today: date) -> dict[UUID, tuple[datetime, date | None]]:
     return {
         row["contact_id"]: (row["upto"], row["until"])
-        for row in connection.execute("SELECT * FROM crm.follow_snoozed()").fetchall()
+        for row in connection.execute("SELECT * FROM crm.follow_snoozed(%s)", (today,)).fetchall()
     }
 
 
@@ -136,7 +136,7 @@ def _person(
     if snoozed is not None:
         upto, day_back = snoozed
         kept = follow.since is not None and follow.since <= upto
-        if day_back is not None and day_back > today:
+        if day_back is not None:
             if follow.last_theirs is not None and follow.last_theirs <= upto:
                 until = day_back
     return Person(
@@ -214,8 +214,9 @@ def _traffic(
     rows: dict[UUID, list[DictRow]] = {}
     for row in connection.execute(
         """
-        -- A sender sets the time; one far ahead would overflow a due date.
-        SELECT conversation_id, author_identity_id, from_me, max(least(sent_at, now())) AS last,
+        -- A sender sets the time, so none counts as later than when it was stored.
+        SELECT conversation_id, author_identity_id, from_me,
+               max(least(sent_at, stored_at, now())) AS last,
                count(*) FILTER (WHERE sent_at >= %s) AS recent
           FROM ingest.messages
          WHERE conversation_id = ANY(%s) AND erased_reason IS DISTINCT FROM 'remote'
@@ -301,7 +302,7 @@ class Contacts:
         # Who needs no reply or was put off.
         follow = _follow(connection)
         talked = _talked(connection)
-        snoozed = _snoozed(connection)
+        snoozed = _snoozed(connection, self.today())
         people = []
         for row in connection.execute(
             "SELECT contact.id, contact.display_name, COALESCE(pref.vip, false) AS vip "
@@ -437,7 +438,7 @@ class Contacts:
             seen,
             follow,
             latest(*(talked.get(each) for each in (contact, *family))),
-            _snoozed(connection).get(contact),
+            _snoozed(connection, day(now)).get(contact),
             sum(item["status"] in ("open", "snoozed") for item in items),
             day(now),
         )

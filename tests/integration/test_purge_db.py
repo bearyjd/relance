@@ -75,6 +75,8 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     # A day the owner chose. It goes with the rest of the row.
     "crm.contact_profiles": {"next_on", "circle"},
     "crm.follow_ups": {"later_on"},
+    # The day a put-off reply returns. It goes with the identity.
+    "crm.answered": {"snoozed_until"},
     # The week's Monday and a flag, beside the contact.
     "crm.reconnects": {"week", "dismissed"},
     "ingest.auto_enable": "the switch for new chats: a flag and a time",
@@ -511,8 +513,14 @@ class World:
                     (contact, words, words, words, [words], words, words, words),
                 )
                 connection.execute(
-                    "INSERT INTO crm.follow_ups (contact_id, skipped_upto, talked_at, "
-                    "snoozed_upto) VALUES (%s, now(), now(), now())",
+                    "INSERT INTO crm.follow_ups (contact_id, skipped_upto, talked_at) "
+                    "VALUES (%s, now(), now())",
+                    (contact,),
+                )
+                connection.execute(
+                    "INSERT INTO crm.answered (identity_id, upto, snoozed_upto, snoozed_until) "
+                    "SELECT id, now(), now(), current_date FROM ingest.identities "
+                    "WHERE contact_id = %s",
                     (contact,),
                 )
             for week, contact in enumerate(

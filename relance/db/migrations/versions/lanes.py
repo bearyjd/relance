@@ -1,9 +1,14 @@
 """Circles, the two help fields, "we talked", putting a reply off, and the weekly reconnect.
 
 The owner labels a person's circle and writes how each could help the other; both are profile
-fields. `crm.follow_ups` also keeps when the owner last talked with someone outside any chat, and
-up to which message a reply is put off. `crm.reconnects` keeps the one person picked each week to
-get back in touch with. A purge deletes all of it.
+fields. `crm.follow_ups` also keeps when the owner last talked with someone outside any chat.
+`crm.answered` keeps, for each identity, up to which message no reply is needed or a reply is put
+off: kept by identity, a cut-off moves with a merge and back with its undo, and never covers the
+other record's messages. `crm.reconnects` keeps the one person picked each week to get back in
+touch with. A purge deletes all of it.
+
+A message now counts from the earlier of when its sender says it was sent and when it was stored,
+so a clock running ahead hides nothing sent after it.
 """
 
 from alembic import op
@@ -24,26 +29,30 @@ CIRCLE = "crm.web_set_circle(uuid, text)"
 HELP = "crm.web_save_help(uuid, text, text)"
 TALKED = "crm.web_talked(uuid, timestamptz, timestamptz)"
 LATER = "crm.web_later(uuid, date, timestamptz)"
+ANSWER = "crm.answer(uuid, timestamptz)"
+SKIP = "crm.relay_skip(bigint, timestamptz)"
 VIPS = "crm.follow_vips()"
 NUMBER = "ingest.web_signal_number(uuid)"
-SNOOZED = "crm.follow_snoozed()"
+SNOOZED = "crm.follow_snoozed(date)"
 RELAY_TALKED = "crm.relay_talked(bigint, timestamptz)"
 RECONNECT = "crm.reconnect(date, timestamptz)"
 DISMISS = "crm.web_dismiss_reconnect(date, uuid)"
 RELAY_DISMISS = "crm.relay_dismiss_reconnect(date, bigint)"
 
 
-def _revise(signature: str, anchor: str, replacement: str) -> None:
-    """Replace one piece of a function, which keeps its owner and grants."""
+def _revise(signature: str, *changes: tuple[str, str]) -> None:
+    """Replace pieces of a function at once, which keeps its owner and grants."""
     query = text("SELECT pg_get_functiondef(CAST(:signature AS regprocedure))")
     definition = op.get_bind().execute(query, {"signature": signature}).scalar_one()
-    if definition.count(anchor) != 1:
-        raise RuntimeError(f"Unexpected definition of {signature}")
-    op.execute(definition.replace(anchor, replacement))
+    for anchor, replacement in changes:
+        if definition.count(anchor) != 1:
+            raise RuntimeError(f"Unexpected definition of {signature}")
+        definition = definition.replace(anchor, replacement)
+    op.execute(definition)
 
 
 def _before(signature: str, anchor: str, addition: str) -> None:
-    _revise(signature, anchor, addition + anchor)
+    _revise(signature, (anchor, addition + anchor))
 
 
 def upgrade() -> None:
@@ -54,10 +63,30 @@ def upgrade() -> None:
             ADD COLUMN they_help text NOT NULL DEFAULT '' CHECK (char_length(they_help) <= 1000),
             ADD COLUMN i_help text NOT NULL DEFAULT '' CHECK (char_length(i_help) <= 1000)
     """)
+    op.execute("ALTER TABLE crm.follow_ups ADD COLUMN talked_at timestamptz")
+    # `upto` answers: what the identity had sent by then needs no reply. `snoozed_upto` only puts
+    # that off, until `snoozed_until`.
     op.execute("""
-        ALTER TABLE crm.follow_ups
-            ADD COLUMN talked_at timestamptz,
-            ADD COLUMN snoozed_upto timestamptz
+        CREATE TABLE crm.answered (
+            identity_id    uuid PRIMARY KEY REFERENCES ingest.identities ON DELETE CASCADE,
+            upto           timestamptz,
+            snoozed_upto   timestamptz,
+            snoozed_until  date
+        )
+    """)
+    # The skips made so far. One made on a record since merged away stays with what it brought.
+    op.execute("""
+        INSERT INTO crm.answered (identity_id, upto)
+        SELECT identity.id, kept.skipped_upto
+          FROM ingest.identities identity
+          LEFT JOIN LATERAL (
+                SELECT log.source_contact_id FROM ingest.merge_log log
+                 WHERE log.undone_at IS NULL AND identity.id = ANY(log.moved_identity_ids)
+                 ORDER BY log.id LIMIT 1
+          ) first ON true
+          JOIN crm.follow_ups kept
+            ON kept.contact_id = COALESCE(first.source_contact_id, identity.contact_id)
+         WHERE kept.skipped_upto IS NOT NULL
     """)
     op.execute("""
         CREATE TABLE crm.reconnects (
@@ -71,21 +100,40 @@ def upgrade() -> None:
     for signature in (PEOPLE, SHOWN):
         _revise(
             signature,
-            filled,
-            filled + " || profile.circle || profile.they_help || profile.i_help",
+            (filled, filled + " || profile.circle || profile.they_help || profile.i_help"),
         )
-    # A talk outside any chat counts as the owner's latest word to them, unless something they
-    # sent is still unanswered: the talk covers only what the owner had seen.
     _revise(
         PEOPLE,
-        "max(stored.later_on) AS later_on",
-        "max(stored.later_on) AS later_on, max(stored.talked_at) AS talked_at",
-    )
-    _revise(
-        PEOPLE,
-        "traffic.theirs, traffic.theirs_sent, traffic.mine,",
-        "traffic.theirs, traffic.theirs_sent, CASE WHEN unanswered.since IS NULL "
-        "THEN greatest(traffic.mine, kept.talked_at) ELSE traffic.mine END,",
+        # Times as they can be trusted.
+        (
+            "SELECT chats.contact_id, message.id, message.sent_at, message.from_me",
+            "SELECT chats.contact_id, message.id, "
+            "least(message.sent_at, message.stored_at) AS sent_at, message.from_me, "
+            "message.author_identity_id",
+        ),
+        # Each identity's own cut-off.
+        (
+            "LEFT JOIN kept ON kept.root = sent.contact_id",
+            "LEFT JOIN crm.answered ON answered.identity_id = sent.author_identity_id",
+        ),
+        ("reacted.upto, kept.skipped_upto)", "reacted.upto, answered.upto)"),
+        # Nothing of theirs waits: not merely that one of the merged records was answered.
+        (
+            "COALESCE(greatest(kept.skipped_upto, reacted.upto) >= traffic.theirs_sent,\n"
+            "                            false),",
+            "traffic.theirs_sent IS NOT NULL AND unanswered.since IS NULL,",
+        ),
+        (
+            "max(stored.later_on) AS later_on",
+            "max(stored.later_on) AS later_on, max(stored.talked_at) AS talked_at",
+        ),
+        # A talk outside any chat counts as the owner's latest word to them, unless something
+        # they sent is still unanswered: the talk covers only what the owner had seen.
+        (
+            "traffic.theirs, traffic.theirs_sent, traffic.mine,",
+            "traffic.theirs, traffic.theirs_sent, CASE WHEN unanswered.since IS NULL "
+            "THEN greatest(traffic.mine, kept.talked_at) ELSE traffic.mine END,",
+        ),
     )
     # Writing part of a profile must not lose the rest of one shown from a merged record.
     op.execute("""
@@ -156,9 +204,43 @@ def upgrade() -> None:
         END;
         $$
     """)
-    # `seen` is their latest message the owner had in front of them. `skipped_upto` answers up to
-    # it and no further, so a newer one still waits. A talk starts a new cadence, so an earlier
-    # put-off no longer stands.
+    op.execute("""
+        CREATE FUNCTION crm.answer(contact_key uuid, new_upto timestamptz) RETURNS void
+        LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+            INSERT INTO crm.answered AS kept (identity_id, upto)
+            SELECT identity.id, new_upto FROM ingest.identities identity
+             WHERE identity.contact_id = contact_key AND new_upto IS NOT NULL
+            ON CONFLICT (identity_id) DO UPDATE SET upto = greatest(kept.upto, EXCLUDED.upto)
+        $$
+    """)
+    _before(
+        SKIP,
+        "UPDATE crm.follow_ups SET skipped_upto = listing.theirs_sent WHERE contact_id = key;",
+        "PERFORM crm.answer(key, listing.theirs_sent);\n                ",
+    )
+    # A put-off may be kept on a record merged into this one; its identities are here now.
+    op.execute("""
+        CREATE OR REPLACE FUNCTION crm.end_put_off(contact_key uuid) RETURNS void
+        LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+            WITH RECURSIVE merged(id, depth) AS (
+                SELECT contact_key, 0
+                UNION
+                SELECT log.source_contact_id, merged.depth + 1
+                  FROM merged JOIN ingest.merge_log log ON log.target_contact_id = merged.id
+                 WHERE log.undone_at IS NULL AND merged.depth < 100 AND NOT EXISTS (
+                       SELECT 1 FROM ingest.identities identity
+                        WHERE identity.contact_id = log.source_contact_id)
+            )
+            UPDATE crm.follow_ups SET later_on = NULL
+             WHERE contact_id IN (SELECT id FROM merged);
+            UPDATE crm.answered SET snoozed_until = NULL
+             WHERE identity_id IN (SELECT identity.id FROM ingest.identities identity
+                                    WHERE identity.contact_id = contact_key);
+        $$
+    """)
+    # `seen` is their latest message the owner had in front of them. It answers up to that and no
+    # further, so a newer one still waits. A talk starts a new cadence, so an earlier put-off no
+    # longer stands.
     op.execute("""
         CREATE FUNCTION crm.web_talked(contact_key uuid, at timestamptz, seen timestamptz)
         RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
@@ -174,11 +256,11 @@ def upgrade() -> None:
                  WHERE listed.contact_id = contact_key;
             END IF;
             PERFORM crm.end_put_off(contact_key);
-            INSERT INTO crm.follow_ups AS kept (contact_id, talked_at, skipped_upto)
-            VALUES (contact_key, least(at, now()), upto)
+            PERFORM crm.answer(contact_key, upto);
+            INSERT INTO crm.follow_ups AS kept (contact_id, talked_at)
+            VALUES (contact_key, least(at, now()))
             ON CONFLICT (contact_id) DO UPDATE SET
-                talked_at = greatest(kept.talked_at, EXCLUDED.talked_at),
-                skipped_upto = greatest(kept.skipped_upto, EXCLUDED.skipped_upto);
+                talked_at = greatest(kept.talked_at, EXCLUDED.talked_at);
             RETURN true;
         END;
         $$
@@ -200,10 +282,13 @@ def upgrade() -> None:
                  WHERE listed.contact_id = contact_key;
             END IF;
             PERFORM crm.end_put_off(contact_key);
-            INSERT INTO crm.follow_ups (contact_id, later_on, snoozed_upto)
-            VALUES (contact_key, until, upto)
-            ON CONFLICT (contact_id) DO UPDATE SET
-                later_on = EXCLUDED.later_on, snoozed_upto = EXCLUDED.snoozed_upto;
+            INSERT INTO crm.follow_ups (contact_id, later_on) VALUES (contact_key, until)
+            ON CONFLICT (contact_id) DO UPDATE SET later_on = EXCLUDED.later_on;
+            INSERT INTO crm.answered (identity_id, snoozed_upto, snoozed_until)
+            SELECT identity.id, upto, until FROM ingest.identities identity
+             WHERE identity.contact_id = contact_key
+            ON CONFLICT (identity_id) DO UPDATE SET
+                snoozed_upto = EXCLUDED.snoozed_upto, snoozed_until = EXCLUDED.snoozed_until;
             UPDATE crm.reconnects SET dismissed = true WHERE contact_id = contact_key;
             RETURN true;
         END;
@@ -215,8 +300,8 @@ def upgrade() -> None:
             SELECT pref.contact_id FROM crm.contact_prefs pref WHERE pref.vip
         $$
     """)
-    # The web role reads no number but through this: one person's, still encrypted, and only if
-    # they have an enabled direct Signal chat.
+    # The web role reads no number but through this: one person's, still encrypted. After a merge
+    # a person has several, so it is one with an enabled direct Signal chat, the latest observed.
     op.execute("""
         CREATE FUNCTION ingest.web_signal_number(contact_key uuid)
         RETURNS TABLE (identity_id uuid, number_enc bytea, key_version integer)
@@ -224,33 +309,55 @@ def upgrade() -> None:
             SELECT number.identity_id, number.number_enc, number.key_version
               FROM ingest.signal_numbers number
               JOIN ingest.identities identity ON identity.id = number.identity_id
-             WHERE identity.contact_id = contact_key
-               AND EXISTS (SELECT 1 FROM ingest.web_person_chats(contact_key) found
-                             JOIN ingest.conversations chat ON chat.id = found.conversation_id
-                            WHERE chat.channel = 'signal' AND chat.type = 'direct'
-                              AND chat.enabled)
-             ORDER BY number.identity_id LIMIT 1
+              JOIN ingest.conversations chat
+                ON chat.channel = 'signal' AND chat.type = 'direct' AND chat.enabled
+               AND chat.external_id = identity.value
+             WHERE identity.contact_id = contact_key AND identity.channel = 'signal'
+             ORDER BY number.observed_at_ms DESC, number.identity_id LIMIT 1
         $$
     """)
-    # Up to which message each person's reply was put off, and until when if it still is. Someone
-    # whose wait began before that message is not merely counted as old when they return. A record
-    # merged away counts for the one that remains, as its put-off does.
+    # Up to which message each person's reply was put off, and until when if all of it still is:
+    # after a merge, the other record may have an older message that was never put off. Someone
+    # whose wait began before `upto` is not merely counted as old when they return.
     op.execute("""
-        CREATE FUNCTION crm.follow_snoozed()
+        CREATE FUNCTION crm.follow_snoozed(today date)
         RETURNS TABLE (contact_id uuid, upto timestamptz, until date)
         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-            WITH RECURSIVE up(id, upto, until, depth) AS (
-                SELECT kept.contact_id, kept.snoozed_upto, kept.later_on, 0
-                  FROM crm.follow_ups kept
+            WITH put AS MATERIALIZED (
+                SELECT identity.contact_id, max(kept.snoozed_upto) AS upto,
+                       max(kept.snoozed_until) FILTER (WHERE kept.snoozed_until > today) AS until
+                  FROM crm.answered kept
+                  JOIN ingest.identities identity ON identity.id = kept.identity_id
                  WHERE kept.snoozed_upto IS NOT NULL
-                UNION
-                SELECT log.target_contact_id, up.upto, up.until, up.depth + 1
-                  FROM up JOIN ingest.merge_log log ON log.source_contact_id = up.id
-                 WHERE log.undone_at IS NULL AND up.depth < 100 AND NOT EXISTS (
-                       SELECT 1 FROM ingest.identities identity
-                        WHERE identity.contact_id = log.source_contact_id)
+                 GROUP BY identity.contact_id
+            ), sent AS MATERIALIZED (
+                SELECT put.contact_id, message.from_me, message.author_identity_id,
+                       least(message.sent_at, message.stored_at) AS at
+                  FROM put
+                  JOIN ingest.web_person_chats(NULL) found ON found.contact_id = put.contact_id
+                  JOIN ingest.conversations chat
+                    ON chat.id = found.conversation_id AND chat.type = 'direct' AND chat.enabled
+                  JOIN ingest.messages message ON message.conversation_id = chat.id
+                  LEFT JOIN ingest.identities author ON author.id = message.author_identity_id
+                 WHERE put.until IS NOT NULL
+                   AND message.erased_reason IS DISTINCT FROM 'remote'
+                   AND (message.from_me OR author.contact_id = put.contact_id)
+            ), mine AS (
+                SELECT sent.contact_id, max(sent.at) AS at FROM sent
+                 WHERE sent.from_me GROUP BY sent.contact_id
+            ), uncovered AS (
+                SELECT DISTINCT sent.contact_id FROM sent
+                  LEFT JOIN crm.answered kept ON kept.identity_id = sent.author_identity_id
+                  LEFT JOIN mine ON mine.contact_id = sent.contact_id
+                 WHERE NOT sent.from_me
+                   AND sent.at > COALESCE(greatest(
+                           kept.upto, mine.at,
+                           CASE WHEN kept.snoozed_until > today THEN kept.snoozed_upto END),
+                       '-infinity')
             )
-            SELECT up.id, max(up.upto), max(up.until) FROM up GROUP BY up.id
+            SELECT put.contact_id, put.upto,
+                   CASE WHEN uncovered.contact_id IS NULL THEN put.until END
+              FROM put LEFT JOIN uncovered ON uncovered.contact_id = put.contact_id
         $$
     """)
     op.execute("""
@@ -375,13 +482,18 @@ def upgrade() -> None:
     """)
     for signature in (
         OWN, LISTED, CIRCLE, HELP, TALKED, LATER, SNOOZED, RELAY_TALKED, RECONNECT, DISMISS,
-        RELAY_DISMISS, VIPS, NUMBER,
+        RELAY_DISMISS, VIPS, NUMBER, ANSWER,
     ):  # fmt: skip
         op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
     _before(
         REQUEST,
         "DELETE FROM crm.follow_ups WHERE contact_id = ANY(scope.contact_ids);",
         "DELETE FROM crm.reconnects WHERE contact_id = ANY(scope.contact_ids);\n            ",
+    )
+    _before(
+        REQUEST,
+        "DELETE FROM ingest.signal_numbers WHERE identity_id = ANY(scope.identity_ids);",
+        "DELETE FROM crm.answered WHERE identity_id = ANY(scope.identity_ids);\n            ",
     )
     _before(
         ADVANCE,

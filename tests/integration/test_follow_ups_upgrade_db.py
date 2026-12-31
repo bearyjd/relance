@@ -79,3 +79,42 @@ def test_upgrade_lists_the_people_already_there(earlier_database: str) -> None:
             (contact,),
         ).fetchone() == (True,)
         connection.execute("SELECT core.append_audit('command.skip', NULL, '{}')")
+
+
+def test_upgrade_keeps_skips_with_the_identity_they_were_made_on(earlier_database: str) -> None:
+    engine = create_engine(make_url(earlier_database).set(drivername="postgresql+psycopg"))
+    config = Config()
+    migrations = Path(migrate_module.__file__).with_name("migrations")
+    config.set_main_option("script_location", str(migrations))
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0039")
+    engine.dispose()
+    kept, gone, own, moved = uuid4(), uuid4(), uuid4(), uuid4()
+    with psycopg.connect(earlier_database) as connection:
+        for contact in (kept, gone):
+            connection.execute(
+                "INSERT INTO ingest.contacts (id, display_name) VALUES (%s, 'Dana Example')",
+                (contact,),
+            )
+        for identity, value in ((own, "one"), (moved, "two")):
+            connection.execute(
+                "INSERT INTO ingest.identities (id, contact_id, channel, kind, value) "
+                "VALUES (%s, %s, 'signal', 'aci', %s)",
+                (identity, kept, value),
+            )
+        connection.execute(
+            "INSERT INTO ingest.merge_log (source_contact_id, target_contact_id, "
+            "moved_identity_ids) VALUES (%s, %s, %s)",
+            (gone, kept, [moved]),
+        )
+        for contact, day in ((kept, 2), (gone, 1)):
+            connection.execute(
+                "INSERT INTO crm.follow_ups (contact_id, skipped_upto) VALUES (%s, %s)",
+                (contact, f"2026-01-0{day}T00:00:00Z"),
+            )
+
+    migrate(earlier_database)
+    with psycopg.connect(earlier_database) as connection:
+        found = connection.execute("SELECT identity_id, upto FROM crm.answered").fetchall()
+        assert {identity: upto.day for identity, upto in found} == {own: 2, moved: 1}

@@ -74,13 +74,13 @@ def person_from(row: Mapping[str, Any], today: date) -> Person:
 
 
 def put_off_replies(
-    connection: psycopg.Connection[Any],
+    connection: psycopg.Connection[Any], today: date
 ) -> dict[UUID, tuple[datetime, date | None]]:
     """Up to which message each person's reply was put off, and until when if it still is."""
     with connection.cursor(row_factory=dict_row) as cursor:
         return {
             row["contact_id"]: (row["upto"], row["until"])
-            for row in cursor.execute("SELECT * FROM crm.follow_snoozed()")
+            for row in cursor.execute("SELECT * FROM crm.follow_snoozed(%s)", (today,))
         }
 
 
@@ -94,12 +94,12 @@ def read(
         for row in cursor.execute("SELECT * FROM crm.follow_people()"):
             if row["reachable"] and not row["ignored"]:
                 people.append(person_from(row, today))
-        later = put_off_replies(connection)
+        later = put_off_replies(connection, today)
         vips = {row["vip"] for row in cursor.execute("SELECT crm.follow_vips() AS vip")}
         unanswered = []
         for person in people:
             upto, until = later.get(person.id, (None, None))
-            if upto is not None and until is not None and until > today:
+            if upto is not None and until is not None:
                 if _covers(upto, person):
                     continue
             kept = upto is not None and person.since is not None and person.since <= upto
