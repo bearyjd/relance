@@ -73,14 +73,6 @@ def _profiles(connection: Connection) -> dict[UUID, Profile]:
     return {row.pop("contact_id"): Profile(**{**row, "tags": tuple(row["tags"])}) for row in rows}
 
 
-def _put_off(connection: Connection) -> dict[UUID, date]:
-    """Those the owner put off from the phone, and until when."""
-    rows = connection.execute(
-        "SELECT contact_id, later_on FROM crm.follow_ups WHERE later_on IS NOT NULL"
-    ).fetchall()
-    return {row["contact_id"]: row["later_on"] for row in rows}
-
-
 def _merged(connection: Connection, owners: set[UUID]) -> Callable[[UUID], list[UUID]]:
     """Return the contacts merged into one and left without identities, latest merge first."""
     sources: dict[UUID, list[UUID]] = {}
@@ -214,13 +206,13 @@ class Contacts:
         }
         now = self._clock()
         traffic = _traffic(connection, direct, identities, now)
-        settled = {
-            row["contact_id"]
+        # Who needs no reply or was put off from the phone.
+        follow = {
+            row["contact_id"]: (row["settled"], row["later_on"])
             for row in connection.execute(
-                "SELECT contact_id FROM crm.follow_people() WHERE settled"
+                "SELECT contact_id, settled, later_on FROM crm.follow_people()"
             ).fetchall()
         }
-        later = _put_off(connection)
         people = []
         for row in connection.execute(
             "SELECT contact.id, contact.display_name, COALESCE(pref.vip, false) AS vip "
@@ -232,6 +224,7 @@ class Contacts:
         ).fetchall():
             contact, profile = row["id"], shown[row["id"]]
             seen = traffic.get(contact, _Traffic())
+            settled, later_on = follow.get(contact, (False, None))
             people.append(
                 Person(
                     contact,
@@ -241,8 +234,8 @@ class Contacts:
                     seen.theirs,
                     seen.mine,
                     items.get(contact, 0),
-                    due_on(profile, seen.theirs, seen.mine, day(now), later.get(contact)),
-                    contact in settled,
+                    due_on(profile, seen.theirs, seen.mine, day(now), later_on),
+                    settled,
                 )
             )
         return draw(people)
@@ -350,7 +343,7 @@ class Contacts:
             seen.recent,
             started.get(False, 0),
             started.get(True, 0),
-            due_on(profile, seen.theirs, seen.mine, day(now), _put_off(connection).get(contact)),
+            due_on(profile, seen.theirs, seen.mine, day(now), self._later_on(connection, contact)),
         )
         by_title = sorted(scope, key=lambda row: row["title"])
         return draw(
@@ -366,6 +359,13 @@ class Contacts:
                 self._latest(connection, direct),
             )
         )
+
+    def _later_on(self, connection: Connection, contact: UUID) -> date | None:
+        """The day the owner put them off to from the phone."""
+        found = connection.execute(
+            "SELECT later_on FROM crm.follow_people() WHERE contact_id = %s", (contact,)
+        ).fetchone()
+        return None if found is None else found["later_on"]
 
     def _started(
         self, connection: Connection, chats: list[UUID], owned: set[UUID], now: datetime

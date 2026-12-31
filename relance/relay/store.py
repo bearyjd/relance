@@ -1,5 +1,6 @@
 """Record what the relay sent and which commands it has seen, without any message text."""
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -10,6 +11,9 @@ from psycopg.rows import dict_row
 
 from relance.db.limits import LIMITS
 from relance.db.rate import admit, utc_now
+from relance.logs import log_event
+
+logger = logging.getLogger(__name__)
 
 Highlight = Literal["digest", "alert", "stale", "candidates", "weekly"]
 Kind = Literal["item", "candidate"]
@@ -233,11 +237,7 @@ class RelayStore:
                     candidates.append(Candidate(**row))
             snapshot = Snapshot(tuple(items), tuple(candidates), told)
             # Names and dates of people go beside the snapshot, in the same transaction.
-            draft = (
-                compose(snapshot)
-                if follow is None
-                else compose(snapshot, people=follow(connection))
-            )
+            draft = self._composed(connection, snapshot, compose, follow)
             keys = (() if slot is None else (slot,)) + (() if draft is None else draft.keys)
             outbound = None
             if draft is not None:
@@ -250,6 +250,22 @@ class RelayStore:
                     (kind, key, outbound, now),
                 )
         return None if draft is None or outbound is None else (outbound, draft)
+
+    @staticmethod
+    def _composed(
+        connection: psycopg.Connection,
+        snapshot: Snapshot,
+        compose: Callable[..., Draft | None],
+        follow: Callable[[psycopg.Connection], object] | None,
+    ) -> Draft | None:
+        """Write the highlight, without its people if they cannot be read or written."""
+        if follow is not None:
+            try:
+                with connection.transaction():  # A savepoint: the claim goes on if this fails.
+                    return compose(snapshot, people=follow(connection))
+            except Exception as error:  # No list of people may hold back a highlight.
+                log_event(logger, logging.ERROR, "follow_ups_failed", error=type(error))
+        return compose(snapshot)
 
     def take_draft(self) -> tuple[int, TakenDraft] | None:
         """Remove one answered request and commit the intent to send it, in one transaction."""

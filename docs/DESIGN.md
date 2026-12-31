@@ -565,14 +565,16 @@ The daily digest and the `people` command list two things, five people each, the
 - **Reach out:** everyone due, as above, except those with an unanswered message. Highest tier
   first, then longest overdue.
 
-Contacts you `ignore` are in neither, nor is anyone with no enabled conversation. Each line has a number, the name, the tier and how long, and a
+Contacts you `ignore` are in neither, nor is anyone without an enabled direct chat. If the lists cannot
+be read, the digest goes out without them and the relay logs `follow_ups_failed`. Each line has a number, the name, the tier and how long, and a
 link `/p/N` to the person if `RELANCE_WEB_ORIGIN` is not a loopback address. The number belongs to
 the person and never changes, so it does not matter which list you read it from.
 
 - `skip N`, or `later N`: for someone waiting, their messages need no reply, up to what had been
   sent when you wrote the command, and a newer message puts them back. For someone due, reaching
   out is put off by their N days (30 if only a date made them due), on the pages too. Saving another
-  tier, number of days or date ends the put-off.
+  tier, number of days or date ends the put-off. A skip or put-off of a contact merged into another
+  still counts until the merge is undone.
 - `key N`, `important N`, `casual N`: set the tier, as saving the profile page would.
 
 `crm.follow_ups` holds the number, the skip and the put-off. The relay reads the lists through

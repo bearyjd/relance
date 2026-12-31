@@ -16,6 +16,8 @@ NUMBER = "crm.relay_number_people(uuid[])"
 SKIP = "crm.relay_skip(bigint, timestamptz)"
 TIER = "crm.relay_set_tier(bigint, integer)"
 PUT_OFF = "crm.relay_put_off(bigint, date)"
+SHOWN = "crm.shown_profile(uuid)"
+END_PUT_OFF = "crm.end_put_off(uuid)"
 SAVE = "crm.web_save_profile(uuid, integer, text, text, text, text[], text, integer, date)"
 REQUEST = "core.web_request_purge(text, uuid, text)"
 ADVANCE = "core.advance_purge(integer)"
@@ -43,7 +45,7 @@ def upgrade() -> None:
     # person's own, else that of the latest contact merged into them. `settled` means their latest
     # direct messages need no reply: the owner reacted, or skipped them. `waiting_since` is their
     # first direct message after the owner last wrote, reacted or skipped. `reachable` means an
-    # enabled conversation, without which nothing can tell whether the owner wrote.
+    # enabled direct chat with messages, without which nothing shows whether the owner wrote.
     op.execute("""
         CREATE FUNCTION crm.follow_people() RETURNS TABLE (
             contact_id uuid, name text, tier smallint, cadence_days integer, next_on date,
@@ -73,22 +75,29 @@ def upgrade() -> None:
                        filled.next_on
                   FROM tree JOIN filled ON filled.contact_id = tree.member
                  ORDER BY tree.root, tree.depth, tree.link DESC
-            ), chats AS (
+            ), kept AS (
+                -- A skip or a put-off of a record merged away still counts, until the undo.
+                SELECT family.root, max(stored.skipped_upto) AS skipped_upto,
+                       max(stored.later_on) AS later_on
+                  FROM (SELECT contact_id AS root, contact_id AS member FROM crm.follow_ups
+                         UNION ALL
+                        SELECT tree.root, tree.member FROM tree) family
+                  JOIN crm.follow_ups stored ON stored.contact_id = family.member
+                 GROUP BY family.root
+            -- Each set below is read once and joined as a whole: looking a person's messages up
+            -- row by row takes longer than a statement may.
+            ), chats AS MATERIALIZED (
                 SELECT found.contact_id, found.conversation_id
                   FROM ingest.web_person_chats(NULL) found
-            ), direct AS (
-                SELECT chats.contact_id, chats.conversation_id
-                  FROM chats JOIN ingest.conversations chat ON chat.id = chats.conversation_id
-                 WHERE chat.type = 'direct' AND chat.enabled
-            ), sent AS (
-                SELECT direct.contact_id, message.id, message.sent_at, message.from_me
-                  FROM direct
-                  JOIN ingest.messages message ON message.conversation_id = direct.conversation_id
+            ), sent AS MATERIALIZED (
+                SELECT chats.contact_id, message.id, message.sent_at, message.from_me
+                  FROM chats
+                  JOIN ingest.conversations chat
+                    ON chat.id = chats.conversation_id AND chat.type = 'direct' AND chat.enabled
+                  JOIN ingest.messages message ON message.conversation_id = chat.id
+                  LEFT JOIN ingest.identities author ON author.id = message.author_identity_id
                  WHERE message.erased_reason IS DISTINCT FROM 'remote'
-                   AND (message.from_me OR EXISTS (
-                           SELECT 1 FROM ingest.identities identity
-                            WHERE identity.id = message.author_identity_id
-                              AND identity.contact_id = direct.contact_id))
+                   AND (message.from_me OR author.contact_id = chats.contact_id)
             ), traffic AS (
                 -- A sender sets the time; one far ahead would overflow a due date.
                 SELECT sent.contact_id,
@@ -105,6 +114,18 @@ def upgrade() -> None:
                   FROM sent JOIN ingest.reactions reaction ON reaction.message_id = sent.id
                  WHERE reaction.author_key = 'me' AND NOT reaction.removed
                  GROUP BY sent.contact_id
+            ), unanswered AS (
+                SELECT sent.contact_id, min(least(sent.sent_at, now())) AS since
+                  FROM sent
+                  JOIN traffic ON traffic.contact_id = sent.contact_id
+                  LEFT JOIN reacted ON reacted.contact_id = sent.contact_id
+                  LEFT JOIN kept ON kept.root = sent.contact_id
+                 WHERE NOT sent.from_me
+                   AND sent.sent_at > COALESCE(
+                       greatest(traffic.mine_sent, reacted.upto, kept.skipped_upto), '-infinity')
+                 GROUP BY sent.contact_id
+            ), known AS (
+                SELECT DISTINCT contact_id FROM chats
             )
             SELECT contact.id, contact.display_name,
                    CASE WHEN own.contact_id IS NULL THEN inherited.tier ELSE own.tier END,
@@ -112,35 +133,68 @@ def upgrade() -> None:
                         ELSE own.cadence_days END,
                    CASE WHEN own.contact_id IS NULL THEN inherited.next_on ELSE own.next_on END,
                    traffic.theirs, traffic.theirs_sent, traffic.mine,
-                   COALESCE(kept.skipped_upto >= traffic.theirs_sent, false) OR EXISTS (
-                       SELECT 1 FROM sent
-                         JOIN ingest.reactions reaction ON reaction.message_id = sent.id
-                        WHERE sent.contact_id = contact.id AND reaction.author_key = 'me'
-                          AND NOT reaction.removed
-                          AND (reaction.reacted_at >= traffic.theirs_sent
-                               OR (NOT sent.from_me AND sent.sent_at >= traffic.theirs_sent))),
+                   COALESCE(greatest(kept.skipped_upto, reacted.upto) >= traffic.theirs_sent,
+                            false),
                    COALESCE(pref.ignored, false),
-                   (SELECT min(least(sent.sent_at, now())) FROM sent
-                     WHERE sent.contact_id = contact.id AND NOT sent.from_me
-                       AND sent.sent_at > COALESCE(
-                           greatest(traffic.mine_sent, reacted.upto, kept.skipped_upto),
-                           '-infinity')),
-                   EXISTS (SELECT 1 FROM chats WHERE chats.contact_id = contact.id),
+                   unanswered.since,
+                   -- Only a direct chat shows whether the owner wrote.
+                   traffic.contact_id IS NOT NULL,
                    kept.later_on
               FROM ingest.contacts contact
               LEFT JOIN crm.contact_profiles own ON own.contact_id = contact.id
               LEFT JOIN inherited ON inherited.root = contact.id
               LEFT JOIN traffic ON traffic.contact_id = contact.id
               LEFT JOIN reacted ON reacted.contact_id = contact.id
-              LEFT JOIN crm.follow_ups kept ON kept.contact_id = contact.id
+              LEFT JOIN unanswered ON unanswered.contact_id = contact.id
+              LEFT JOIN kept ON kept.root = contact.id
+              LEFT JOIN known ON known.contact_id = contact.id
+              LEFT JOIN filled ON filled.contact_id = contact.id
               LEFT JOIN crm.contact_prefs pref ON pref.contact_id = contact.id
              WHERE contact.display_name <> ''
                AND NOT EXISTS (SELECT 1 FROM links WHERE links.source = contact.id)
                AND NOT EXISTS (SELECT 1 FROM core.purges purge
                                 WHERE contact.id = ANY(purge.contact_ids))
-               AND (EXISTS (SELECT 1 FROM chats WHERE chats.contact_id = contact.id)
-                    OR EXISTS (SELECT 1 FROM filled WHERE filled.contact_id = contact.id)
+               AND (known.contact_id IS NOT NULL OR filled.contact_id IS NOT NULL
                     OR (own.contact_id IS NULL AND inherited.root IS NOT NULL))
+        $$
+    """)
+    # The profile a person's page shows: their own, else the latest filled one merged into them.
+    op.execute("""
+        CREATE FUNCTION crm.shown_profile(contact_key uuid) RETURNS SETOF crm.contact_profiles
+        LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+            WITH RECURSIVE merged(id, depth, link) AS (
+                SELECT contact_key, 0, 0::bigint
+                UNION
+                SELECT log.source_contact_id, merged.depth + 1, log.id::bigint
+                  FROM merged JOIN ingest.merge_log log ON log.target_contact_id = merged.id
+                 WHERE log.undone_at IS NULL AND merged.depth < 100 AND NOT EXISTS (
+                       SELECT 1 FROM ingest.identities identity
+                        WHERE identity.contact_id = log.source_contact_id)
+            )
+            SELECT profile.* FROM merged
+              JOIN crm.contact_profiles profile ON profile.contact_id = merged.id
+             WHERE merged.depth = 0
+                OR profile.tier IS NOT NULL OR profile.cadence_days IS NOT NULL
+                OR profile.next_on IS NOT NULL OR cardinality(profile.tags) > 0
+                OR profile.company || profile.role || profile.met || profile.notes <> ''
+             ORDER BY merged.depth, merged.link DESC LIMIT 1
+        $$
+    """)
+    # A put-off may be kept on a record merged into this one, so all of them are cleared.
+    op.execute("""
+        CREATE FUNCTION crm.end_put_off(contact_key uuid) RETURNS void
+        LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+            WITH RECURSIVE merged(id, depth) AS (
+                SELECT contact_key, 0
+                UNION
+                SELECT log.source_contact_id, merged.depth + 1
+                  FROM merged JOIN ingest.merge_log log ON log.target_contact_id = merged.id
+                 WHERE log.undone_at IS NULL AND merged.depth < 100 AND NOT EXISTS (
+                       SELECT 1 FROM ingest.identities identity
+                        WHERE identity.contact_id = log.source_contact_id)
+            )
+            UPDATE crm.follow_ups SET later_on = NULL
+             WHERE contact_id IN (SELECT id FROM merged)
         $$
     """)
     # The contact rows are locked first, as a purge request locks them, so neither passes the other.
@@ -227,48 +281,31 @@ def upgrade() -> None:
                 RETURN;
             END IF;
             -- A new tier is a new cadence, so an earlier put-off no longer stands.
-            UPDATE crm.follow_ups SET later_on = NULL
-             WHERE contact_id = key AND listing.tier IS DISTINCT FROM new_tier;
-            WITH RECURSIVE merged(id, depth, link) AS (
-                SELECT key, 0, 0::bigint
-                UNION
-                SELECT log.source_contact_id, merged.depth + 1, log.id::bigint
-                  FROM merged JOIN ingest.merge_log log ON log.target_contact_id = merged.id
-                 WHERE log.undone_at IS NULL AND merged.depth < 100 AND NOT EXISTS (
-                       SELECT 1 FROM ingest.identities identity
-                        WHERE identity.contact_id = log.source_contact_id)
-            ), shown AS (
-                SELECT profile.* FROM merged
-                  JOIN crm.contact_profiles profile ON profile.contact_id = merged.id
-                 WHERE merged.depth = 0
-                    OR profile.tier IS NOT NULL OR profile.cadence_days IS NOT NULL
-                    OR profile.next_on IS NOT NULL OR cardinality(profile.tags) > 0
-                    OR profile.company || profile.role || profile.met || profile.notes <> ''
-                 ORDER BY merged.depth, merged.link DESC LIMIT 1
-            )
+            IF listing.tier IS DISTINCT FROM new_tier THEN
+                PERFORM crm.end_put_off(key);
+            END IF;
             INSERT INTO crm.contact_profiles AS profile
                 (contact_id, tier, company, role, met, tags, notes, cadence_days, next_on)
             SELECT key, new_tier, COALESCE(shown.company, ''), COALESCE(shown.role, ''),
                    COALESCE(shown.met, ''), COALESCE(shown.tags, '{}'), COALESCE(shown.notes, ''),
                    shown.cadence_days, shown.next_on
-              FROM (SELECT 1) one LEFT JOIN shown ON true
+              FROM (SELECT 1) one LEFT JOIN crm.shown_profile(key) shown ON true
             ON CONFLICT (contact_id) DO UPDATE SET tier = EXCLUDED.tier, updated_at = now();
             RETURN QUERY SELECT listing.name, listing.cadence_days;
         END;
         $$
     """)
-    for signature in (PEOPLE, NUMBER, SKIP, TIER, PUT_OFF):
+    for signature in (PEOPLE, NUMBER, SKIP, TIER, PUT_OFF, SHOWN, END_PUT_OFF):
         op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
     # Choosing a tier, a number of days or a date replaces an earlier put-off.
     _revise(
         SAVE,
         "INSERT INTO crm.contact_profiles AS profile",
-        """UPDATE crm.follow_ups SET later_on = NULL
-             WHERE contact_id = contact_key AND NOT EXISTS (
-                   SELECT 1 FROM crm.contact_profiles saved
-                    WHERE saved.contact_id = contact_key
-                      AND (saved.tier, saved.cadence_days, saved.next_on)
-                          IS NOT DISTINCT FROM (new_tier, new_cadence, new_next));
+        """IF (SELECT (shown.tier, shown.cadence_days, shown.next_on)
+                       IS DISTINCT FROM (new_tier::smallint, new_cadence, new_next)
+                  FROM (SELECT 1) one LEFT JOIN crm.shown_profile(contact_key) shown ON true) THEN
+                PERFORM crm.end_put_off(contact_key);
+            END IF;
             """,
     )
     _revise(

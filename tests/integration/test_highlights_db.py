@@ -180,10 +180,13 @@ class World:
             return cursor.fetchall() if cursor.description else []
 
     def no_reply_needed(self) -> None:
-        """Leave the sender out of the waiting list, for tests about items alone."""
+        """Leave everyone out of the lists, for tests about items alone.
+
+        Other test files leave people behind in the shared database.
+        """
         self.execute(
-            "INSERT INTO crm.follow_ups (contact_id, skipped_upto) VALUES (%s, 'infinity')",
-            self.contact,
+            "INSERT INTO crm.follow_ups (contact_id, skipped_upto, later_on) "
+            "SELECT id, 'infinity', '9999-01-01' FROM ingest.contacts"
         )
 
     def vip(self) -> None:
@@ -194,7 +197,7 @@ class World:
 
 CLEAR = (
     "TRUNCATE relay.outbound, relay.outbound_refs, relay.commands, relay.highlights, "
-    "crm.items, knowledge.candidates CASCADE"
+    "crm.follow_ups, crm.items, knowledge.candidates CASCADE"
 )
 
 

@@ -3,6 +3,7 @@
 import os
 import re
 import secrets
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -20,6 +21,7 @@ from sqlalchemy.engine import make_url
 
 from relance.crm.people import Profile
 from relance.db.fields import FieldProtector
+from relance.db.limits import LIMITS
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
 from relance.ingest.identity import ContactBook
@@ -28,7 +30,7 @@ from relance.relay.actions import CommandRunner
 from relance.relay.commands import Command, Verb
 from relance.relay.follow_ups import read
 from relance.relay.highlights import Composer, Rules
-from relance.relay.store import RelayStore
+from relance.relay.store import Draft, RelayStore
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
 from relance.web.contacts import Contacts
@@ -336,3 +338,132 @@ def test_skip_puts_off_someone_due_by_one_cadence_on_the_pages_too(world: World)
     assert "will be on the reach out list again on 30 Mar 2026" in world.run(Verb.SKIP, number)
     world.run(Verb.KEY, number)
     assert "Dana Example (Key)" in world.run(Verb.PEOPLE)
+
+
+def test_a_disabled_direct_chat_is_not_made_reachable_by_a_group(world: World) -> None:
+    dana = world.person("a")
+    world.ingest.enable("team", "group", "Team")
+    world.say(dana, 0, name="Dana Example")
+    stamp = int((START + timedelta(hours=1)).timestamp() * 1000)
+    info = {"groupId": "team", "type": "DELIVER"}
+    message = {"timestamp": stamp, "message": "canary", "groupInfo": info}
+    assert world.ingest.ingest({"sourceUuid": dana, "dataMessage": message})
+    number = world.number("Dana")
+    world.run(Verb.KEY, number)
+    world.rows("UPDATE ingest.conversations SET enabled = false WHERE type = 'direct' RETURNING id")
+    assert world.run(Verb.PEOPLE) == "No one is waiting on you, and no one is due."
+    assert "no person" in world.run(Verb.SKIP, number)
+
+
+def test_a_merge_keeps_skip_and_put_off_and_the_undo_gives_them_back(world: World) -> None:
+    dana, other, robin, second = (world.person(n) for n in "abcd")
+    # Dana is waiting; Robin was answered long ago and has a tier, so is due.
+    world.say(dana, 0, name="Dana Example")
+    world.say(other, -5000, name="Dana Other")
+    world.say(other, -4999, mine=True)
+    world.say(robin, -5000, name="Robin Sample")
+    world.say(robin, -4999, mine=True)
+    world.say(second, -5000, name="Robin Other")
+    world.say(second, -4999, mine=True)
+    kept = world.contact(robin)
+    world.rows(
+        "INSERT INTO crm.contact_profiles (contact_id, tier, cadence_days) VALUES (%s, 3, 14)",
+        kept,
+    )
+    waiting, due = world.number("Dana Example"), world.number("Robin Sample")
+    world.run(Verb.SKIP, waiting)
+    assert "again on 3 Apr 2026" in world.run(Verb.SKIP, due)
+
+    book = ContactBook(world.admin)
+    merges = [
+        book.merge(world.contact(dana), world.contact(other)),
+        book.merge(kept, world.contact(second)),
+    ]
+    assert world.run(Verb.PEOPLE) == "No one is waiting on you, and no one is due."
+
+    # The profile is inherited now. Editing its notes on the page keeps the put-off.
+    sessions = Sessions(world.web, PasswordHasher().hash(secrets.token_urlsafe(32)))
+    token = sessions.create()
+    views = Contacts(clock=lambda: NOW)
+    merged = world.contact(second)
+    notes = Profile(tier=3, cadence_days=14, notes="invented")
+    sessions.authorized_write(token, partial(views.save_profile, contact=merged, profile=notes))
+    assert "No one" in world.run(Verb.PEOPLE)
+
+    for merge in reversed(merges):
+        book.undo(merge)
+    # The page was saved on the record that remained, which keeps that profile; the one merged
+    # away has its put-off back.
+    assert "Robin Sample" not in world.run(Verb.PEOPLE)
+    assert "Dana" not in world.run(Verb.PEOPLE)
+    assert world.rows("SELECT later_on FROM crm.follow_ups WHERE ref = %s", due) == [
+        (date(2026, 4, 3),)
+    ]
+
+    # A new cadence on the merged record ends a put-off kept by the one merged away.
+    book.merge(kept, merged)
+    sessions.authorized_write(
+        token, partial(views.save_profile, contact=merged, profile=Profile(tier=1))
+    )
+    assert world.rows("SELECT later_on FROM crm.follow_ups WHERE ref = %s", due) == [(None,)]
+    assert "Robin" in world.run(Verb.PEOPLE)
+
+
+def test_a_digest_goes_out_when_the_lists_cannot_be_read(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    def slow(connection: psycopg.Connection) -> None:
+        connection.execute("SET LOCAL statement_timeout = 10")
+        connection.execute("SELECT pg_sleep(1)")
+
+    claimed = RelayStore(world.relay).claim_highlight(
+        "digest",
+        "2026-03-20",
+        now=NOW,
+        since=NOW - timedelta(days=36500),
+        day_start=NOW.replace(hour=0),
+        cap=12,
+        compose=lambda seen, people=None: Draft("Digest without people"),
+        follow=slow,
+    )
+    assert claimed is not None and claimed[1].text == "Digest without people"
+    assert world.rows("SELECT key FROM relay.highlights") == [("2026-03-20",)]
+    assert "follow_ups_failed error=QueryCanceled" in caplog.messages
+
+
+def test_the_lists_are_read_well_within_the_statement_timeout(world: World) -> None:
+    """300,000 direct messages and 1,100 contacts, as the relay, which allows five seconds."""
+    with psycopg.connect(world.admin) as connection:
+        connection.execute("""
+            CREATE TEMP TABLE many ON COMMIT DROP AS
+            SELECT n, gen_random_uuid() AS contact, gen_random_uuid() AS identity,
+                   gen_random_uuid() AS chat
+              FROM generate_series(1, 1100) n;
+            INSERT INTO ingest.contacts (id, display_name)
+            SELECT contact, 'Fictive ' || n FROM many;
+            INSERT INTO ingest.identities (id, contact_id, channel, kind, value)
+            SELECT identity, contact, 'signal', 'aci', 'synthetic-' || n FROM many;
+            INSERT INTO ingest.conversations (id, channel, external_id, type, title, enabled)
+            SELECT chat, 'signal', 'synthetic-' || n, 'direct', 'Fictive', true FROM many;
+            INSERT INTO ingest.messages (id, conversation_id, channel, from_me,
+                author_identity_id, author_key, sent_ts_ms, sent_at, kind, body_enc,
+                writer_revision)
+            SELECT gen_random_uuid(), chat, 'signal', i % 2 = 0,
+                   CASE WHEN i % 2 = 1 THEN identity END,
+                   CASE WHEN i % 2 = 1 THEN identity::text ELSE 'me' END,
+                   i, timestamptz '2025-01-01' + i * interval '1 hour', 'text', 'synthetic', 4
+              FROM many, generate_series(1, 273) i;
+            INSERT INTO ingest.reactions (message_id, author_key, emoji, reacted_at)
+            SELECT id, 'me', '+', sent_at FROM ingest.messages WHERE sent_ts_ms = 3;
+            INSERT INTO crm.contact_profiles (contact_id, tier)
+            SELECT contact, 1 + n % 3 FROM many;
+        """)
+    with psycopg.connect(world.admin, autocommit=True) as connection:
+        connection.execute("ANALYZE")
+    with psycopg.connect(world.relay, **LIMITS) as connection:
+        began = time.monotonic()
+        people = read(connection, NOW)
+        elapsed = time.monotonic() - began
+    print(f"follow-ups over 300,300 messages: {elapsed:.2f}s")
+    assert len(people.waiting) == 1100
+    assert elapsed < 5

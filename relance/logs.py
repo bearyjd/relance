@@ -60,6 +60,7 @@ EVENTS = frozenset(
         "extraction_output_at_limit",
         "extraction_segment_failed",
         "extraction_urgency_unread",
+        "follow_ups_failed",
         "gateway_stream_interrupted",
         "highlight_not_confirmed",
         "highlight_not_sent",

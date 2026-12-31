@@ -169,3 +169,15 @@ def test_only_a_role_granted_the_function_can_call_it(chat: Chat, ingest_role: s
         connection.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(ingest_role)))
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             connection.execute("SELECT ingest.auto_enable_chat('direct', 'x', 'y')")
+
+
+def test_a_name_that_is_not_valid_text_still_switches_the_chat_on(chat: Chat) -> None:
+    writer = str(uuid4())
+    switch(chat, True)
+    assert direct(chat, writer, sourceName="Robin \ud800") is not None
+    assert rows(chat, writer)[0]["title"] == "Robin ?"
+    chat.clock += 1000
+    info = {"groupId": "odd club", "groupName": "Club \udfff", "type": "DELIVER"}
+    message = {"timestamp": chat.clock, "message": "hi all", "groupInfo": info}
+    assert chat.ingest.ingest({"sourceUuid": writer, "dataMessage": message}) is not None
+    assert rows(chat, "odd club")[0]["title"] == "Club ?"
