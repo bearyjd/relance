@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg import sql
 
 from relance.web.contacts import Contacts, ContactUnavailable
 
@@ -39,7 +40,7 @@ def database(contact: UUID, scope: dict[str, Any]) -> MagicMock:
         "SELECT identity.contact_id, count(*)": [{"contact_id": contact, "open": 2}],
         "SELECT item.id, item.ref": [],
         "SELECT item.id AS item_id": [],
-        "max(sent_at) AS last": [
+        "max(least(sent_at, now())) AS last": [
             {
                 "conversation_id": scope["id"],
                 "author_identity_id": identity,
@@ -51,8 +52,9 @@ def database(contact: UUID, scope: dict[str, Any]) -> MagicMock:
         "count(*) AS exchanges": [{"from_me": False, "exchanges": 1}],
     }
 
-    def execute(query: str, _values: object = None) -> MagicMock:
-        (rows,) = [rows for part, rows in answers.items() if part in " ".join(query.split())]
+    def execute(query: str | sql.Composed, _values: object = None) -> MagicMock:
+        text = query if isinstance(query, str) else query.as_string()
+        (rows,) = [rows for part, rows in answers.items() if part in " ".join(text.split())]
         rows = [dict(row) for row in rows]
         return result(row=rows[0] if rows else None, rows=rows)
 

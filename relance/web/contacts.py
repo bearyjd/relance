@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import DictRow
 
 from relance.crm.items import source_revisions
@@ -190,15 +191,17 @@ class Contacts:
         items = {
             row["contact_id"]: row["open"]
             for row in connection.execute(
-                f"""
+                sql.SQL(
+                    """
                 SELECT identity.contact_id, count(*) AS open
                   FROM crm.items item
                   JOIN ingest.identities identity ON identity.id = item.identity_id
                   JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
                  WHERE conversation.enabled AND item.status IN ('open', 'snoozed')
-                   AND {ITEM_VISIBLE}
+                   AND {}
                  GROUP BY identity.contact_id
-                """  # noqa: S608 - a fixed condition
+                    """
+                ).format(sql.SQL(ITEM_VISIBLE))
             ).fetchall()
         }
         now = self._clock()
@@ -298,7 +301,8 @@ class Contacts:
             },
         ).fetchall()
         items = connection.execute(
-            f"""
+            sql.SQL(
+                """
             SELECT item.id, item.ref, item.kind, item.channel, item.summary, item.status,
                    item.updated_at, item.maybe_done, conversation.title,
                    conversation.id AS conversation_id
@@ -306,10 +310,11 @@ class Contacts:
               JOIN ingest.identities identity ON identity.id = item.identity_id
               JOIN ingest.conversations conversation ON conversation.id = item.conversation_id
              WHERE identity.contact_id = %s AND conversation.id = ANY(%s)
-               AND conversation.enabled AND {ITEM_VISIBLE}
+               AND conversation.enabled AND {}
              ORDER BY item.status IN ('open', 'snoozed') DESC, item.updated_at DESC, item.ref
              LIMIT 50
-            """,  # noqa: S608 - a fixed condition
+                """
+            ).format(sql.SQL(ITEM_VISIBLE)),
             (contact, ids),
         ).fetchall()
         revisions = source_revisions(connection, [row["id"] for row in items])
