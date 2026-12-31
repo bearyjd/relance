@@ -9,7 +9,7 @@ from relance.crm.people import UNANSWERED_AFTER, Person, day
 
 # A reply owed longer than this, or a date gone by, is overdue.
 LATE_REPLY = timedelta(days=7)
-# An older wait for someone with no tier and no circle is counted, not shown.
+# An older wait for someone with no tier, circle or VIP mark, never put off, is only counted.
 OLD_AFTER = timedelta(days=30)
 
 
@@ -91,9 +91,10 @@ def lanes(people: Iterable[Person], now: datetime, *, left_out: UUID | None = No
             if since is None or person.last_theirs is None or now - since < UNANSWERED_AFTER:
                 continue
             age = now - since
-            if age > OLD_AFTER and not person.profile.tier and not person.profile.circle:
+            known = person.profile.tier or person.profile.circle or person.vip or person.kept
+            if age > OLD_AFTER and not known:
                 older += 1
-            elif age > LATE_REPLY:
+            elif age > LATE_REPLY or person.kept:
                 status = f"waiting {_ago(age.days)}"
                 overdue.append(Card(person, True, status, -age.total_seconds()))
             else:

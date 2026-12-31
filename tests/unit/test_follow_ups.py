@@ -136,10 +136,10 @@ def test_a_backlog_is_counted_and_hides_no_new_wait() -> None:
     waiting = waiting_on_me([*old, fresh, kept], NOW)
     text = render(FollowUps(NOW, tuple(waiting), (), {fresh.id: 1, kept.id: 2}), ORIGIN, ROOM)
     assert "2. Old Key (Key), 90 days waiting" in text and "1. Fresh Fictive" in text
-    assert f"and 7 older: {ORIGIN}/contacts?show=waiting" in text and "Old 0" not in text
+    assert f"and 7 older: {ORIGIN}/contacts?show=waiting&sort=reply" in text and "Old 0" not in text
     assert "more" not in text
     alone = render(FollowUps(NOW, tuple(old), ()), ORIGIN, ROOM)
-    assert alone.endswith(f"and 7 older: {ORIGIN}/contacts?show=waiting")
+    assert alone.endswith(f"and 7 older: {ORIGIN}/contacts?show=waiting&sort=reply")
 
 
 def test_writing_again_does_not_restart_the_wait() -> None:

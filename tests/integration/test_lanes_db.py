@@ -7,6 +7,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import psycopg
+import pytest
 from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
@@ -58,11 +59,19 @@ class Site:
         return response.text
 
     def post(self, contact: UUID, action: str, **data: str) -> int:
+        """Press a button, with what the person's page holds now unless told otherwise."""
+        if action in ("talked", "later") and "seen" not in data:
+            data["seen"] = self.seen(contact)
         response = self.client.post(
             f"/contacts/{contact}/{action}",
             data={"csrf": self.sessions.csrf(self.token), **data},
         )
         return response.status_code
+
+    def seen(self, contact: UUID) -> str:
+        found = self.client.get(f"/contacts/{contact}")
+        match = re.search(r'name="seen" value="([^"]*)"', found.text)
+        return match[1] if match else ""
 
     def lane(self, heading: str) -> str:
         page = self.get()
@@ -138,17 +147,23 @@ def test_circle_and_help_are_kept_through_a_merge_and_its_undo(world: World) -> 
     assert world.rows(query, kept) == [(1, "personal", "intros", "hiring")]
 
 
-def history(world: World, who: str, name: str, start: float = QUIET) -> None:  # noqa: F811
-    for turn in range(12):
-        world.say(who, start + turn, mine=turn % 2 == 1, name=name)
+def history(
+    world: World,  # noqa: F811
+    who: str,
+    name: str,
+    *,
+    turns: int = 12,
+    mine: tuple[int, ...] = (1, 3, 5, 7, 9, 11),
+) -> None:
+    for turn in range(turns):
+        world.say(who, QUIET + turn, mine=turn in mine, name=name)
 
 
 def test_one_lapsed_person_a_week_stays_until_dismissed(world: World) -> None:  # noqa: F811
     dana, robin, sam = (world.person(n) for n in "abc")
     history(world, dana, "Dana Example")
     history(world, robin, "Robin Sample")
-    world.say(sam, QUIET, name="Sam Brief")  # Too little history.
-    world.say(sam, QUIET + 1, mine=True)
+    history(world, sam, "Sam Brief", turns=9, mine=(1, 3, 5, 8))  # Too little history.
     site = Site(world)
 
     def picked() -> str | None:
@@ -191,7 +206,7 @@ def test_reconnect_is_in_mondays_digest_and_skip_dismisses_it(world: World) -> N
     history(world, robin, "Robin Sample")
     world.rows("DELETE FROM crm.reconnects RETURNING week")
     number = world.number("Robin")
-    assert world.run(Verb.SKIP, number) == "Left out this week: Robin Sample."
+    assert world.run(Verb.SKIP, number) == "Left out of reconnect: Robin Sample."
 
 
 def test_the_signal_link_needs_their_number(world: World) -> None:  # noqa: F811
@@ -209,6 +224,123 @@ def test_the_signal_link_needs_their_number(world: World) -> None:  # noqa: F811
         world.protector.key_version,
     )
     assert 'href="https://signal.me/#p/+12025550101"' in site.get(f"/contacts/{contact}")
+
+
+@pytest.mark.parametrize("button", ["talked", "later"])
+def test_a_button_on_a_stale_page_covers_only_what_it_showed(world: World, button: str) -> None:  # noqa: F811
+    dana = world.person("a")
+    world.say(dana, 200, name="Dana Example")
+    contact = world.contact(dana)
+    site = Site(world)
+    stale = site.seen(contact)
+    world.say(dana, 300, name="Dana Example")  # Arrives while the page is open.
+    assert site.post(contact, button, seen=stale) == 303
+    # Talking answered the older message, so the wait starts again. Later answered nothing.
+    lane = site.lane("This week" if button == "talked" else "Overdue")
+    assert "Dana Example" in lane and "Your reply" in lane
+    assert "Dana Example" in world.run(Verb.PEOPLE)
+    assert "Waiting on your reply" in site.get(f"/contacts/{contact}")
+    for wrong in ("yesterday", "2026-03-01T00:00:00"):
+        assert site.post(contact, button, seen=wrong) == 422
+    assert site.post(contact, button) == 303
+    assert "No one" in world.run(Verb.PEOPLE)
+
+
+def test_a_button_on_a_page_that_showed_no_message_covers_none(world: World) -> None:  # noqa: F811
+    dana = world.person("a")
+    world.say(dana, 0, mine=True)
+    world.say(dana, 1, mine=True)
+    site = Site(world)
+    world.say(dana, 2, name="Dana Example")
+    contact = world.contact(dana)
+    assert site.post(contact, "talked", seen="") == 303
+    assert "waiting" in world.run(Verb.PEOPLE)
+
+
+def test_someone_put_off_or_vip_is_never_only_counted(world: World) -> None:  # noqa: F811
+    dana, robin, sam = (world.person(n) for n in "abc")
+    for who, name in ((dana, "Dana Example"), (robin, "Robin Sample"), (sam, "Sam Plain")):
+        world.say(who, -24 * 60, name=name)
+    world.rows(
+        "INSERT INTO crm.contact_prefs (contact_id, vip) VALUES (%s, true) RETURNING vip",
+        world.contact(robin),
+    )
+    site = Site(world)
+    assert "Robin Sample" in site.lane("Overdue") and "Dana Example" not in site.get()
+    listed = world.run(Verb.PEOPLE)
+    assert "Robin Sample" in listed and "Dana" not in listed and "and 2 older" in listed
+
+    assert site.post(world.contact(dana), "later") == 303
+    assert "Dana Example" in site.lane("Later")
+    site.now = NOW + timedelta(days=8)
+    assert "Dana Example" in site.lane("Overdue")
+    with psycopg.connect(world.relay) as connection:
+        found = render(read(connection, site.now), ORIGIN, 1700)
+    assert "Dana Example" in found and "Sam Plain" not in found
+
+
+def test_the_pick_never_hides_or_answers_someone_waiting(world: World) -> None:  # noqa: F811
+    dana = world.person("a")
+    history(world, dana, "Dana Example", mine=(0, 2, 4, 6))  # Their last word is unanswered.
+    site = Site(world)
+    assert "Reconnect this week" not in site.get()
+
+    robin = world.person("b")
+    history(world, robin, "Robin Sample")
+    assert "Robin Sample" in site.get().split("<h2>Overdue")[0]
+    number = world.number("Robin")
+    world.say(robin, 400, name="Robin Sample")  # They write after being picked.
+    assert "Robin Sample" in site.lane("This week")
+    reply = world.run(Verb.SKIP, number)
+    assert reply == (
+        "Left out of reconnect: Robin Sample. "
+        f"They have written; if no reply is needed, send skip {number} again."
+    )
+    assert "Robin Sample" in world.run(Verb.PEOPLE)
+    assert world.run(Verb.SKIP, number).startswith("No reply needed")
+
+
+def test_the_pick_needs_three_messages_of_the_owners(world: World) -> None:  # noqa: F811
+    dana = world.person("a")
+    history(world, dana, "Dana Example", mine=(10, 11))
+    site = Site(world)
+    assert "Reconnect this week" not in site.get()
+    world.say(dana, QUIET + 20, mine=True)
+    assert "Reconnect this week" in site.get()
+
+
+def test_later_on_the_reconnect_person_removes_the_card(world: World) -> None:  # noqa: F811
+    dana = world.person("a")
+    history(world, dana, "Dana Example")
+    site = Site(world)
+    assert "Reconnect this week" in site.get()
+    assert site.post(world.contact(dana), "later") == 303
+    assert "Reconnect this week" not in site.get()
+
+
+def test_the_overflow_link_lists_replies_owed_first(world: World) -> None:  # noqa: F811
+    site = Site(world)
+    for n in range(36):
+        who = world.person(f"due{n}")
+        world.say(who, -24 * 100, name=f"Aaron {n:02}")
+        world.say(who, -24 * 99, mine=True)
+        world.rows(
+            "INSERT INTO crm.contact_profiles (contact_id, tier) VALUES (%s, 1) RETURNING tier",
+            world.contact(who),
+        )
+    zoe = world.person("z")
+    world.say(zoe, 0, name="Zoe Example")
+    assert 'href="/contacts?sort=reply"' in site.get()
+    page = site.get("/contacts?sort=reply")
+    assert page.index("Zoe Example") < page.index("Aaron 00")
+
+
+def test_the_web_role_reads_one_number_through_a_function_only(world: World) -> None:  # noqa: F811
+    with (
+        psycopg.connect(world.web) as connection,
+        pytest.raises(psycopg.errors.InsufficientPrivilege),
+    ):
+        connection.execute("SELECT number_enc FROM ingest.signal_numbers")
 
 
 def test_home_is_read_well_within_the_statement_timeout(world: World) -> None:  # noqa: F811
@@ -232,7 +364,7 @@ def test_home_is_read_well_within_the_statement_timeout(world: World) -> None:  
                    CASE WHEN i % 2 = 1 THEN identity END,
                    CASE WHEN i % 2 = 1 THEN identity::text ELSE 'me' END,
                    i, timestamptz '2025-01-01' + i * interval '1 hour', 'text', 'synthetic', 4
-              FROM many, generate_series(1, 273) i;
+              FROM many, generate_series(1, 274) i;
             INSERT INTO crm.contact_profiles (contact_id, tier, circle)
             SELECT contact, 1 + n % 3, (ARRAY['', 'work', 'personal', 'network'])[1 + n % 4]
               FROM many WHERE n % 2 = 0;

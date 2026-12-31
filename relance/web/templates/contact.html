@@ -18,10 +18,12 @@
   {% if page.signal %}<a class="button" href="{{ page.signal }}" rel="noreferrer">Open in Signal</a>{% endif %}
   <form action="/contacts/{{ contact_id }}/talked" method="post">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="seen" value="{{ page.seen.isoformat() if page.seen else '' }}">
     <button>We talked</button>
   </form>
   <form action="/contacts/{{ contact_id }}/later" method="post">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="seen" value="{{ page.seen.isoformat() if page.seen else '' }}">
     <button class="quiet">Later (1 week)</button>
   </form>
 </div>

@@ -325,6 +325,15 @@ class CommandRunner:
     def _skip(self, connection: Connection, command: Command) -> Message:
         if command.written is None:
             raise ValueError("A typed command needs the time it was written")
+        today = self._clock().astimezone(ZONE).date()
+        picked = connection.execute(
+            "SELECT * FROM crm.relay_dismiss_reconnect(%s, %s)", (week_of(today), command.ref)
+        ).fetchone()
+        if picked is not None:
+            text = f"Left out of reconnect: {clean(picked['name'], MAX_NAME)}."
+            if picked["waiting"]:
+                text += f" They have written; if no reply is needed, send skip {command.ref} again."
+            return Message("ack", text)
         row = connection.execute(
             "SELECT * FROM crm.relay_skip(%s, %s)", (command.ref, command.written)
         ).fetchone()
@@ -347,12 +356,6 @@ class CommandRunner:
         today = self._clock().astimezone(ZONE).date()
         person = None if listed is None else follow_ups.person_from(listed, today)
         if person is None or person.due is None or person.due > today:
-            dismissed = connection.execute(
-                "SELECT crm.relay_dismiss_reconnect(%s, %s) AS done",
-                (week_of(today), command.ref),
-            ).fetchone()
-            if dismissed is not None and dismissed["done"]:
-                return Message("ack", f"Left out this week: {name}.")
             raise Refused(f"{name} is not waiting on a reply or due.")
         until = today + timedelta(days=person.profile.every or LATER_DAYS)
         saved = connection.execute(

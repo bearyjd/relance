@@ -44,7 +44,7 @@
       <details class="more">
         <summary>Show {{ cards[shown:shown + most] | length }} more</summary>
         <ul class="cards">{% for entry in cards[shown:shown + most] %}{{ card(entry) }}{% endfor %}</ul>
-        {% if cards | length > shown + most %}<p><a href="/contacts?sort=due">All {{ cards | length }} are under People</a></p>{% endif %}
+        {% if cards | length > shown + most %}<p><a href="/contacts?sort=reply">All {{ cards | length }} are under People</a></p>{% endif %}
       </details>
     {% endif %}
   {% else %}
@@ -52,6 +52,6 @@
   {% endif %}
 </section>
 {% endfor %}
-{% if older %}<p><a href="/contacts?show=waiting">{{ older }} older {{ 'message' if older == 1 else 'messages' }} never answered</a></p>{% endif %}
+{% if older %}<p><a href="/contacts?show=waiting&amp;sort=reply">{{ older }} older {{ 'message' if older == 1 else 'messages' }} never answered</a></p>{% endif %}
 <p class="empty">To be reminded about someone, give them a value on their page. Find them under <a href="/contacts">People</a>.</p>
 {% endblock %}

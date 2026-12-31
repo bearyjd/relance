@@ -7,7 +7,7 @@ person's page on the owner's own web UI.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -51,7 +51,9 @@ def _since(person: Person, now: datetime) -> datetime:
 
 def _split(waiting: tuple[Person, ...], now: datetime) -> tuple[list[Person], int]:
     """Those who get a line, and how many are too old for one."""
-    listed = [p for p in waiting if p.profile.tier or now - _since(p, now) <= OLD_AFTER]
+    listed = [
+        p for p in waiting if p.profile.tier or p.vip or p.kept or now - _since(p, now) <= OLD_AFTER
+    ]
     return listed, len(waiting) - len(listed)
 
 
@@ -72,14 +74,13 @@ def person_from(row: Mapping[str, Any], today: date) -> Person:
 
 
 def put_off_replies(
-    connection: psycopg.Connection[Any], today: date
-) -> dict[UUID, tuple[datetime, date]]:
-    """For each person whose reply is put off: up to which message, and until when."""
+    connection: psycopg.Connection[Any],
+) -> dict[UUID, tuple[datetime, date | None]]:
+    """Up to which message each person's reply was put off, and until when if it still is."""
     with connection.cursor(row_factory=dict_row) as cursor:
         return {
             row["contact_id"]: (row["upto"], row["until"])
             for row in cursor.execute("SELECT * FROM crm.follow_snoozed()")
-            if row["until"] > today
         }
 
 
@@ -93,8 +94,16 @@ def read(
         for row in cursor.execute("SELECT * FROM crm.follow_people()"):
             if row["reachable"] and not row["ignored"]:
                 people.append(person_from(row, today))
-        later = put_off_replies(connection, today)
-        unanswered = [p for p in people if not (p.id in later and _covers(later[p.id][0], p))]
+        later = put_off_replies(connection)
+        vips = {row["vip"] for row in cursor.execute("SELECT crm.follow_vips() AS vip")}
+        unanswered = []
+        for person in people:
+            upto, until = later.get(person.id, (None, None))
+            if upto is not None and until is not None and until > today:
+                if _covers(upto, person):
+                    continue
+            kept = upto is not None and person.since is not None and person.since <= upto
+            unanswered.append(replace(person, vip=person.id in vips, kept=kept))
         waiting = tuple(waiting_on_me(unanswered, now))
         # Someone whose message is unanswered is not also asked to be written to.
         due = tuple(reach_out((person for person in people if not person.waiting), today))
@@ -148,7 +157,7 @@ def _lines(people: FollowUps, origin: str | None, cap: int) -> str:
             waiting,
             older,
             _waiting,
-            "?show=waiting",
+            "?show=waiting&sort=reply",
         ),
         (
             "Reach out (skip N: later; key N, important N, casual N set the tier)",

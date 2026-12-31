@@ -16,6 +16,7 @@ SORTS = {
     "tier": "Tier",
     "recent": "Latest contact",
     "quiet": "Longest without contact",
+    "reply": "Reply owed first",
     "due": "Due date",
     "items": "Open items",
 }
@@ -162,6 +163,8 @@ class Person:
     # A reply to what they sent is put off until this day.
     snoozed: date | None = None
     ignored: bool = False
+    # What waits was once put off with "later", so it is never merely counted as old.
+    kept: bool = False
 
     @property
     def last(self) -> datetime | None:
@@ -202,6 +205,18 @@ def waiting_on_me(people: Iterable[Person], now: datetime) -> list[Person]:
     return [row[-1] for row in sorted(found, key=lambda row: row[:-1])]
 
 
+def _reply_first(person: Person) -> tuple[bool, int, float, bool, date]:
+    owed = person.waiting and person.snoozed is None
+    since = person.since or person.last_theirs
+    return (
+        not owed,
+        (person.profile.tier or 4) if owed else 0,
+        since.timestamp() if owed and since else 0.0,
+        person.due is None,
+        person.due or date.max,
+    )
+
+
 def arrange(
     people: Iterable[Person], today: date, *, term: str, show: str, tier: str, sort: str
 ) -> list[Person]:
@@ -228,6 +243,9 @@ def arrange(
         found.sort(key=lambda p: (p.last is None, -p.last.timestamp() if p.last else 0))
     elif sort == "quiet":
         found.sort(key=lambda p: (p.last is None, p.last.timestamp() if p.last else 0))
+    elif sort == "reply":
+        # Those owed a reply, by tier and longest wait; then everyone else by due date.
+        found.sort(key=_reply_first)
     elif sort == "due":
         found.sort(key=lambda person: (person.due is None, person.due or today))
     elif sort == "items":

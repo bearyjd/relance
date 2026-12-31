@@ -68,6 +68,8 @@ class ContactPage:
     messages: list[DictRow] = field(default_factory=list, repr=False)
     # Who they are to the lists: waiting, due, when last talked with.
     person: Person | None = None
+    # Their latest message as the page was drawn: "we talked" and "later" answer no further.
+    seen: datetime | None = None
     # A link that opens their Signal chat and sends nothing.
     signal: str = field(default="", repr=False)
 
@@ -109,7 +111,7 @@ def _talked(connection: Connection) -> dict[UUID, datetime]:
     }
 
 
-def _snoozed(connection: Connection) -> dict[UUID, tuple[datetime, date]]:
+def _snoozed(connection: Connection) -> dict[UUID, tuple[datetime, date | None]]:
     return {
         row["contact_id"]: (row["upto"], row["until"])
         for row in connection.execute("SELECT * FROM crm.follow_snoozed()").fetchall()
@@ -124,16 +126,19 @@ def _person(
     seen: "_Traffic",
     follow: _Follow,
     talked: datetime | None,
-    snoozed: tuple[datetime, date] | None,
+    snoozed: tuple[datetime, date | None] | None,
     open_items: int,
     today: date,
 ) -> Person:
     # A talk counts as the owner's latest word for when they are next due.
     due = due_on(profile, seen.theirs, latest(seen.mine, talked), today, follow.later_on)
-    until = None
-    if snoozed is not None and snoozed[1] > today:
-        if follow.last_theirs is not None and follow.last_theirs <= snoozed[0]:
-            until = snoozed[1]
+    until, kept = None, False
+    if snoozed is not None:
+        upto, day_back = snoozed
+        kept = follow.since is not None and follow.since <= upto
+        if day_back is not None and day_back > today:
+            if follow.last_theirs is not None and follow.last_theirs <= upto:
+                until = day_back
     return Person(
         contact,
         name,
@@ -148,6 +153,7 @@ def _person(
         talked,
         until,
         follow.ignored,
+        kept,
     )
 
 
@@ -421,13 +427,15 @@ class Contacts:
         seen = _traffic(connection, {contact: chats}, {contact: owned}, now)[contact]
         started = self._started(connection, list(chats), owned, now)
         talked = _talked(connection)
+        # Read before the messages, so one that arrives meanwhile is never counted as seen.
+        follow = _follow(connection, contact).get(contact, _Follow())
         current = _person(
             contact,
             person["display_name"],
             person["vip"],
             profile,
             seen,
-            _follow(connection, contact).get(contact, _Follow()),
+            follow,
             latest(*(talked.get(each) for each in (contact, *family))),
             _snoozed(connection).get(contact),
             sum(item["status"] in ("open", "snoozed") for item in items),
@@ -454,6 +462,7 @@ class Contacts:
                 facts,
                 self._latest(connection, direct),
                 current,
+                follow.last_theirs,
                 self._signal_link(connection, contact, direct),
             )
         )
@@ -466,11 +475,7 @@ class Contacts:
         if self._store is None or not any(row["channel"] == "signal" for row in direct):
             return ""
         found = connection.execute(
-            "SELECT number.identity_id, number.number_enc, number.key_version "
-            "FROM ingest.signal_numbers number "
-            "JOIN ingest.identities identity ON identity.id = number.identity_id "
-            "WHERE identity.contact_id = %s ORDER BY number.identity_id LIMIT 1",
-            (contact,),
+            "SELECT * FROM ingest.web_signal_number(%s)", (contact,)
         ).fetchone()
         if found is None:
             return ""
@@ -501,12 +506,18 @@ class Contacts:
     def set_circle(self, connection: Connection, contact: UUID, circle: str) -> None:
         self._done(connection, "SELECT crm.web_set_circle(%s, %s) AS done", (contact, circle))
 
-    def talked(self, connection: Connection, contact: UUID) -> None:
-        self._done(connection, "SELECT crm.web_talked(%s, %s) AS done", (contact, self._clock()))
-
-    def later(self, connection: Connection, contact: UUID) -> None:
+    def talked(self, connection: Connection, contact: UUID, seen: datetime | None) -> None:
         self._done(
-            connection, "SELECT crm.web_later(%s, %s) AS done", (contact, self.today() + LATER)
+            connection,
+            "SELECT crm.web_talked(%s, %s, %s) AS done",
+            (contact, self._clock(), seen),
+        )
+
+    def later(self, connection: Connection, contact: UUID, seen: datetime | None) -> None:
+        self._done(
+            connection,
+            "SELECT crm.web_later(%s, %s, %s) AS done",
+            (contact, self.today() + LATER, seen),
         )
 
     @staticmethod

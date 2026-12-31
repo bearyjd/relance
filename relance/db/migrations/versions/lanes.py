@@ -22,8 +22,10 @@ OWN = "crm.own_profile(uuid)"
 LISTED = "crm.web_listed(uuid)"
 CIRCLE = "crm.web_set_circle(uuid, text)"
 HELP = "crm.web_save_help(uuid, text, text)"
-TALKED = "crm.web_talked(uuid, timestamptz)"
-LATER = "crm.web_later(uuid, date)"
+TALKED = "crm.web_talked(uuid, timestamptz, timestamptz)"
+LATER = "crm.web_later(uuid, date, timestamptz)"
+VIPS = "crm.follow_vips()"
+NUMBER = "ingest.web_signal_number(uuid)"
 SNOOZED = "crm.follow_snoozed()"
 RELAY_TALKED = "crm.relay_talked(bigint, timestamptz)"
 RECONNECT = "crm.reconnect(date, timestamptz)"
@@ -72,7 +74,8 @@ def upgrade() -> None:
             filled,
             filled + " || profile.circle || profile.they_help || profile.i_help",
         )
-    # A talk outside any chat counts as the owner's latest word to them.
+    # A talk outside any chat counts as the owner's latest word to them, unless something they
+    # sent is still unanswered: the talk covers only what the owner had seen.
     _revise(
         PEOPLE,
         "max(stored.later_on) AS later_on",
@@ -81,7 +84,8 @@ def upgrade() -> None:
     _revise(
         PEOPLE,
         "traffic.theirs, traffic.theirs_sent, traffic.mine,",
-        "traffic.theirs, traffic.theirs_sent, greatest(traffic.mine, kept.talked_at),",
+        "traffic.theirs, traffic.theirs_sent, CASE WHEN unanswered.since IS NULL "
+        "THEN greatest(traffic.mine, kept.talked_at) ELSE traffic.mine END,",
     )
     # Writing part of a profile must not lose the rest of one shown from a merged record.
     op.execute("""
@@ -152,25 +156,26 @@ def upgrade() -> None:
         END;
         $$
     """)
-    # `skipped_upto` also answers what they sent, so the wait ends. A talk starts a new cadence,
-    # so an earlier put-off no longer stands.
+    # `seen` is their latest message the owner had in front of them. `skipped_upto` answers up to
+    # it and no further, so a newer one still waits. A talk starts a new cadence, so an earlier
+    # put-off no longer stands.
     op.execute("""
-        CREATE FUNCTION crm.web_talked(contact_key uuid, at timestamptz) RETURNS boolean
-        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        CREATE FUNCTION crm.web_talked(contact_key uuid, at timestamptz, seen timestamptz)
+        RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = pg_catalog, pg_temp AS $$
         DECLARE
-            talked timestamptz := least(at, now());
-            theirs timestamptz;
+            upto timestamptz;
         BEGIN
             IF NOT crm.web_listed(contact_key) THEN
                 RETURN false;
             END IF;
-            SELECT listed.theirs_sent INTO theirs FROM crm.follow_people() listed
-             WHERE listed.contact_id = contact_key;
+            IF seen IS NOT NULL THEN
+                SELECT least(seen, listed.theirs_sent) INTO upto FROM crm.follow_people() listed
+                 WHERE listed.contact_id = contact_key;
+            END IF;
             PERFORM crm.end_put_off(contact_key);
             INSERT INTO crm.follow_ups AS kept (contact_id, talked_at, skipped_upto)
-            VALUES (contact_key, talked,
-                    CASE WHEN theirs <= at + interval '2 minutes'
-                         THEN greatest(theirs, talked) ELSE talked END)
+            VALUES (contact_key, least(at, now()), upto)
             ON CONFLICT (contact_id) DO UPDATE SET
                 talked_at = greatest(kept.talked_at, EXCLUDED.talked_at),
                 skipped_upto = greatest(kept.skipped_upto, EXCLUDED.skipped_upto);
@@ -178,30 +183,58 @@ def upgrade() -> None:
         END;
         $$
     """)
-    # Not now: nothing is due before `until`, and what they had sent is not listed as waiting.
-    # A newer message from them is.
+    # Not now: nothing is due before `until`, and what the owner had seen is not listed as
+    # waiting until then. A newer message is. It also takes them off this week's reconnect.
     op.execute("""
-        CREATE FUNCTION crm.web_later(contact_key uuid, until date) RETURNS boolean
-        LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+        CREATE FUNCTION crm.web_later(contact_key uuid, until date, seen timestamptz)
+        RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = pg_catalog, pg_temp AS $$
         DECLARE
-            theirs timestamptz;
+            upto timestamptz;
         BEGIN
             IF NOT crm.web_listed(contact_key) THEN
                 RETURN false;
             END IF;
-            SELECT listed.theirs_sent INTO theirs FROM crm.follow_people() listed
-             WHERE listed.contact_id = contact_key;
+            IF seen IS NOT NULL THEN
+                SELECT least(seen, listed.theirs_sent) INTO upto FROM crm.follow_people() listed
+                 WHERE listed.contact_id = contact_key;
+            END IF;
             PERFORM crm.end_put_off(contact_key);
             INSERT INTO crm.follow_ups (contact_id, later_on, snoozed_upto)
-            VALUES (contact_key, until, theirs)
+            VALUES (contact_key, until, upto)
             ON CONFLICT (contact_id) DO UPDATE SET
                 later_on = EXCLUDED.later_on, snoozed_upto = EXCLUDED.snoozed_upto;
+            UPDATE crm.reconnects SET dismissed = true WHERE contact_id = contact_key;
             RETURN true;
         END;
         $$
     """)
-    # Up to which message each person's reply is put off, and until when. A record merged away
-    # counts for the one that remains, as its put-off does.
+    op.execute("""
+        CREATE FUNCTION crm.follow_vips() RETURNS SETOF uuid
+        LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+            SELECT pref.contact_id FROM crm.contact_prefs pref WHERE pref.vip
+        $$
+    """)
+    # The web role reads no number but through this: one person's, still encrypted, and only if
+    # they have an enabled direct Signal chat.
+    op.execute("""
+        CREATE FUNCTION ingest.web_signal_number(contact_key uuid)
+        RETURNS TABLE (identity_id uuid, number_enc bytea, key_version integer)
+        LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+            SELECT number.identity_id, number.number_enc, number.key_version
+              FROM ingest.signal_numbers number
+              JOIN ingest.identities identity ON identity.id = number.identity_id
+             WHERE identity.contact_id = contact_key
+               AND EXISTS (SELECT 1 FROM ingest.web_person_chats(contact_key) found
+                             JOIN ingest.conversations chat ON chat.id = found.conversation_id
+                            WHERE chat.channel = 'signal' AND chat.type = 'direct'
+                              AND chat.enabled)
+             ORDER BY number.identity_id LIMIT 1
+        $$
+    """)
+    # Up to which message each person's reply was put off, and until when if it still is. Someone
+    # whose wait began before that message is not merely counted as old when they return. A record
+    # merged away counts for the one that remains, as its put-off does.
     op.execute("""
         CREATE FUNCTION crm.follow_snoozed()
         RETURNS TABLE (contact_id uuid, upto timestamptz, until date)
@@ -209,7 +242,7 @@ def upgrade() -> None:
             WITH RECURSIVE up(id, upto, until, depth) AS (
                 SELECT kept.contact_id, kept.snoozed_upto, kept.later_on, 0
                   FROM crm.follow_ups kept
-                 WHERE kept.snoozed_upto IS NOT NULL AND kept.later_on IS NOT NULL
+                 WHERE kept.snoozed_upto IS NOT NULL
                 UNION
                 SELECT log.target_contact_id, up.upto, up.until, up.depth + 1
                   FROM up JOIN ingest.merge_log log ON log.source_contact_id = up.id
@@ -235,14 +268,18 @@ def upgrade() -> None:
             IF NOT FOUND OR NOT listing.reachable THEN
                 RETURN;
             END IF;
-            IF crm.web_talked(key, written) THEN
+            IF crm.web_talked(key, written,
+                              CASE WHEN listing.theirs_sent <= written + interval '2 minutes'
+                                   THEN listing.theirs_sent
+                                   WHEN listing.theirs_sent IS NOT NULL THEN written END) THEN
                 RETURN QUERY SELECT listing.name, key;
             END IF;
         END;
         $$
     """)
     # One lapsed person a week: someone without a tier, a number of days or a date, whom the
-    # other lists never show, with at least ten direct messages both ways and none for 90 days.
+    # other lists never show, with at least ten direct messages, three or more of them the
+    # owner's, none for 90 days and nothing of theirs unanswered.
     # The pick is kept, so it is the same all week, and is not repeated for half a year.
     op.execute("""
         CREATE FUNCTION crm.reconnect(week_of date, at timestamptz) RETURNS uuid
@@ -255,7 +292,8 @@ def upgrade() -> None:
               FROM crm.reconnects pick WHERE pick.week = week_of;
             IF NOT FOUND THEN
                 WITH history AS MATERIALIZED (
-                    SELECT chats.contact_id, count(*) AS messages
+                    SELECT chats.contact_id, count(*) AS messages,
+                           count(*) FILTER (WHERE message.from_me) AS mine
                       FROM ingest.web_person_chats(NULL) chats
                       JOIN ingest.conversations chat
                         ON chat.id = chats.conversation_id AND chat.type = 'direct' AND chat.enabled
@@ -269,6 +307,7 @@ def upgrade() -> None:
                   FROM crm.follow_people() listed
                   JOIN history ON history.contact_id = listed.contact_id
                  WHERE listed.reachable AND NOT listed.ignored AND history.messages >= 10
+                   AND history.mine >= 3 AND listed.waiting_since IS NULL
                    AND listed.tier IS NULL AND listed.cadence_days IS NULL
                    AND listed.next_on IS NULL
                    AND listed.last_theirs IS NOT NULL AND listed.last_mine IS NOT NULL
@@ -296,6 +335,7 @@ def upgrade() -> None:
             IF hidden OR NOT EXISTS (
                 SELECT 1 FROM crm.follow_people() listed
                  WHERE listed.contact_id = chosen AND listed.reachable AND NOT listed.ignored
+                   AND listed.waiting_since IS NULL
                    AND greatest(listed.last_theirs, listed.last_mine) < at - interval '2160 hours'
             ) THEN
                 RETURN NULL;
@@ -315,16 +355,27 @@ def upgrade() -> None:
             SELECT EXISTS (SELECT 1 FROM done)
         $$
     """)
+    # `skip N` for someone picked this week or last only leaves them out. It never answers a
+    # message: a pick had none unanswered, so one that waits now came after the owner saw them.
     op.execute("""
-        CREATE FUNCTION crm.relay_dismiss_reconnect(week_of date, person bigint) RETURNS boolean
+        CREATE FUNCTION crm.relay_dismiss_reconnect(week_of date, person bigint)
+        RETURNS TABLE (name text, waiting boolean)
         LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-            SELECT crm.web_dismiss_reconnect(week_of, kept.contact_id)
-              FROM crm.follow_ups kept WHERE kept.ref = person
+            WITH done AS (
+                UPDATE crm.reconnects pick SET dismissed = true
+                  FROM crm.follow_ups kept
+                 WHERE kept.ref = person AND pick.contact_id = kept.contact_id
+                   AND pick.week >= week_of - 7 AND pick.week <= week_of AND NOT pick.dismissed
+                RETURNING pick.contact_id
+            )
+            SELECT listed.name, listed.waiting_since IS NOT NULL
+              FROM crm.follow_people() listed
+             WHERE listed.contact_id IN (SELECT contact_id FROM done)
         $$
     """)
     for signature in (
         OWN, LISTED, CIRCLE, HELP, TALKED, LATER, SNOOZED, RELAY_TALKED, RECONNECT, DISMISS,
-        RELAY_DISMISS,
+        RELAY_DISMISS, VIPS, NUMBER,
     ):  # fmt: skip
         op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
     _before(

@@ -530,8 +530,9 @@ audit log may keep the IDs of purged conversations and contacts, and the test ch
 `/`, the page after signing in, is three lanes of cards: **Overdue**, **This week** and **Later**.
 A card shows initials, the name, one line from the profile, whether it is **Your reply** or **Reach
 out**, the circle and how late. A reply owed for more than 7 days, or a due date gone by, is
-overdue; a newer wait (after 20 hours) or a date within 7 days is this week. An untiered,
-unlabelled wait older than 30 days is only counted. In each lane the circles take turns, each in
+overdue; a newer wait (after 20 hours) or a date within 7 days is this week. A wait older than 30
+days is only counted if the person has no tier, circle or VIP mark and it was never put off with
+Later. "Show more" ends with a link to People sorted with replies owed first. In each lane the circles take turns, each in
 the order of tier and lateness, so that one cannot crowd out another. Four cards show, with 30 more
 behind "Show more". The old list of conversations is at `/conversations`.
 
@@ -567,18 +568,21 @@ page, searched by name, company or tag, filtered and sorted. `/contacts/reach-ou
 
 - **Open in Signal** is a `https://signal.me/#p/+number` link, shown only if Signal gave their
   number and they have an enabled direct chat. It opens the chat; nothing is sent.
-- **We talked**, or `talked N`, records a call or a meeting. It counts as the owner's latest word to
-  them: what they had sent no longer waits, the cadence starts again and a put-off ends. A message
-  sent after the command was written still waits.
-- **Later** puts them off for 7 days: nothing is due before then, and what they had sent sits in the
-  Later lane. A newer message brings them back.
+- **We talked**, or `talked N`, records a call or a meeting: the cadence starts again, a put-off
+  ends, and what the owner had seen no longer waits. That is their latest message on the page the
+  button was pressed on, or what was sent when the command was written. A newer one still waits.
+- **Later** puts them off for 7 days: nothing is due before then, and what the page showed sits in
+  the Later lane, then returns to Overdue. A newer message brings them back at once. It also removes
+  their reconnect card.
 
 ### Weekly reconnect
 
 One person a week, at the top of the home page and in Monday's digest and the `people` command:
-someone with no tier, number of days or date, at least 10 direct messages both ways, and none for 90
-days. The pick is stored in `crm.reconnects` by the week's Monday, so it is the same all week, and
-is not repeated for 26 weeks. "Not this week", or `skip N`, hides it without picking another.
+someone with no tier, number of days or date, at least 10 direct messages of which 3 or more are
+the owner's, none for 90 days and none of theirs unanswered. The pick is stored in `crm.reconnects` by the week's Monday, so it is the same all week, and
+is not repeated for 26 weeks. "Not this week", or `skip N`, hides it without picking another. `skip N` for this week's or last
+week's pick never marks a message answered; if they have written since, the reply asks for a
+second `skip N`.
 
 ### Follow-ups
 

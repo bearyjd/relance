@@ -866,17 +866,35 @@ def create_app(
             f"/contacts/{contact}",
         )
 
+    async def seen_form(request: Request) -> tuple[str, datetime | None]:
+        """The form token, and their latest message on the page the button was pressed on."""
+        token, values = await authorized_form(request, {"seen"})
+        if not values["seen"]:
+            return token, None
+        try:
+            seen = datetime.fromisoformat(values["seen"])
+            if seen.utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid page revision") from None
+        return token, seen
+
     @app.post("/contacts/{contact}/talked")
     async def contact_talked(request: Request, contact: UUID) -> Response:
-        token, _ = await authorized_form(request, set())
+        token, seen = await seen_form(request)
         return await change_person(
-            token, contact, lambda views, tx: views.talked(tx, contact), f"/contacts/{contact}"
+            token,
+            contact,
+            lambda views, tx: views.talked(tx, contact, seen),
+            f"/contacts/{contact}",
         )
 
     @app.post("/contacts/{contact}/later")
     async def contact_later(request: Request, contact: UUID) -> Response:
-        token, _ = await authorized_form(request, set())
-        return await change_person(token, contact, lambda views, tx: views.later(tx, contact), "/")
+        token, seen = await seen_form(request)
+        return await change_person(
+            token, contact, lambda views, tx: views.later(tx, contact, seen), "/"
+        )
 
     @app.post("/contacts/{contact}/dismiss-reconnect")
     async def dismiss_reconnect(request: Request, contact: UUID) -> Response:

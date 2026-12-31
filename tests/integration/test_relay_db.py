@@ -309,6 +309,7 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
             "core.relay_audit_command",
             "crm.follow_people",
             "crm.follow_snoozed",
+            "crm.follow_vips",
             "crm.reconnect",
             "crm.relay_dismiss_reconnect",
             "crm.relay_items",
