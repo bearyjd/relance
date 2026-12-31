@@ -26,6 +26,10 @@ TIER_FILTERS = {
 MAX_TAGS = 20
 MAX_TAG = 40
 MAX_CADENCE = 3650
+# Days between contacts when a tier is set and no number of days is.
+DEFAULT_CADENCE = {1: 30, 2: 90, 3: 180}
+# A message is left this long before it counts as waiting in the lists on the phone.
+UNANSWERED_AFTER = timedelta(hours=20)
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,11 @@ class Profile:
     @property
     def filled(self) -> bool:
         return self != Profile()
+
+    @property
+    def every(self) -> int | None:
+        """Days between contacts: the owner's number, else the one for the tier."""
+        return self.cadence_days or DEFAULT_CADENCE.get(self.tier or 0)
 
 
 FIELDS = frozenset({"tier", "company", "role", "met", "tags", "notes", "cadence_days", "next_on"})
@@ -92,7 +101,7 @@ def day(moment: datetime) -> date:
 def due_on(
     profile: Profile, last_theirs: datetime | None, last_mine: datetime | None, today: date
 ) -> date | None:
-    """The day to reach out: the next date, else the last contact plus the cadence.
+    """The day to reach out: the next date, else the last contact plus `Profile.every` days.
 
     A next date is spent once the owner has written on or after it. With a cadence and no contact
     on record, the person is due today.
@@ -100,10 +109,10 @@ def due_on(
     chosen = profile.next_on
     if chosen is not None and (last_mine is None or day(last_mine) < chosen):
         return chosen
-    if profile.cadence_days is None:
+    if profile.every is None:
         return None
     last = max((moment for moment in (last_theirs, last_mine) if moment), default=None)
-    return today if last is None else day(last) + timedelta(days=profile.cadence_days)
+    return today if last is None else day(last) + timedelta(days=profile.every)
 
 
 @dataclass(frozen=True)
@@ -116,6 +125,8 @@ class Person:
     last_mine: datetime | None = None
     open_items: int = 0
     due: date | None = None
+    # Their latest messages need no reply: the owner reacted to them, or said so.
+    settled: bool = False
 
     @property
     def last(self) -> datetime | None:
@@ -125,9 +136,11 @@ class Person:
 
     @property
     def waiting(self) -> bool:
-        """They wrote last in a direct chat."""
-        return self.last_theirs is not None and (
-            self.last_mine is None or self.last_theirs > self.last_mine
+        """They wrote last in a direct chat, and it still needs an answer."""
+        return (
+            not self.settled
+            and self.last_theirs is not None
+            and (self.last_mine is None or self.last_theirs > self.last_mine)
         )
 
 
@@ -140,6 +153,18 @@ def reach_out(people: Iterable[Person], today: date) -> list[Person]:
     return sorted(
         (person for person in people if person.due is not None and person.due <= today),
         key=lambda person: (person.profile.tier or 4, person.due or today, *_named(person)),
+    )
+
+
+def waiting_on_me(people: Iterable[Person], now: datetime) -> list[Person]:
+    """Those left unanswered for a while: highest tier first, then the longest waiting."""
+    return sorted(
+        (
+            person
+            for person in people
+            if person.waiting and now - (person.last_theirs or now) >= UNANSWERED_AFTER
+        ),
+        key=lambda p: (p.profile.tier or 4, p.last_theirs or now, *_named(p)),
     )
 
 

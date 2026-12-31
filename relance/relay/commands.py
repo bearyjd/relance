@@ -36,6 +36,12 @@ class Verb(StrEnum):
     FIND = "find"
     IGNORE = "ignore"
     DRAFT = "draft"
+    PEOPLE = "people"
+    SKIP = "skip"
+    # Each sets the tier of that name.
+    KEY = "key"
+    IMPORTANT = "important"
+    CASUAL = "casual"
 
 
 class Quoted(StrEnum):
@@ -47,8 +53,10 @@ class Quoted(StrEnum):
     UNKNOWN = "unknown"
 
 
-BARE = frozenset({Verb.OPEN, Verb.DIGEST})
+BARE = frozenset({Verb.OPEN, Verb.DIGEST, Verb.PEOPLE})
 NUMBERED = frozenset({Verb.DONE, Verb.WHY, Verb.APPROVE, Verb.REJECT, Verb.DRAFT})
+# A person's number never changes, so it is always typed, quoted reply or not.
+PERSONAL = frozenset({Verb.SKIP, Verb.KEY, Verb.IMPORTANT, Verb.CASUAL})
 TEXTUAL = frozenset({Verb.WHO, Verb.NOTE, Verb.FIND, Verb.IGNORE})
 
 # re.ASCII keeps case-insensitive matching from accepting look-alikes such as the Kelvin
@@ -131,6 +139,8 @@ def parse(text: str, *, now: datetime, zone: ZoneInfo, quoted: bool = False) -> 
 
     if verb in BARE:
         return None if rest else Command(verb)
+    if verb in PERSONAL:
+        return Command(verb, ref=int(rest)) if REF.fullmatch(rest) else None
     if verb in TEXTUAL:
         if not rest.strip() or (verb == Verb.NOTE and len(rest) > MAX_NOTE):
             return None

@@ -43,6 +43,11 @@ EXAMPLES = {
     "find tea shop": Command(Verb.FIND, text="tea shop"),
     "ignore Dana": Command(Verb.IGNORE, text="Dana"),
     "draft 12": Command(Verb.DRAFT, ref=12),
+    "people": Command(Verb.PEOPLE),
+    "skip 2": Command(Verb.SKIP, ref=2),
+    "key 2": Command(Verb.KEY, ref=2),
+    "important 2": Command(Verb.IMPORTANT, ref=2),
+    "casual 2": Command(Verb.CASUAL, ref=2),
 }
 
 

@@ -36,7 +36,7 @@
   <label>Tags, separated by commas <input name="tags" maxlength="900" value="{{ profile.tags | join(', ') }}"></label>
   <label>Notes <textarea name="notes" rows="4" maxlength="4000">
 {{ profile.notes }}</textarea></label>
-  <label>Reach out every N days <input type="number" name="cadence_days" min="1" max="3650" value="{{ profile.cadence_days or '' }}"></label>
+  <label>Reach out every N days (blank: 30 for Key, 90 for Important, 180 for Casual) <input type="number" name="cadence_days" min="1" max="3650" value="{{ profile.cadence_days or '' }}"></label>
   <label>Next date (optional) <input type="date" name="next_on" min="2000-01-01" max="2100-12-31" value="{{ profile.next_on.isoformat() if profile.next_on else '' }}"></label>
   <button>Save profile</button>
 </form>

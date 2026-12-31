@@ -506,6 +506,10 @@ class World:
                     "VALUES (%s, 1, %s, %s, %s, %s::text[], %s, 30, '2026-04-01')",
                     (contact, words, words, words, [words], words),
                 )
+                connection.execute(
+                    "INSERT INTO crm.follow_ups (contact_id, skipped_upto) VALUES (%s, now())",
+                    (contact,),
+                )
             connection.execute(
                 "INSERT INTO ingest.events (type, contact_id) VALUES ('x', %s)",
                 (self.dana_contact,),

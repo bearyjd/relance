@@ -444,6 +444,7 @@ def test_each_command_that_runs_is_recorded_by_verb_alone(world: World) -> None:
         Verb.WHY: Command(Verb.WHY, ref=done),
         Verb.WHO: Command(Verb.WHO, text=NAME),
         Verb.OPEN: Command(Verb.OPEN),
+        Verb.PEOPLE: Command(Verb.PEOPLE),
         Verb.DIGEST: Command(Verb.DIGEST),
         Verb.FIND: Command(Verb.FIND, text=BODY),
         Verb.NOTE: Command(Verb.NOTE, text=BODY),
@@ -453,7 +454,10 @@ def test_each_command_that_runs_is_recorded_by_verb_alone(world: World) -> None:
         Verb.APPROVE: Command(Verb.APPROVE, ref=approved, written=now),
         Verb.REJECT: Command(Verb.REJECT, ref=rejected, written=now),
     }
-    assert set(Verb) - set(commands) == {Verb.DRAFT}  # Off by default; see the next test.
+    # Drafts are off by default; see the next test. Commands about a listed person are in
+    # test_follow_ups_db.
+    person = {Verb.SKIP, Verb.KEY, Verb.IMPORTANT, Verb.CASUAL}
+    assert set(Verb) - set(commands) == {Verb.DRAFT} | person
     for verb, command in commands.items():
         replies: list[str] = []
 

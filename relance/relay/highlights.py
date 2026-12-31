@@ -1,7 +1,7 @@
 """Decide when each highlight is due and what it says.
 
-Everything here is pure: the caller supplies the time and the rows. Highlights carry names and
-summaries only, and the one link in them is to the owner's own web UI.
+Everything here is pure: the caller supplies the time and the rows. Highlights carry names,
+summaries and dates only, and the links in them are to the owner's own web UI.
 """
 
 import re
@@ -9,6 +9,7 @@ import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -16,8 +17,12 @@ from relance.channels import channel_tag
 
 from .store import Draft, Highlight, Item, Ref, Snapshot
 
+if TYPE_CHECKING:
+    from .follow_ups import FollowUps
+
 MAX_NAME = 40
 MAX_SUMMARY = 160
+ITEM_ROOM = 500  # Kept for items in a digest that also lists people.
 LINK = "[link]"
 MAX_SOURCE = 4000  # Characters of other people's text that are looked at.
 # A token holding any of these is replaced whole. Phones also link bare domains, so anything
@@ -181,7 +186,9 @@ class Composer:
     origin: str
     room: int  # Characters left for text once the relay has added its tag.
 
-    def compose(self, kind: Highlight, now: datetime, seen: Snapshot) -> Draft | None:
+    def compose(
+        self, kind: Highlight, now: datetime, seen: Snapshot, people: "FollowUps | None" = None
+    ) -> Draft | None:
         """Write one highlight, or None when there is nothing to say."""
         if kind == "candidates":
             return self._candidates(seen)
@@ -228,6 +235,17 @@ class Composer:
                 return Draft(f"{title}\n{self.origin}/knowledge")
             total = len(items)
             items = items[: self.rules.weekly_items]
+        listed = ""
+        if people is not None:
+            from .follow_ups import render
+
+            spare = self.room - len(title) - 1 - (ITEM_ROOM if items else 0)
+            listed = render(people, self.origin, spare)
+        if listed:
+            title += "\n" + listed
+            if not items:
+                return Draft(title)
+            title += "\nOpen items:"
         if not items:
             return None
         text, shown = _fit(

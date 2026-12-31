@@ -196,7 +196,8 @@ class RelayStore:
         since: datetime,
         day_start: datetime,
         cap: int,
-        compose: Callable[[Snapshot], Draft | None],
+        compose: Callable[..., Draft | None],
+        follow: Callable[[psycopg.Connection], object] | None = None,
     ) -> tuple[int, Draft] | None:
         """Commit the intent to send one highlight, or return None if there is none to send.
 
@@ -230,7 +231,13 @@ class RelayStore:
                 for row in cursor.execute("SELECT * FROM relay.pending_candidates(%s)", (now,)):
                     versions[Ref("candidate", row["ref"])] = row.pop("version")
                     candidates.append(Candidate(**row))
-            draft = compose(Snapshot(tuple(items), tuple(candidates), told))
+            snapshot = Snapshot(tuple(items), tuple(candidates), told)
+            # Names and dates of people go beside the snapshot, in the same transaction.
+            draft = (
+                compose(snapshot)
+                if follow is None
+                else compose(snapshot, people=follow(connection))
+            )
             keys = (() if slot is None else (slot,)) + (() if draft is None else draft.keys)
             outbound = None
             if draft is not None:

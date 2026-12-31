@@ -543,7 +543,8 @@ page, searched by name, company or tag, filtered and sorted. `/contacts/reach-ou
   provided the person is known from somewhere. Someone who has never written anything Relance
   stored is not listed.
 - **Due.** The next date; else the latest message either way plus N days, or today if there is
-  none. A next date is spent once the owner has written on or after it. Days are those of
+  none. N is the profile's number, else 30 days for Key, 90 for Important and 180 for Casual, on
+  the pages and in the lists alike. A next date is spent once the owner has written on or after it. Days are those of
   `RELANCE_TIMEZONE`.
 - **Merges.** A profile stays with its contact record and is never copied or moved. A merged
   contact shows its own profile, or, if it has none, that of the latest contact merged into it,
@@ -552,6 +553,27 @@ page, searched by name, company or tag, filtered and sorted. `/contacts/reach-ou
 - **Disabled conversations** contribute nothing. A person with a filled profile stays listed.
 - **Purge** of a contact deletes the profile when it is requested. Someone who goes with a purged
   conversation loses theirs with the contact record.
+
+### Follow-ups
+
+The daily digest and the `people` command list two things, five people each, then "and N more".
+
+- **Waiting on you:** the latest direct message is theirs, is at least 20 hours old, and you have
+  neither written nor reacted since (or to it). Highest tier first, then longest waiting.
+- **Reach out:** everyone due, as above, except those with an unanswered message. Highest tier
+  first, then longest overdue.
+
+Contacts you `ignore` are in neither. Each line has a number, the name, the tier and how long, and a
+link `/p/N` to the person if `RELANCE_WEB_ORIGIN` is not a loopback address. The number belongs to
+the person and never changes, so it does not matter which list you read it from.
+
+- `skip N`: their messages need no reply, up to what had been sent when you wrote the command. A
+  newer message puts them back.
+- `key N`, `important N`, `casual N`: set the tier, as saving the profile page would.
+
+`crm.follow_ups` holds the number and the skip. The relay reads the lists through
+`crm.follow_people()`, which returns names, tiers and dates and no message text. A purge deletes
+the row.
 
 ## LLM providers and redaction
 
@@ -620,6 +642,7 @@ Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 pass
 ```
 done N | snooze N WHEN | why N | who NAME | open | digest | approve N | reject N
 note TEXT | find QUERY | ignore CONTACT | draft N
+people | skip N | key N | important N | casual N
 WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 ```
 
@@ -635,12 +658,12 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
 - The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
-- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key; see [Drafts](#drafts). Unless the simulator extracts, it answers that drafts are unavailable.
-- Highlights carry names and summaries only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source, and no candidate whose source was edited after it was proposed.
+- `people`, `skip` and the tier commands are described under [follow-ups](#follow-ups).\n- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key; see [Drafts](#drafts). Unless the simulator extracts, it answers that drafts are unavailable.
+- Highlights carry names, summaries and, for [follow-ups](#follow-ups), dates only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source, and no candidate whose source was edited after it was proposed.
 
 | Highlight | When (owner's time zone) | Content |
 |---|---|---|
-| Digest | 07:30 daily | everything due today, then the 5 oldest open loops |
+| Digest | 07:30 daily | the [follow-up](#follow-ups) lists, then everything due today and the 5 oldest open loops |
 | Instant alert | 5 minutes after the first waiting ask | open asks under 48 h old from a VIP or with a due date, each once |
 | Stale nudge | 12:00 daily | open loops unchanged for 7 days, once per change |
 | Candidate batch | 17:00 daily | subjects of candidates not announced before, each once |

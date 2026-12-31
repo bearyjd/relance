@@ -206,6 +206,12 @@ class Contacts:
         }
         now = self._clock()
         traffic = _traffic(connection, direct, identities, now)
+        settled = {
+            row["contact_id"]
+            for row in connection.execute(
+                "SELECT contact_id FROM crm.follow_people() WHERE settled"
+            ).fetchall()
+        }
         people = []
         for row in connection.execute(
             "SELECT contact.id, contact.display_name, COALESCE(pref.vip, false) AS vip "
@@ -227,6 +233,7 @@ class Contacts:
                     seen.mine,
                     items.get(contact, 0),
                     due_on(profile, seen.theirs, seen.mine, day(now)),
+                    contact in settled,
                 )
             )
         return draw(people)
@@ -382,6 +389,15 @@ class Contacts:
                 found.append({**message, "channel": chat["channel"]})
         found.sort(key=lambda message: message["sent_at"])
         return found[-LATEST:]
+
+    def contact_for_number(self, connection: Connection, ref: int) -> UUID:
+        """Whose page the short link in a follow-up list opens."""
+        found = connection.execute(
+            "SELECT contact_id FROM crm.follow_ups WHERE ref = %s", (ref,)
+        ).fetchone()
+        if found is None:
+            raise ContactUnavailable
+        return UUID(str(found["contact_id"]))
 
     def save_profile(self, connection: Connection, contact: UUID, profile: Profile) -> None:
         saved = connection.execute(

@@ -151,6 +151,9 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION ingest.web_person_chats(uuid), "
     "crm.web_save_profile(uuid, integer, text, text, text, text[], text, integer, date) "
     "TO relance_web",
+    # Who needs no reply, and the number behind a person's short link.
+    "GRANT SELECT ON crm.follow_ups TO relance_web",
+    "GRANT EXECUTE ON FUNCTION crm.follow_people() TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.web_add_contact_note(uuid, uuid, text, text) "
     "TO relance_web",
     # Decisions and notes are written only by knowledge.decide_candidate. Remove any broader
@@ -241,6 +244,9 @@ GRANTS = (
     "knowledge.relay_count_notes(text), knowledge.relay_candidate_channel(bigint), "
     "knowledge.relay_decide_candidate(bigint, text, timestamptz, text) TO relance_relay",
     "GRANT EXECUTE ON FUNCTION core.relay_audit_command(text) TO relance_relay",
+    # The follow-up lists: names, tiers and dates. It can skip a reply and set a tier.
+    "GRANT EXECUTE ON FUNCTION crm.follow_people(), crm.relay_number_people(uuid[]), "
+    "crm.relay_skip(bigint, timestamptz), crm.relay_set_tier(bigint, integer) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",

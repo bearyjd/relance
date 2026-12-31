@@ -13,7 +13,9 @@ from psycopg.rows import DictRow, dict_row
 
 from relance.channels import channel_tag
 from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
+from relance.crm.people import DEFAULT_CADENCE, TIERS
 
+from . import follow_ups
 from .commands import Command, Quoted, Verb
 from .highlights import plain
 from .highlights import web_origin as web_origin
@@ -165,6 +167,12 @@ class CommandRunner:
                 return self._open(connection)
             case Verb.DIGEST:
                 return self._digest(connection)
+            case Verb.PEOPLE:
+                return self._people(connection)
+            case Verb.SKIP:
+                return self._skip(connection, command)
+            case Verb.KEY | Verb.IMPORTANT | Verb.CASUAL:
+                return self._tier(connection, command)
         if command.text is None:
             raise ValueError("The command needs text")
         match command.verb:
@@ -304,6 +312,40 @@ class CommandRunner:
             return label(row) + due
 
         return one_line(f"Digest, {len(rows)} open:", chosen, show)
+
+    def _people(self, connection: Connection) -> Message:
+        people = follow_ups.read(connection, self._clock())
+        text = follow_ups.render(people, self._origin, MAX_MESSAGE - len(TAG))
+        return Message("ack", text or "No one is waiting on you, and no one is due.")
+
+    def _skip(self, connection: Connection, command: Command) -> Message:
+        if command.written is None:
+            raise ValueError("A typed command needs the time it was written")
+        row = connection.execute(
+            "SELECT * FROM crm.relay_skip(%s, %s)", (command.ref, command.written)
+        ).fetchone()
+        if row is None or row["code"] == "unknown":
+            raise Refused(f"There is no person {command.ref} to skip. Send people for the list.")
+        name = clean(row["name"], MAX_NAME)
+        if row["code"] == "not_waiting":
+            raise Refused(f"{name} is not waiting on a reply.")
+        if row["code"] == "newer":
+            raise Refused(f"{name} wrote after you sent that. Check it, then send skip again.")
+        return Message("ack", f"No reply needed for {name} until they write again.")
+
+    def _tier(self, connection: Connection, command: Command) -> Message:
+        tier = next(key for key, name in TIERS.items() if name.lower() == command.verb.value)
+        row = connection.execute(
+            "SELECT * FROM crm.relay_set_tier(%s, %s)", (command.ref, tier)
+        ).fetchone()
+        if row is None:
+            raise Refused(f"There is no person {command.ref}. Send people for the list.")
+        every = row["cadence_days"] or DEFAULT_CADENCE[tier]
+        return Message(
+            "ack",
+            f"{clean(row['name'], MAX_NAME)} is now {TIERS[tier]}. "
+            f"Reach out every {every} day{'' if every == 1 else 's'}.",
+        )
 
     def _find(self, connection: Connection, text: str) -> Message:
         term = " ".join(text.split())
