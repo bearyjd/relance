@@ -318,6 +318,8 @@ class IngestStore:
     ) -> None:
         """A chat the owner started has no name until the other person writes."""
         name = envelope.get("sourceName")
+        if isinstance(name, str):
+            name = name.encode("utf-8", "replace").decode("utf-8")
         if (
             address.conversation_type != "direct"
             or address.from_me
@@ -338,6 +340,9 @@ class IngestStore:
         connection: psycopg.Connection[DictRow], identity: UUID | None, name: object
     ) -> None:
         """Name someone the owner wrote to first, once they write."""
+        if isinstance(name, str):
+            # A lone surrogate cannot be sent to the database and would stop the whole stream.
+            name = name.encode("utf-8", "replace").decode("utf-8")
         if isinstance(name, str) and name.replace("\x00", ""):
             connection.execute(
                 "UPDATE ingest.contacts SET display_name = %s "
@@ -494,7 +499,17 @@ class IngestStore:
         )
         if address.from_me and address.conversation_type == "direct":
             # Someone the owner wrote to is a person even before they answer.
-            resolve_identity(connection, address.external_id, None, protector=self._protector)
+            recipient = resolve_identity(
+                connection, address.external_id, None, protector=self._protector
+            )
+            # The chat may already be named, by the owner's contacts at the time it was enabled.
+            connection.execute(
+                "UPDATE ingest.contacts contact SET display_name = chat.title "
+                "FROM ingest.identities identity, ingest.conversations chat "
+                "WHERE identity.id = %s AND contact.id = identity.contact_id AND chat.id = %s "
+                "AND contact.display_name = 'Signal contact' AND chat.title NOT IN ('', %s)",
+                (recipient, conversation, NEW_CHAT),
+            )
         elif not address.from_me:
             self._name_person(connection, identity, envelope.get("sourceName"))
         quote_author, quote_time = self._quote(connection, conversation, payload.get("quote"))

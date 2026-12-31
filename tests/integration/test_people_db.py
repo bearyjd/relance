@@ -334,3 +334,18 @@ def test_a_message_dated_far_ahead_does_not_break_the_list(world: World) -> None
     world.save(world.contact(far), Profile(cadence_days=30))
     world.rows("UPDATE ingest.messages SET sent_at = '9999-12-30T00:00:00Z' RETURNING id")
     assert world.people()[world.contact(far)].due is not None
+
+
+def test_an_unanswered_person_takes_the_name_of_their_chat(world: World) -> None:
+    named = str(uuid4())
+    world.ingest.enable(named, "direct", "Jane Example")
+    world.say(named, 0, "nice to meet you", mine=True)
+    assert world.people()[world.contact(named)].name == "Jane Example"
+
+
+def test_a_name_that_is_not_valid_text_does_not_stop_ingest(world: World) -> None:
+    odd = str(uuid4())
+    world.ingest.enable(odd, "direct", "Odd")
+    message = {"timestamp": START, "message": "hello"}
+    envelope = {"sourceUuid": odd, "sourceName": "Bad \ud800 name", "dataMessage": message}
+    assert world.ingest.ingest(envelope)

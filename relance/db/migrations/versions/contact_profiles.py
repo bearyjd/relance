@@ -119,8 +119,7 @@ def upgrade() -> None:
         WITH missing AS (
             SELECT chat.external_id, chat.title, gen_random_uuid() AS contact_id
               FROM ingest.conversations chat
-             WHERE chat.channel = 'signal' AND chat.type = 'direct' AND chat.enabled
-               AND NOT chat.purging
+             WHERE chat.channel = 'signal' AND chat.type = 'direct' AND NOT chat.purging
                AND NOT EXISTS (
                    SELECT 1 FROM ingest.identities identity
                     WHERE identity.channel = 'signal' AND identity.kind = 'aci'
