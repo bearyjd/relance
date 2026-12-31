@@ -14,11 +14,11 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 
 from relance.db import audit
-from relance.db.fields import FieldProtector
+from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.db.limits import LIMITS
 
 from .envelope import Address, ConversationType, Json, aci, message_address
-from .identity import resolve_identity
+from .identity import E164, resolve_identity
 from .message_types import Deletion, Reaction, edit_body, message_action, message_content
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -111,6 +111,16 @@ class IngestStore:
         self._database_url = database_url
         self._protector = protector
         self._owner = str(owner)
+
+    def number(self, identity: UUID, sealed: bytes, *, key_version: int) -> str | None:
+        """Open a stored phone number, or return None if it cannot be read as one."""
+        try:
+            number = self._protector.reveal(
+                "signal_number", identity, bytes(sealed), key_version=key_version
+            )
+        except InvalidProtectedField:
+            return None
+        return number if E164.fullmatch(number) else None
 
     def _connect(self) -> psycopg.Connection[DictRow]:
         return psycopg.connect(self._database_url, row_factory=dict_row, **LIMITS)

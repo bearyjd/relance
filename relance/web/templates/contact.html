@@ -2,57 +2,37 @@
 {% macro when(moment) %}{{ moment.astimezone(zone).strftime('%d %b %Y') if moment else 'never' }}{% endmacro %}
 {% block content %}
 {% set profile = page.profile %}
-{% if page.authored %}
-<form action="/contacts/{{ contact_id }}/vip" method="post">
+{% set person = page.person %}
+<div class="who">
+  <span class="avatar circle-{{ profile.circle or 'none' }}" aria-hidden="true">{{ page.contact.display_name | initials }}</span>
+  <p>
+    {% if profile.role or profile.company %}{{ profile.role }}{% if profile.role and profile.company %}, {% endif %}{{ profile.company }}<br>{% endif %}
+    {% if person.snoozed and person.waiting %}Reply put off until {{ person.snoozed.strftime('%d %b %Y') }}
+    {% elif person.waiting %}<strong>Waiting on your reply</strong>
+    {% elif person.due %}Reach out {{ person.due.strftime('%d %b %Y') }}
+    {% else %}Nothing owed or due{% endif %}
+    {% if person.talked %}<br>You talked {{ when(person.talked) }}{% endif %}
+  </p>
+</div>
+<div class="actions">
+  {% if page.signal %}<a class="button" href="{{ page.signal }}" rel="noreferrer">Open in Signal</a>{% endif %}
+  <form action="/contacts/{{ contact_id }}/talked" method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button>We talked</button>
+  </form>
+  <form action="/contacts/{{ contact_id }}/later" method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="quiet">Later (1 week)</button>
+  </form>
+</div>
+<form class="chips" action="/contacts/{{ contact_id }}/circle" method="post">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button name="vip" value="{{ 'off' if page.contact.vip else 'on' }}">
-    {{ 'Remove VIP status' if page.contact.vip else 'Mark as VIP' }}
-  </button>
+  <span>Circle</span>
+  {% for value, name in circles.items() %}
+    <button name="circle" value="{{ value }}" class="quiet" aria-pressed="{{ 'true' if profile.circle == value else 'false' }}">{{ name }}</button>
+  {% endfor %}
+  <button name="circle" value="" class="quiet" aria-pressed="{{ 'false' if profile.circle else 'true' }}">None</button>
 </form>
-{% endif %}
-<h2>Contact</h2>
-<dl class="facts">
-  <dt>They last wrote</dt><dd>{{ when(page.facts.last_theirs) }}</dd>
-  <dt>You last wrote</dt><dd>{{ when(page.facts.last_mine) }}</dd>
-  <dt>Messages, last 90 days</dt><dd>{{ page.facts.recent }}</dd>
-  <dt>Who starts</dt>
-  <dd>{% if page.facts.theirs_started or page.facts.mine_started %}In the last year: they started {{ page.facts.theirs_started }}, you started {{ page.facts.mine_started }}.{% else %}No exchanges in the last year.{% endif %}</dd>
-  <dt>Reach out</dt><dd>{{ page.facts.due.strftime('%d %b %Y') if page.facts.due else 'not set' }}</dd>
-</dl>
-<h2>Profile</h2>
-<form class="contact-note" action="/contacts/{{ contact_id }}/profile" method="post">
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label>Value to you
-    <select name="tier">
-      <option value="">Not set</option>
-      {% for value, name in tiers.items() %}
-        <option value="{{ value }}"{% if value == profile.tier %} selected{% endif %}>{{ value }}. {{ name }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>Company <input name="company" maxlength="200" value="{{ profile.company }}"></label>
-  <label>Role <input name="role" maxlength="200" value="{{ profile.role }}"></label>
-  <label>How you met <input name="met" maxlength="500" value="{{ profile.met }}"></label>
-  <label>Tags, separated by commas <input name="tags" maxlength="900" value="{{ profile.tags | join(', ') }}"></label>
-  <label>Notes <textarea name="notes" rows="4" maxlength="4000">
-{{ profile.notes }}</textarea></label>
-  <label>Reach out every N days (blank: 30 for Key, 90 for Important, 180 for Casual) <input type="number" name="cadence_days" min="1" max="3650" value="{{ profile.cadence_days or '' }}"></label>
-  <label>Next date (optional) <input type="date" name="next_on" min="2000-01-01" max="2100-12-31" value="{{ profile.next_on.isoformat() if profile.next_on else '' }}"></label>
-  <button>Save profile</button>
-</form>
-{% if page.merged %}
-  <h2>Kept with merged records</h2>
-  <ul class="messages">
-    {% for other in page.merged %}
-      <li>
-        <p>{{ tiers[other.tier] if other.tier else '' }} {{ other.role }} {{ other.company }}</p>
-        {% if other.met %}<p>{{ other.met }}</p>{% endif %}
-        {% if other.tags %}<p>{{ other.tags | join(', ') }}</p>{% endif %}
-        {% if other.notes %}<p>{{ other.notes }}</p>{% endif %}
-      </li>
-    {% endfor %}
-  </ul>
-{% endif %}
 {% if page.messages %}
   <h2>Latest messages</h2>
   <ol class="messages">
@@ -63,14 +43,6 @@
       </li>
     {% endfor %}
   </ol>
-{% endif %}
-{% if page.conversations %}
-<h2>Conversations</h2>
-<ul class="rows">
-  {% for conversation in page.conversations %}
-    <li><a href="/conversations/{{ conversation.id }}">{{ conversation.channel | channel_tag }}{{ conversation.title }}</a></li>
-  {% endfor %}
-</ul>
 {% endif %}
 {% if page.items %}
   <h2>Items</h2>
@@ -84,6 +56,68 @@
     {% endfor %}
   </ul>
 {% endif %}
+{% if profile.they_help %}<h2>How they could help</h2><p class="kept">{{ profile.they_help }}</p>{% endif %}
+{% if profile.i_help %}<h2>How I could help</h2><p class="kept">{{ profile.i_help }}</p>{% endif %}
+<h2>Contact</h2>
+<dl class="facts">
+  <dt>They last wrote</dt><dd>{{ when(page.facts.last_theirs) }}</dd>
+  <dt>You last wrote</dt><dd>{{ when(page.facts.last_mine) }}</dd>
+  <dt>Messages, last 90 days</dt><dd>{{ page.facts.recent }}</dd>
+  <dt>Who starts</dt>
+  <dd>{% if page.facts.theirs_started or page.facts.mine_started %}In the last year: they started {{ page.facts.theirs_started }}, you started {{ page.facts.mine_started }}.{% else %}No exchanges in the last year.{% endif %}</dd>
+  <dt>Reach out</dt><dd>{{ page.facts.due.strftime('%d %b %Y') if page.facts.due else 'not set' }}</dd>
+</dl>
+<h2>Profile</h2>
+<details class="edit">
+<summary>Edit profile</summary>
+<form class="contact-note" action="/contacts/{{ contact_id }}/profile" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Value to you
+    <select name="tier">
+      <option value="">Not set</option>
+      {% for value, name in tiers.items() %}
+        <option value="{{ value }}"{% if value == profile.tier %} selected{% endif %}>{{ value }}. {{ name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>How they could help <textarea name="they_help" rows="3" maxlength="1000">
+{{ profile.they_help }}</textarea></label>
+  <label>How I could help <textarea name="i_help" rows="3" maxlength="1000">
+{{ profile.i_help }}</textarea></label>
+  <label>Company <input name="company" maxlength="200" value="{{ profile.company }}"></label>
+  <label>Role <input name="role" maxlength="200" value="{{ profile.role }}"></label>
+  <label>How you met <input name="met" maxlength="500" value="{{ profile.met }}"></label>
+  <label>Tags, separated by commas <input name="tags" maxlength="900" value="{{ profile.tags | join(', ') }}"></label>
+  <label>Notes <textarea name="notes" rows="4" maxlength="4000">
+{{ profile.notes }}</textarea></label>
+  <label>Reach out every N days (blank: 30 for Key, 90 for Important, 180 for Casual) <input type="number" name="cadence_days" min="1" max="3650" value="{{ profile.cadence_days or '' }}"></label>
+  <label>Next date (optional) <input type="date" name="next_on" min="2000-01-01" max="2100-12-31" value="{{ profile.next_on.isoformat() if profile.next_on else '' }}"></label>
+  <button>Save profile</button>
+</form>
+</details>
+{% if page.merged %}
+  <h2>Kept with merged records</h2>
+  <ul class="messages">
+    {% for other in page.merged %}
+      <li>
+        <p>{{ tiers[other.tier] if other.tier else '' }} {{ other.role }} {{ other.company }}</p>
+        {% if other.met %}<p>{{ other.met }}</p>{% endif %}
+        {% if other.tags %}<p>{{ other.tags | join(', ') }}</p>{% endif %}
+        {% if other.notes %}<p>{{ other.notes }}</p>{% endif %}
+        {% if other.they_help %}<p>They could help: {{ other.they_help }}</p>{% endif %}
+        {% if other.i_help %}<p>I could help: {{ other.i_help }}</p>{% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+{% endif %}
+{% if page.conversations %}
+<h2>Conversations</h2>
+<ul class="rows">
+  {% for conversation in page.conversations %}
+    <li><a href="/conversations/{{ conversation.id }}">{{ conversation.channel | channel_tag }}{{ conversation.title }}</a></li>
+  {% endfor %}
+</ul>
+{% endif %}
 <h2>Notes</h2>
 {% if page.notes %}
   <ul class="messages">
@@ -93,6 +127,12 @@
   </ul>
 {% endif %}
 {% if page.authored %}
+<form action="/contacts/{{ contact_id }}/vip" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="quiet" name="vip" value="{{ 'off' if page.contact.vip else 'on' }}">
+    {{ 'Remove VIP status' if page.contact.vip else 'Mark as VIP' }}
+  </button>
+</form>
 <form class="contact-note" action="/contacts/{{ contact_id }}/notes" method="post">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <p>Notes, VIP status and the profile stay with this contact record when identities move.</p>

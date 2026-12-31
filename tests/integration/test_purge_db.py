@@ -73,8 +73,10 @@ TOKEN = "synthetic-purge-token"  # noqa: S105 - fixture value
 WITHOUT_TRACES: dict[str, str | set[str]] = {
     "core.settings": "deployment settings, written once by the migration",
     # A day the owner chose. It goes with the rest of the row.
-    "crm.contact_profiles": {"next_on"},
+    "crm.contact_profiles": {"next_on", "circle"},
     "crm.follow_ups": {"later_on"},
+    # The week's Monday and a flag, beside the contact.
+    "crm.reconnects": {"week", "dismissed"},
     "ingest.auto_enable": "the switch for new chats: a flag and a time",
     "ingest.purged_chats": "a digest of a purged chat's Signal ID, which keeps it from returning",
     "core.web_sessions": "the owner's own logins",
@@ -503,13 +505,23 @@ class World:
             ):
                 connection.execute(
                     "INSERT INTO crm.contact_profiles (contact_id, tier, company, role, met, "
-                    "tags, notes, cadence_days, next_on) "
-                    "VALUES (%s, 1, %s, %s, %s, %s::text[], %s, 30, '2026-04-01')",
-                    (contact, words, words, words, [words], words),
+                    "tags, notes, cadence_days, next_on, circle, they_help, i_help) "
+                    "VALUES (%s, 1, %s, %s, %s, %s::text[], %s, 30, '2026-04-01', 'work', "
+                    "%s, %s)",
+                    (contact, words, words, words, [words], words, words, words),
                 )
                 connection.execute(
-                    "INSERT INTO crm.follow_ups (contact_id, skipped_upto) VALUES (%s, now())",
+                    "INSERT INTO crm.follow_ups (contact_id, skipped_upto, talked_at, "
+                    "snoozed_upto) VALUES (%s, now(), now(), now())",
                     (contact,),
+                )
+            for week, contact in enumerate(
+                (self.dana_contact, self.imported_contact, self.robin_contact)
+            ):
+                connection.execute(
+                    "INSERT INTO crm.reconnects (week, contact_id) "
+                    "VALUES (date '2026-03-02' + %s * 7, %s)",
+                    (week, contact),
                 )
             connection.execute(
                 "INSERT INTO ingest.events (type, contact_id) VALUES ('x', %s)",

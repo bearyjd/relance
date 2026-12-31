@@ -64,7 +64,7 @@ def test_each_line_has_a_number_a_name_an_age_and_a_link() -> None:
     today = person("Sam Sample", due=TODAY)
     text = render(listed([person("Dana Example", 1)], reach_out([due, today], TODAY)), ORIGIN, ROOM)
     assert text == (
-        "Waiting on you (skip N: no reply needed):\n"
+        "Waiting on you (skip N: no reply needed; talked N: we talked):\n"
         "1. Dana Example (Key), 2 days waiting\n"
         f"{ORIGIN}/p/1\n"
         "Reach out (skip N: later; key N, important N, casual N set the tier):\n"
@@ -114,7 +114,13 @@ def test_the_digest_lists_people_before_items_and_fits() -> None:
 
 
 def test_the_lists_hold_names_tiers_and_dates_only() -> None:
-    assert {field.name for field in fields(FollowUps)} == {"now", "waiting", "due", "numbers"}
+    assert {field.name for field in fields(FollowUps)} == {
+        "now",
+        "waiting",
+        "due",
+        "numbers",
+        "reconnect",
+    }
 
 
 @pytest.mark.parametrize("text", ["skip", "key", "skip two", "key 0", "people 2", "casual 1 2"])

@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% macro card(entry) %}
+{% set person = entry.person %}
+<li>
+  <a class="card" href="/contacts/{{ person.id }}">
+    <span class="avatar circle-{{ person.profile.circle or 'none' }}" aria-hidden="true">{{ person.name | initials }}</span>
+    <span class="body">
+      <bdi class="name">{{ person.name }}</bdi>
+      <span class="line">{{ context(person) }}</span>
+      <span class="tags"><span class="tag {{ 'reply' if entry.reply else 'reach' }}">{{ 'Your reply' if entry.reply else 'Reach out' }}</span>{% if person.profile.circle %}<span class="tag">{{ circles[person.profile.circle] }}</span>{% endif %}<span class="status">{{ entry.status }}</span></span>
+    </span>
+  </a>
+</li>
+{% endmacro %}
+{% block content %}
+{% if reconnect %}
+<section class="reconnect" aria-labelledby="reconnect">
+  <h2 id="reconnect">Reconnect this week</h2>
+  <ul class="cards">
+    <li>
+      <a class="card" href="/contacts/{{ reconnect.id }}">
+        <span class="avatar circle-{{ reconnect.profile.circle or 'none' }}" aria-hidden="true">{{ reconnect.name | initials }}</span>
+        <span class="body">
+          <bdi class="name">{{ reconnect.name }}</bdi>
+          {% set about = context(reconnect) %}
+          {% if not about.startswith('Last contact') %}<span class="line">{{ about }}</span>{% endif %}
+          <span class="tags">{% if reconnect.profile.circle %}<span class="tag">{{ circles[reconnect.profile.circle] }}</span>{% endif %}<span class="status">quiet since {{ reconnect.last.astimezone(zone).strftime('%b %Y') }}</span></span>
+        </span>
+      </a>
+    </li>
+  </ul>
+  <form action="/contacts/{{ reconnect.id }}/dismiss-reconnect" method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="quiet">Not this week</button>
+  </form>
+</section>
+{% endif %}
+{% for heading, cards in lanes %}
+<section>
+  <h2>{{ heading }} <span class="count">{{ cards | length }}</span></h2>
+  {% if cards %}
+    <ul class="cards">{% for entry in cards[:shown] %}{{ card(entry) }}{% endfor %}</ul>
+    {% if cards | length > shown %}
+      <details class="more">
+        <summary>Show {{ cards[shown:shown + most] | length }} more</summary>
+        <ul class="cards">{% for entry in cards[shown:shown + most] %}{{ card(entry) }}{% endfor %}</ul>
+        {% if cards | length > shown + most %}<p><a href="/contacts?sort=due">All {{ cards | length }} are under People</a></p>{% endif %}
+      </details>
+    {% endif %}
+  {% else %}
+    <p class="empty">No one.</p>
+  {% endif %}
+</section>
+{% endfor %}
+{% if older %}<p><a href="/contacts?show=waiting">{{ older }} older {{ 'message' if older == 1 else 'messages' }} never answered</a></p>{% endif %}
+<p class="empty">To be reminded about someone, give them a value on their page. Find them under <a href="/contacts">People</a>.</p>
+{% endblock %}

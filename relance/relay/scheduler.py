@@ -72,7 +72,9 @@ class Scheduler:
                 day_start=self._rules.day_start(now),
                 cap=self._rules.daily_cap,
                 compose=partial(self._composer.compose, kind, now),
-                follow=partial(follow_ups.read, now=now) if kind == "digest" else None,
+                follow=partial(follow_ups.read, now=now, mondays_only=True)
+                if kind == "digest"
+                else None,
             )
             if claimed is None:
                 continue

@@ -28,8 +28,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from relance.channels import channel_tag
 from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
-from relance.crm.people import FIELDS as PROFILE_FIELDS
+from relance.crm.lanes import context, initials, lanes
 from relance.crm.people import (
+    CIRCLES,
     SHOWS,
     SORTS,
     TIER_FILTERS,
@@ -39,6 +40,7 @@ from relance.crm.people import (
     parse_profile,
     reach_out,
 )
+from relance.crm.people import FIELDS as PROFILE_FIELDS
 from relance.db import audit
 from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.budget import CallBudget, daily_calls
@@ -127,6 +129,9 @@ RECONCILE_SECONDS = 60
 # Conversations offered on one settings page. A name search finds the rest.
 MAX_OFFERED = 100
 PEOPLE_PER_PAGE = 50
+# Cards shown in a lane before "show more", and at most behind it.
+LANE_SHOWN = 4
+LANE_MORE = 30
 
 
 class Discovery(Protocol):
@@ -235,6 +240,8 @@ def create_app(
     app.mount("/assets", StaticFiles(directory=ROOT / "static"), name="assets")
     templates = Jinja2Templates(directory=ROOT / "templates")
     templates.env.filters["channel_tag"] = channel_tag
+    templates.env.filters["initials"] = initials
+    templates.env.globals["circles"] = CIRCLES
     # One password check at a time for each limit, so strangers cannot keep the owner waiting.
     login_locks = {known: asyncio.Lock() for known in (False, True)}
     uploads = Uploads()
@@ -378,11 +385,50 @@ def create_app(
         response.delete_cookie(SESSION, secure=True, httponly=True, samesite="lax")
         return response
 
+    def home(request: Request, views: Contacts, token: str) -> Response:
+        picked = sessions.authorized_write(token, views.reconnect)
+
+        def render(people: list[Person]) -> Response:
+            now = views.now()
+            old = next((person for person in people if person.id == picked), None)
+            found = lanes(people, now, left_out=picked)
+            return display(
+                request,
+                "home.html",
+                title="Who to get back to",
+                csrf=sessions.csrf(token),
+                reconnect=old,
+                lanes=(
+                    ("Overdue", found.overdue),
+                    ("This week", found.week),
+                    ("Later", found.later),
+                ),
+                older=found.older,
+                context=context,
+                shown=LANE_SHOWN,
+                most=LANE_MORE,
+                zone=ZONE,
+            )
+
+        return sessions.authorized_read(token, lambda tx: views.render_index(tx, render))
+
     @app.get("/")
+    async def landing(request: Request) -> Response:
+        token = await session(request)
+        if token is None:
+            return RedirectResponse("/login", 303)
+        if contacts is None:
+            return await conversations_page(request, token)
+        return await asyncio.to_thread(home, request, contacts, token)
+
+    @app.get("/conversations")
     async def inbox(request: Request) -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
+        return await conversations_page(request, token)
+
+    async def conversations_page(request: Request, token: str) -> Response:
         rows = await asyncio.to_thread(store.configured_conversations)
         return display(
             request,
@@ -793,6 +839,51 @@ def create_app(
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None
         return RedirectResponse(f"/contacts/{contact}", 303)
+
+    async def change_person(
+        token: str, contact: UUID, change: Callable[[Contacts, Connection], None], then: str
+    ) -> Response:
+        if contacts is None:
+            raise HTTPException(status_code=404, detail="Contact unavailable")
+        views = contacts
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write, token, lambda txn: change(views, txn)
+            )
+        except ContactUnavailable:
+            raise HTTPException(status_code=404, detail="Contact unavailable") from None
+        return RedirectResponse(then, 303)
+
+    @app.post("/contacts/{contact}/circle")
+    async def contact_circle(request: Request, contact: UUID) -> Response:
+        token, values = await authorized_form(request, {"circle"})
+        if values["circle"] not in {"", *CIRCLES}:
+            raise HTTPException(status_code=422, detail="Unknown circle")
+        return await change_person(
+            token,
+            contact,
+            lambda views, tx: views.set_circle(tx, contact, values["circle"]),
+            f"/contacts/{contact}",
+        )
+
+    @app.post("/contacts/{contact}/talked")
+    async def contact_talked(request: Request, contact: UUID) -> Response:
+        token, _ = await authorized_form(request, set())
+        return await change_person(
+            token, contact, lambda views, tx: views.talked(tx, contact), f"/contacts/{contact}"
+        )
+
+    @app.post("/contacts/{contact}/later")
+    async def contact_later(request: Request, contact: UUID) -> Response:
+        token, _ = await authorized_form(request, set())
+        return await change_person(token, contact, lambda views, tx: views.later(tx, contact), "/")
+
+    @app.post("/contacts/{contact}/dismiss-reconnect")
+    async def dismiss_reconnect(request: Request, contact: UUID) -> Response:
+        token, _ = await authorized_form(request, set())
+        return await change_person(
+            token, contact, lambda views, tx: views.dismiss_reconnect(tx, contact), "/"
+        )
 
     @app.post("/contacts/{contact}/notes")
     async def contact_note(request: Request, contact: UUID) -> Response:

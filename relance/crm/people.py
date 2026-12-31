@@ -9,6 +9,8 @@ from relance.extraction.schedule import ZONE
 
 # 1 is the highest.
 TIERS = {1: "Key", 2: "Important", 3: "Casual"}
+CIRCLES = {"personal": "Personal", "work": "Work", "network": "Network"}
+MAX_HELP = 1000
 SORTS = {
     "name": "Name",
     "tier": "Tier",
@@ -44,6 +46,10 @@ class Profile:
     notes: str = field(default="", repr=False)
     cadence_days: int | None = None
     next_on: date | None = None
+    # Set by its own buttons, not by the profile form.
+    circle: str = ""
+    they_help: str = field(default="", repr=False)
+    i_help: str = field(default="", repr=False)
 
     @property
     def filled(self) -> bool:
@@ -55,7 +61,10 @@ class Profile:
         return self.cadence_days or DEFAULT_CADENCE.get(self.tier or 0)
 
 
-FIELDS = frozenset({"tier", "company", "role", "met", "tags", "notes", "cadence_days", "next_on"})
+FIELDS = frozenset(
+    {"tier", "company", "role", "met", "tags", "notes", "cadence_days", "next_on"}
+    | {"they_help", "i_help"}
+)
 
 
 def parse_profile(values: dict[str, str]) -> Profile:
@@ -77,6 +86,8 @@ def parse_profile(values: dict[str, str]) -> Profile:
         notes=text["notes"],
         cadence_days=int(text["cadence_days"]) if text["cadence_days"] else None,
         next_on=date.fromisoformat(text["next_on"]) if text["next_on"] else None,
+        they_help=text["they_help"],
+        i_help=text["i_help"],
     )
     if (
         (profile.tier is not None and profile.tier not in TIERS)
@@ -86,6 +97,8 @@ def parse_profile(values: dict[str, str]) -> Profile:
         or len(profile.tags) > MAX_TAGS
         or any(len(tag) > MAX_TAG for tag in profile.tags)
         or len(profile.notes) > 4000
+        or len(profile.they_help) > MAX_HELP
+        or len(profile.i_help) > MAX_HELP
         or (profile.cadence_days is not None and not 1 <= profile.cadence_days <= MAX_CADENCE)
         or (profile.next_on is not None and not 2000 <= profile.next_on.year <= 2100)
     ):
@@ -93,9 +106,18 @@ def parse_profile(values: dict[str, str]) -> Profile:
     return profile
 
 
+def week_of(today: date) -> date:
+    """The Monday of a day's week, which names it."""
+    return today - timedelta(days=today.weekday())
+
+
 def day(moment: datetime) -> date:
     """The day in the owner's time zone."""
     return moment.astimezone(ZONE).date()
+
+
+def latest(*moments: datetime | None) -> datetime | None:
+    return max((moment for moment in moments if moment), default=None)
 
 
 def due_on(
@@ -116,7 +138,7 @@ def due_on(
     if chosen is not None and (last_mine is None or day(last_mine) < chosen):
         due = chosen
     elif profile.every is not None:
-        last = max((moment for moment in (last_theirs, last_mine) if moment), default=None)
+        last = latest(last_theirs, last_mine)
         due = today if last is None else day(last) + timedelta(days=profile.every)
     return due if due is None or later_on is None else max(due, later_on)
 
@@ -135,12 +157,15 @@ class Person:
     settled: bool = False
     # Their first message the owner has not answered.
     since: datetime | None = None
+    # When the owner last said they talked, outside any chat.
+    talked: datetime | None = None
+    # A reply to what they sent is put off until this day.
+    snoozed: date | None = None
+    ignored: bool = False
 
     @property
     def last(self) -> datetime | None:
-        return max(
-            (moment for moment in (self.last_theirs, self.last_mine) if moment), default=None
-        )
+        return latest(self.last_theirs, self.last_mine, self.talked)
 
     @property
     def waiting(self) -> bool:
