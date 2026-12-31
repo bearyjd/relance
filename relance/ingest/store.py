@@ -318,6 +318,8 @@ class IngestStore:
     ) -> None:
         """A chat the owner started has no name until the other person writes."""
         name = envelope.get("sourceName")
+        if isinstance(name, str):
+            name = name.encode("utf-8", "replace").decode("utf-8")
         if (
             address.conversation_type != "direct"
             or address.from_me
@@ -332,6 +334,22 @@ class IngestStore:
             "UPDATE ingest.conversations SET title = %s WHERE id = %s AND title = %s",
             (name.replace("\x00", "")[:200], conversation, NEW_CHAT),
         )
+
+    @staticmethod
+    def _name_person(
+        connection: psycopg.Connection[DictRow], identity: UUID | None, name: object
+    ) -> None:
+        """Name someone the owner wrote to first, once they write."""
+        if isinstance(name, str):
+            # A lone surrogate cannot be sent to the database and would stop the whole stream.
+            name = name.encode("utf-8", "replace").decode("utf-8")
+        if isinstance(name, str) and name.replace("\x00", ""):
+            connection.execute(
+                "UPDATE ingest.contacts SET display_name = %s "
+                "WHERE display_name = 'Signal contact' AND id = "
+                "(SELECT contact_id FROM ingest.identities WHERE id = %s)",
+                (name.replace("\x00", "")[:200], identity),
+            )
 
     def new_chats_enabled(self) -> bool:
         with self._connect() as connection:
@@ -479,6 +497,21 @@ class IngestStore:
                 observed_at_ms=sent,
             )
         )
+        if address.from_me and address.conversation_type == "direct":
+            # Someone the owner wrote to is a person even before they answer.
+            recipient = resolve_identity(
+                connection, address.external_id, None, protector=self._protector
+            )
+            # The chat may already be named, by the owner's contacts at the time it was enabled.
+            connection.execute(
+                "UPDATE ingest.contacts contact SET display_name = chat.title "
+                "FROM ingest.identities identity, ingest.conversations chat "
+                "WHERE identity.id = %s AND contact.id = identity.contact_id AND chat.id = %s "
+                "AND contact.display_name = 'Signal contact' AND chat.title NOT IN ('', %s)",
+                (recipient, conversation, NEW_CHAT),
+            )
+        elif not address.from_me:
+            self._name_person(connection, identity, envelope.get("sourceName"))
         quote_author, quote_time = self._quote(connection, conversation, payload.get("quote"))
         mentions = payload.get("mentions")
         mentions_me = isinstance(mentions, list) and any(
@@ -836,9 +869,14 @@ class IngestStore:
             ).fetchall()
 
     def messages(
-        self, conversation: UUID, limit: int, *, only: UUID | None = None
+        self,
+        conversation: UUID,
+        limit: int,
+        *,
+        only: UUID | None = None,
+        transaction: psycopg.Connection[DictRow] | None = None,
     ) -> list[dict[str, Any]] | None:
-        with self._connect() as connection:
+        with nullcontext(transaction) if transaction is not None else self._connect() as connection:
             row = connection.execute(
                 "SELECT id FROM ingest.conversations WHERE id = %s AND enabled FOR SHARE",
                 (conversation,),

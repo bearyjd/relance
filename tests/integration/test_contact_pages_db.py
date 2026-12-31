@@ -7,6 +7,7 @@ import pytest
 from argon2 import PasswordHasher
 from psycopg.rows import DictRow, dict_row
 
+from relance.crm.people import Person
 from relance.db.fields import FieldProtector
 from relance.db.migrate import migrate
 from relance.deploy import GRANTS
@@ -102,14 +103,8 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
         with pytest.raises(ContactUnavailable):
             sessions.authorized_read(token, lambda tx: views.contact_for_item(tx, item[1]))
 
-        def verify_locked_index(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-            with (
-                psycopg.connect(url) as check,
-                pytest.raises(psycopg.errors.LockNotAvailable),
-            ):
-                check.execute(
-                    "SELECT id FROM ingest.contacts WHERE id = %s FOR UPDATE NOWAIT", (contact,)
-                )
+        def verify_locked_index(rows: list[Person]) -> list[Person]:
+            # The list locks conversations alone: a purge and a disabling both wait for that.
             with (
                 psycopg.connect(url) as check,
                 pytest.raises(psycopg.errors.LockNotAvailable),
@@ -121,7 +116,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             return rows
 
         assert any(
-            row["id"] == contact
+            row.id == contact
             for row in sessions.authorized_read(
                 token, lambda tx: views.render_index(tx, verify_locked_index)
             )
@@ -193,8 +188,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
                 views.render(role_connection, contact, lambda page: page.contact["id"]) == contact
             )
             assert any(
-                row["id"] == contact
-                for row in views.render_index(role_connection, lambda rows: rows)
+                row.id == contact for row in views.render_index(role_connection, lambda rows: rows)
             )
             views.set_vip(role_connection, contact, False)
             views.note(role_connection, contact, scope, "Restricted role", "A second fixture")
@@ -222,7 +216,7 @@ def test_contact_notes_and_vip_require_a_visible_owner_scope() -> None:
             with pytest.raises(ContactUnavailable):
                 views.note(writer, contact, scope, "Synthetic title", "A different private fixture")
         assert not any(
-            row["id"] == contact
+            row.id == contact
             for row in sessions.authorized_read(
                 token, lambda tx: views.render_index(tx, lambda x: x)
             )

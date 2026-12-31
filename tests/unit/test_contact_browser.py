@@ -1,9 +1,11 @@
 import secrets
+from datetime import date
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from relance.crm.people import FIELDS, Person, Profile
 from relance.ingest.store import IngestStore
 from relance.web.auth import Sessions
 from relance.web.browser import SESSION, create_app
@@ -22,12 +24,14 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
     sessions.authorized_write.side_effect = lambda supplied, write: write(txn)
     sessions.authorized_read.side_effect = lambda supplied, read: read(txn)
     contacts.render_index.side_effect = lambda _tx, draw: draw(
-        [{"id": contact, "display_name": "<synthetic fixture>", "vip": False}]
+        [Person(contact, "<synthetic fixture>")]
     )
+    contacts.today.return_value = date(2026, 3, 1)
     fixture_page = ContactPage(
         {"id": contact, "display_name": "<synthetic contact>", "vip": True},
         [{"id": conversation, "title": "Fixture conversation"}],
         [{"subject": "<synthetic note>", "body": "Synthetic"}],
+        profile=Profile(company="<synthetic company>", tags=("alpha",)),
     )
     contacts.render.side_effect = lambda _tx, contact, draw: draw(fixture_page)
     contacts.contact_for_item.return_value = contact
@@ -59,6 +63,19 @@ def test_contact_actions_use_owner_sessions_and_csrf() -> None:
         contacts.note.assert_called_once_with(
             txn, contact, conversation, "Fixture", "Private synthetic entry"
         )
+        assert "&lt;synthetic company&gt;" in web.get(scope).text
+        profile = dict.fromkeys(FIELDS, "") | {"csrf": "fixture-csrf", "company": "Example Co"}
+        profile |= {"tier": "1", "cadence_days": "30", "tags": "a, A, b"}
+        assert web.post(f"{scope}/profile", data={**profile, "tier": "4"}).status_code == 422
+        contacts.save_profile.assert_not_called()
+        assert web.post(f"{scope}/profile", data=profile).headers["location"] == scope
+        contacts.save_profile.assert_called_once_with(
+            txn,
+            contact,
+            Profile(tier=1, company="Example Co", tags=("a", "b"), cadence_days=30),
+        )
+        assert web.get("/contacts?show=nonsense").status_code == 422
+        assert web.get("/contacts/reach-out").status_code == 200
         contacts.render.side_effect = ContactUnavailable
         assert web.get(scope).status_code == 404
         contacts.note.side_effect = ContactUnavailable

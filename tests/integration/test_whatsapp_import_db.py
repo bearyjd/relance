@@ -373,7 +373,7 @@ def test_one_name_in_two_conversations_stays_two_contacts(owner: Owner) -> None:
     for scope in scopes:
         owner.load(scope, FIRST)
     names = [
-        row["display_name"]
+        row.name
         for row in owner.sessions.authorized_read(
             owner.token, lambda tx: Contacts().render_index(tx, lambda rows: rows)
         )

@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<p>Due today or overdue, highest tier first. Set how often, or a date, on a person's page.</p>
+{% if people %}
+  <ul class="rows">
+    {% for person in people %}{% include "_person.html" %}{% endfor %}
+  </ul>
+{% else %}
+  <p>No one is due.</p>
+{% endif %}
+{% include "_pages.html" %}
+{% endblock %}

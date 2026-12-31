@@ -305,9 +305,8 @@ def test_every_web_view_marks_whatsapp_rows(world: World, tmp_path: Path) -> Non
         notes = page("/notes")
         assert title in notes and "<h2>[WA] Example saved subject</h2>" in notes
 
-        # A contact page lists web and command notes only, so none from the approved candidate.
         person = page(f"/contacts/{contact}")
-        for marked in (title, f"<span>{summary}", '">[WA] Dana Fictive</option>'):
+        for marked in (title, f"<p>{summary}</p>", '">[WA] Dana Fictive</option>'):
             assert marked in person, marked
         client.post(
             f"/contacts/{contact}/notes",

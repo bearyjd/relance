@@ -1,7 +1,10 @@
+from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from psycopg import sql
 
 from relance.web.contacts import Contacts, ContactUnavailable
 
@@ -13,32 +16,75 @@ def result(*, row: object = None, rows: list[dict[str, object]] | None = None) -
     return response
 
 
-def test_scoped_contact_store_returns_only_records_available_to_the_page() -> None:
-    contact, conversation = uuid4(), uuid4()
-    connection = MagicMock()
-    view = Contacts()
-    connection.execute.side_effect = [result(), result()]
-    with pytest.raises(ContactUnavailable):
-        view.render(connection, contact, lambda page: page)
+def database(contact: UUID, scope: dict[str, Any]) -> MagicMock:
+    """Answer each query by what it reads."""
+    identity, now = uuid4(), datetime(2026, 3, 1, 12, tzinfo=UTC)
+    answers = {
+        "SELECT ingest.web_lock_contacts": [],
+        "FROM ingest.web_person_chats": [
+            {"contact_id": contact, "conversation_id": scope["id"], "authored": True}
+        ],
+        "SELECT id, type FROM ingest.conversations": [scope],
+        "SELECT id, title, channel, type": [scope],
+        "SELECT contact.id, contact.display_name": [
+            {"id": contact, "display_name": "Synthetic contact", "vip": False}
+        ],
+        "SELECT id, contact_id FROM ingest.identities": [{"id": identity, "contact_id": contact}],
+        "SELECT id FROM ingest.identities": [{"id": identity}],
+        "SELECT DISTINCT contact_id": [{"contact_id": contact}],
+        "FROM crm.contact_profiles": [],
+        "FROM ingest.merge_log": [],
+        "FROM knowledge.notes": [
+            {"subject": "Synthetic note", "body": "Private fixture", "conversation_id": None}
+        ],
+        "SELECT identity.contact_id, count(*)": [{"contact_id": contact, "open": 2}],
+        "SELECT item.id, item.ref": [],
+        "SELECT item.id AS item_id": [],
+        "max(least(sent_at, now())) AS last": [
+            {
+                "conversation_id": scope["id"],
+                "author_identity_id": identity,
+                "from_me": False,
+                "last": now,
+                "recent": 3,
+            }
+        ],
+        "count(*) AS exchanges": [{"from_me": False, "exchanges": 1}],
+    }
 
-    connection.reset_mock()
-    scope = {"id": conversation, "title": "Fixture conversation", "channel": "signal"}
-    owner = {"display_name": "Synthetic contact", "vip": False}
-    notes: list[dict[str, object]] = [{"subject": "Synthetic note", "body": "Private fixture"}]
-    items: list[dict[str, object]] = [{"summary": "Synthetic item"}]
-    connection.execute.side_effect = [
-        result(),
-        result(rows=[scope]),
-        result(row=owner),
-        result(rows=notes),
-        result(rows=items),
-    ]
-    page = view.render(connection, contact, lambda page: page)
-    assert page.contact == owner
-    assert page.conversations == [scope]
-    assert page.notes == notes
-    assert page.items == items
-    assert connection.execute.call_args.args[1] == (contact, [conversation])
+    def execute(query: str | sql.Composed, _values: object = None) -> MagicMock:
+        text = query if isinstance(query, str) else query.as_string()
+        (rows,) = [rows for part, rows in answers.items() if part in " ".join(text.split())]
+        rows = [dict(row) for row in rows]
+        return result(row=rows[0] if rows else None, rows=rows)
+
+    connection = MagicMock()
+    connection.execute.side_effect = execute
+    return connection
+
+
+def test_the_list_and_the_page_join_a_person_with_their_direct_chat() -> None:
+    contact = uuid4()
+    scope = {
+        "id": uuid4(),
+        "title": "Fixture",
+        "channel": "signal",
+        "type": "direct",
+        "knowledge_enabled": False,
+    }
+    # Nothing to show and nothing kept: no page.
+    unknown = MagicMock()
+    unknown.execute.return_value = result()
+    with pytest.raises(ContactUnavailable):
+        Contacts().render(unknown, contact, lambda page: page)
+    view = Contacts(clock=lambda: datetime(2026, 3, 2, tzinfo=UTC))
+    (person,) = view.render_index(database(contact, scope), lambda rows: rows)
+    assert (person.name, person.open_items, person.waiting) == ("Synthetic contact", 2, True)
+    page = view.render(database(contact, scope), contact, lambda page: page)
+    assert page.conversations == page.authored == [scope]
+    assert page.notes == [{"subject": "Synthetic note", "body": "Private fixture", "channel": None}]
+    assert (page.facts.recent, page.facts.theirs_started, page.facts.mine_started) == (3, 1, 0)
+    assert page.messages == []
 
 
 def test_contact_changes_recheck_visibility_and_queue_only_vault_delivery() -> None:
@@ -82,17 +128,3 @@ def test_item_link_rechecks_the_current_contact_and_has_bounded_refs() -> None:
     present = result(row={"visible": True})
     connection.execute.side_effect = [result(row={"contact_id": contact}), result(), present]
     assert view.contact_for_item(connection, 42) == contact
-
-
-def test_contact_index_locks_then_renders_the_current_rows() -> None:
-    connection = MagicMock()
-    active, disabled = uuid4(), uuid4()
-    view = Contacts()
-    rows = [{"id": active, "display_name": "Synthetic visible", "vip": False}]
-    connection.execute.side_effect = [
-        result(rows=[{"id": active}, {"id": disabled}]),
-        result(),
-        result(rows=rows),
-    ]
-    assert view.render_index(connection, lambda received: received) == rows
-    assert connection.execute.call_args_list[1].args[1] == ([active, disabled],)

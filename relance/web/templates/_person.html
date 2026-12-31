@@ -1,0 +1,14 @@
+<li class="person">
+  <a href="/contacts/{{ person.id }}"><bdi class="name">{{ person.name }}</bdi></a>
+  {% if person.profile.tier %} · {{ tiers[person.profile.tier] }}{% endif %}
+  {% if person.vip %} · VIP{% endif %}
+  {% if person.profile.role or person.profile.company %}
+    <small>{{ person.profile.role }}{% if person.profile.role and person.profile.company %}, {% endif %}{{ person.profile.company }}</small>
+  {% endif %}
+  <small>They wrote: {{ person.last_theirs.astimezone(zone).strftime('%d %b %Y') if person.last_theirs else 'never' }}
+    · You wrote: {{ person.last_mine.astimezone(zone).strftime('%d %b %Y') if person.last_mine else 'never' }}
+    {% if person.waiting %} · Waiting on your reply{% endif %}</small>
+  <small>Open items: {{ person.open_items }}
+    {% if person.due %}· {{ 'Overdue since' if person.due < today else ('Due today,' if person.due == today else 'Due') }} {{ person.due.strftime('%d %b %Y') }}{% endif %}
+    {% if person.profile.tags %}· {{ person.profile.tags | join(', ') }}{% endif %}</small>
+</li>

@@ -303,6 +303,18 @@ service (#69) writes it out.
 | The relay can only record a verb, and no service can write, change or delete a row directly | least privilege |
 | At most 20 failed sign-ins a day for known browsers, 20 for all others, and the newest 1,000 are kept | strangers can cause them, and must not fill the table or push out real ones |
 
+## People (networking profiles)
+
+| Decision | Reason |
+|---|---|
+| Tier 1 is the highest, named Key, Important and Casual; VIP stays separate and keeps its effect on urgency | the tier is about reaching out, VIP about how soon their messages are read |
+| Last contact is the latest message either way in a direct chat; groups do not count | writing in a group is not being in touch with someone |
+| A next date is spent once the owner has written on or after it | otherwise it stays overdue until cleared by hand |
+| A cadence with no message on record makes the person due today | it was set to be acted on |
+| A merge neither copies nor moves a profile; the remaining contact shows its own, else the latest merged one | undo is then exact |
+| Saving a profile adds no audit entry | it is the owner's note, like a contact note, and not a security event |
+| A contact purge deletes the profile in the request itself | it is the owner's text about a person who is to be forgotten |
+
 ## Containers (#81, #91, #97)
 
 | Decision | Reason |

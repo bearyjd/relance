@@ -8,10 +8,10 @@ import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Protocol, cast
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 from uuid import UUID
 
 import httpx2
@@ -28,12 +28,24 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from relance.channels import channel_tag
 from relance.crm.corrections import CorrectionStore
 from relance.crm.items import Action, InvalidTransition, ItemNotFound, ItemStore
+from relance.crm.people import FIELDS as PROFILE_FIELDS
+from relance.crm.people import (
+    SHOWS,
+    SORTS,
+    TIER_FILTERS,
+    TIERS,
+    Person,
+    arrange,
+    parse_profile,
+    reach_out,
+)
 from relance.db import audit
 from relance.db.fields import FieldProtector, InvalidProtectedField
 from relance.extraction.budget import CallBudget, daily_calls
 from relance.extraction.evaluation import KINDS
 from relance.extraction.examples import Feedback
 from relance.extraction.queue import ExtractionQueue
+from relance.extraction.schedule import ZONE
 from relance.ingest.envelope import ConversationType, Json
 from relance.ingest.identity import ContactBook, ContactConflict
 from relance.ingest.store import IngestStore
@@ -114,6 +126,7 @@ CANDIDATE_REFUSALS = {
 RECONCILE_SECONDS = 60
 # Conversations offered on one settings page. A name search finds the rest.
 MAX_OFFERED = 100
+PEOPLE_PER_PAGE = 50
 
 
 class Discovery(Protocol):
@@ -575,28 +588,78 @@ def create_app(
         except SearchTimedOut:
             raise HTTPException(status_code=503, detail="Search timed out") from None
 
-    @app.get("/contacts")
-    async def contact_index(request: Request) -> Response:
+    async def people_page(
+        request: Request,
+        arranged: Callable[[list[Person], date], list[Person]],
+        name: str,
+        title: str,
+        page: int,
+        query: dict[str, str],
+    ) -> Response:
         token = await session(request)
         if token is None:
             return RedirectResponse("/login", 303)
         if contacts is None:
             raise HTTPException(status_code=404, detail="Contacts unavailable")
+
+        def render(rows: list[Person]) -> Response:
+            today = contacts.today()
+            found = arranged(rows, today)
+            start = (page - 1) * PEOPLE_PER_PAGE
+
+            def link(number: int) -> str:
+                kept = {key: value for key, value in query.items() if value}
+                return "?" + urlencode({**kept, "page": number})
+
+            return display(
+                request,
+                name,
+                title=title,
+                csrf=sessions.csrf(token),
+                people=found[start : start + PEOPLE_PER_PAGE],
+                total=len(found),
+                page=page,
+                previous=link(page - 1) if page > 1 else None,
+                following=link(page + 1) if start + PEOPLE_PER_PAGE < len(found) else None,
+                today=today,
+                zone=ZONE,
+                tiers=TIERS,
+                shows=SHOWS,
+                tier_filters=TIER_FILTERS,
+                sorts=SORTS,
+                query=query,
+            )
+
         return await asyncio.to_thread(
-            sessions.authorized_read,
-            token,
-            lambda tx: contacts.render_index(
-                tx,
-                lambda rows: display(
-                    request,
-                    "contacts.html",
-                    title="Contacts",
-                    csrf=sessions.csrf(token),
-                    contacts=rows[:100],
-                    overflow=len(rows) > 100,
-                ),
-            ),
+            sessions.authorized_read, token, lambda tx: contacts.render_index(tx, render)
         )
+
+    @app.get("/contacts")
+    async def contact_index(
+        request: Request,
+        q: Annotated[str, Query(max_length=100)] = "",
+        show: str = "",
+        tier: str = "",
+        sort: str = "name",
+        page: Annotated[int, Query(ge=1, le=100_000)] = 1,
+    ) -> Response:
+        if show not in SHOWS or tier not in TIER_FILTERS or sort not in SORTS:
+            raise HTTPException(status_code=422, detail="Unknown filter")
+        return await people_page(
+            request,
+            lambda rows, today: arrange(rows, today, term=q, show=show, tier=tier, sort=sort),
+            "contacts.html",
+            "People",
+            page,
+            {"q": q, "show": show, "tier": tier, "sort": sort},
+        )
+
+    # Declared before /contacts/{contact}, which would otherwise take the path.
+    @app.get("/contacts/reach-out")
+    async def reach_out_page(
+        request: Request, page: Annotated[int, Query(ge=1, le=100_000)] = 1
+    ) -> Response:
+        return await people_page(request, reach_out, "reach_out.html", "Reach out", page, {})
 
     async def show_contact(
         request: Request, lookup: Callable[[Contacts, Connection], UUID]
@@ -620,6 +683,8 @@ def create_app(
                         csrf=sessions.csrf(token),
                         contact_id=page.contact["id"],
                         page=page,
+                        zone=ZONE,
+                        tiers=TIERS,
                     ),
                 ),
             )
@@ -698,6 +763,26 @@ def create_app(
                 sessions.authorized_write,
                 token,
                 lambda txn: contacts.set_vip(txn, contact, values["vip"] == "on"),
+            )
+        except ContactUnavailable:
+            raise HTTPException(status_code=404, detail="Contact unavailable") from None
+        return RedirectResponse(f"/contacts/{contact}", 303)
+
+    @app.post("/contacts/{contact}/profile")
+    async def contact_profile(request: Request, contact: UUID) -> Response:
+        # Notes of 4000 characters can take twelve bytes each in a form.
+        token, values = await authorized_form(request, set(PROFILE_FIELDS), max_bytes=80_000)
+        if contacts is None:
+            raise HTTPException(status_code=404, detail="Contact unavailable")
+        try:
+            profile = parse_profile(values)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid profile") from None
+        try:
+            await asyncio.to_thread(
+                sessions.authorized_write,
+                token,
+                lambda txn: contacts.save_profile(txn, contact, profile),
             )
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None
@@ -1394,7 +1479,9 @@ def from_env() -> FastAPI:
         item_views=ItemViews(database),
         items=ItemStore(database),
         search=SearchStore(database, protector),
-        contacts=Contacts(),
+        contacts=Contacts(
+            IngestStore(database, protector, UUID(os.environ["RELANCE_SIGNAL_OWNER_ACI"]))
+        ),
         merges=Merges(ContactBook(database)),
         purges=Purges(protector),
         corrections=CorrectionStore(database, protector),

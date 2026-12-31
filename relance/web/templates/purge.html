@@ -8,6 +8,7 @@
   {% else %}<li>all messages in this purge, with their attachments' details and reactions</li>
   <li>the items, knowledge suggestions and notes that belong to them. <strong>Counting these took too long, but the purge itself still works.</strong></li>{% endif %}
   <li>every vault file written from those notes</li>
+  <li>your profile ({% if page.kind == "contact" %}tier, company, role, tags, notes and reminders{% else %}of anyone who has nothing left elsewhere, with your notes and reminders{% endif %})</li>
 </ul>
 {% if page.whole %}
   <p>Whole conversations, including your own messages:</p>

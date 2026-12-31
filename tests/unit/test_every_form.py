@@ -17,6 +17,7 @@ from starlette.routing import Mount, Route
 
 from relance.crm.corrections import CorrectionStore
 from relance.crm.items import ItemStore
+from relance.crm.people import FIELDS as PROFILE_FIELDS
 from relance.db.fields import FieldProtector
 from relance.ingest.store import IngestStore
 from relance.knowledge.candidates import CandidateStore
@@ -42,6 +43,7 @@ FORMS: dict[str, dict[str, str]] = {
     "/contacts/suggestions/{decision}": {"whatsapp": str(SCOPE), "signal": str(SCOPE)},
     "/contacts/merges/{merge_id}/undo": {},
     "/contacts/{contact}/vip": {"vip": "on"},
+    "/contacts/{contact}/profile": dict.fromkeys(PROFILE_FIELDS, ""),
     "/contacts/{contact}/notes": {"subject": "A", "body": "B", "conversation": str(SCOPE)},
     "/knowledge/{conversation}/{ref}/decision": {"action": "approve", "version": "1"},
     "/knowledge/{conversation}/{ref}/edit": {"version": "1", "subject": "A", "body": "B"},

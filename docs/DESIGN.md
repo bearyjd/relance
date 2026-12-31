@@ -525,6 +525,34 @@ audit log may keep the IDs of purged conversations and contacts, and the test ch
   whose ID is not one of the database's live notes. Like a removal without a note, it holds every purge open until
   it has succeeded.
 
+## People
+
+`/contacts` lists the people with a message in an enabled conversation or a filled profile, 50 a
+page, searched by name, company or tag, filtered and sorted. `/contacts/reach-out` lists who is due.
+`/contacts/{contact}` shows one person. No model is involved.
+
+- **Profile.** `crm.contact_profiles` holds only what the owner types: a tier (1 Key, 2 Important,
+  3 Casual), company, role, how they met, tags, notes, "reach out every N days" and a next date. The
+  web role reads it and writes it through `crm.web_save_profile`. It is never logged, not in the
+  audit log, and no model reads it. It is stored like notes, not encrypted by the field key, and
+  [backups](#backups) hold it.
+- **Facts** come from direct chats only: the last message each way, messages in 90 days, and who
+  wrote first after a quiet day in the past year. Messages deleted for everyone do not count. The
+  page shows the last five, read as the conversation page reads them.
+  `ingest.web_person_chats` finds a direct Signal chat even if only the owner has written in it,
+  provided the person is known from somewhere. Someone who has never written anything Relance
+  stored is not listed.
+- **Due.** The next date; else the latest message either way plus N days, or today if there is
+  none. A next date is spent once the owner has written on or after it. Days are those of
+  `RELANCE_TIMEZONE`.
+- **Merges.** A profile stays with its contact record and is never copied or moved. A merged
+  contact shows its own profile, or, if it has none, that of the latest contact merged into it,
+  and lists any other below. Saving writes to the contact that remains. Undo therefore gives each
+  record back its own profile; what was saved while merged stays with the one that remained.
+- **Disabled conversations** contribute nothing. A person with a filled profile stays listed.
+- **Purge** of a contact deletes the profile when it is requested. Someone who goes with a purged
+  conversation loses theirs with the contact record.
+
 ## LLM providers and redaction
 
 **Owner's choice:** the Claude and ChatGPT (Codex) subscriptions already paid for, no API keys. `LLMProvider` has `claude_cli`, `codex_cli`, `ollama`, `openai_compatible` and `fake`. The default is `claude_cli`, with `codex_cli` as fallback when Claude is at its limit or failing. **With the fallback on, message text reaches both vendors.**
