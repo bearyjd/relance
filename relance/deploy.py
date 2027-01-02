@@ -269,6 +269,12 @@ GRANTS = (
     "relay.pending_candidates(timestamptz) TO relance_relay",
     # It asks for a draft and takes the answer, once. It never reads what the draft came from.
     "GRANT EXECUTE ON FUNCTION relay.request_draft(bigint), relay.take_draft() TO relance_relay",
+    # A message to one person: the relay asks by their list number and takes the finished text,
+    # once. The web UI only asks.
+    "GRANT EXECUTE ON FUNCTION relay.relay_request_suggestion(bigint), relay.take_suggestion() "
+    "TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION crm.web_request_suggestion(uuid) TO relance_web",
+    "GRANT SELECT (is_on) ON core.model_switch TO relance_web",
     # The vault reads a note only through a claim that rechecks consent and erasure.
     "GRANT USAGE ON SCHEMA core, knowledge TO relance_vault",
     "GRANT SELECT ON core.compose_deployment TO relance_vault",
@@ -281,7 +287,7 @@ GRANTS = (
     "GRANT USAGE ON SCHEMA core, ingest, crm, knowledge, relay TO relance_backup",
     "GRANT SELECT ON ALL TABLES IN SCHEMA core, ingest, crm, knowledge, relay TO relance_backup",
     "GRANT SELECT ON ALL SEQUENCES IN SCHEMA core, ingest, crm, knowledge, relay TO relance_backup",
-    "REVOKE ALL ON core.web_sessions, relay.drafts FROM relance_backup",
+    "REVOKE ALL ON core.web_sessions, relay.drafts, relay.suggestions FROM relance_backup",
     "GRANT SELECT ON public.alembic_version TO relance_backup",
 )
 
@@ -332,6 +338,11 @@ EXTRACTION_GRANTS = (
     (
         "EXECUTE",
         "FUNCTION relay.waiting_drafts(), relay.finish_draft(uuid, text), relay.refuse_draft(uuid)",
+    ),
+    (
+        "EXECUTE",
+        "FUNCTION relay.waiting_suggestions(), relay.finish_suggestion(uuid, text), "
+        "relay.refuse_suggestion(uuid)",
     ),
 )
 
@@ -444,6 +455,10 @@ def provision(url: str) -> None:
             connection.exec_driver_sql(statement.as_string())
         for grant in worker_grants(extraction=extraction_mode() != "disabled"):
             connection.exec_driver_sql(grant)
+        # The web UI has no model setting: this tells it whether a request would be answered.
+        connection.exec_driver_sql(
+            "UPDATE core.model_switch SET is_on = %s", (extraction_mode() != "disabled",)
+        )
 
     try:
         migrate(url, before=before, after=after)

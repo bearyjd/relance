@@ -193,6 +193,14 @@ async def form(request: Request, fields: set[str], *, max_bytes: int = MAX_FORM)
     return {key: values[key][0] for key in fields}
 
 
+SUGGEST_NOTICES = {
+    "requested": "Writing a suggestion. It will arrive in your Note to Self.",
+    "pending": "A suggestion is already being written. It will arrive in your Note to Self.",
+    "no_chat": "There are no messages in a direct chat with them that is switched on.",
+    "off": "No model is switched on, so there are no suggestions.",
+}
+
+
 def create_app(
     store: IngestStore,
     sessions: Sessions,
@@ -731,6 +739,7 @@ def create_app(
                         page=page,
                         zone=ZONE,
                         tiers=TIERS,
+                        notice=SUGGEST_NOTICES.get(request.query_params.get("suggest", "")),
                     ),
                 ),
             )
@@ -853,6 +862,22 @@ def create_app(
         except ContactUnavailable:
             raise HTTPException(status_code=404, detail="Contact unavailable") from None
         return RedirectResponse(then, 303)
+
+    @app.post("/contacts/{contact}/suggest")
+    async def contact_suggest(request: Request, contact: UUID) -> Response:
+        token, _ = await authorized_form(request, set())
+        if contacts is None:
+            raise HTTPException(status_code=404, detail="Contact unavailable")
+        views = contacts
+        try:
+            code = await asyncio.to_thread(
+                sessions.authorized_write, token, lambda txn: views.suggest(txn, contact)
+            )
+        except ContactUnavailable:
+            raise HTTPException(status_code=404, detail="Contact unavailable") from None
+        # Only a fixed word goes into the address.
+        word = code if code in SUGGEST_NOTICES else "requested"
+        return RedirectResponse(f"/contacts/{contact}?suggest={word}", 303)
 
     @app.post("/contacts/{contact}/circle")
     async def contact_circle(request: Request, contact: UUID) -> Response:

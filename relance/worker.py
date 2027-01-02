@@ -299,6 +299,7 @@ def extraction_job(
 
 def draft_job(url: str, ingest: IngestReader, *, mode: Mode, calls: int) -> Job:
     # As above: only a worker that extracts.
+    from relance.extraction import suggestions
     from relance.extraction.drafts import Drafter, local, simulated
 
     writer: Drafter = (
@@ -306,7 +307,17 @@ def draft_job(url: str, ingest: IngestReader, *, mode: Mode, calls: int) -> Job:
         if mode == "local"
         else simulated(url, ingest, calls=calls)
     )
-    return Job("write_drafts", 5, writer.run)
+    suggester = (
+        suggestions.local(url, ingest, local_model(), calls=calls)
+        if mode == "local"
+        else suggestions.simulated(url, ingest, calls=calls)
+    )
+
+    async def write(now: datetime) -> int:
+        # Replies about items, then messages to people. A failure of one is retried with both.
+        return await writer.run(now) + await suggester.run()
+
+    return Job("write_drafts", 5, write)
 
 
 def from_env() -> FastAPI:

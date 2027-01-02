@@ -46,6 +46,7 @@ FORMS: dict[str, dict[str, str]] = {
     "/contacts/{contact}/circle": {"circle": "work"},
     "/contacts/{contact}/talked": {"seen": ""},
     "/contacts/{contact}/later": {"seen": ""},
+    "/contacts/{contact}/suggest": {},
     "/contacts/{contact}/dismiss-reconnect": {},
     "/contacts/{contact}/profile": dict.fromkeys(PROFILE_FIELDS, ""),
     "/contacts/{contact}/notes": {"subject": "A", "body": "B", "conversation": str(SCOPE)},

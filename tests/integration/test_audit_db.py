@@ -456,7 +456,7 @@ def test_each_command_that_runs_is_recorded_by_verb_alone(world: World) -> None:
     }
     # Drafts are off by default; see the next test. Commands about a listed person are in
     # test_follow_ups_db.
-    person = {Verb.SKIP, Verb.KEY, Verb.IMPORTANT, Verb.CASUAL, Verb.TALKED}
+    person = {Verb.SKIP, Verb.KEY, Verb.IMPORTANT, Verb.CASUAL, Verb.TALKED, Verb.WRITE}
     assert set(Verb) - set(commands) == {Verb.DRAFT} | person
     for verb, command in commands.items():
         replies: list[str] = []

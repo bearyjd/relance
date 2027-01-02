@@ -175,6 +175,7 @@ def test_a_restore_brings_back_every_row_and_body(setup: Setup) -> None:
     after["core.audit_log"] = contents(copy)["core.audit_log"]
     assert before.pop("core.web_sessions") and after.pop("core.web_sessions")
     assert before.pop("relay.drafts") and after.pop("relay.drafts") == []
+    assert before.pop("relay.suggestions") and after.pop("relay.suggestions") == []
     # The deliberate changes: the copy is marked, takes in no conversation, and sweeps the vault.
     assert before.pop("core.settings") != after.pop("core.settings")
     # The switch for new chats goes off; what was purged is still remembered.

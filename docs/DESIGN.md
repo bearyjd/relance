@@ -682,7 +682,7 @@ Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 pass
 ```
 done N | snooze N WHEN | why N | who NAME | open | digest | approve N | reject N
 note TEXT | find QUERY | ignore CONTACT | draft N
-people | skip N | later N | talked N | key N | important N | casual N
+people | skip N | later N | talked N | key N | important N | casual N | write N
 WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 ```
 
@@ -742,6 +742,29 @@ setting, and without it the worker has no right to store a draft.
   until they are reused.
 - **Residual:** a change in the moment between that transaction and the send cannot recall the message, and
   a draft already in Note to Self stays there.
+
+### Suggested messages
+
+`write N`, with a person's number from the follow-up lists, or **Suggest a message** on their page, puts
+a message of one to three sentences in Note to Self, for the owner to edit and send. It needs a model,
+like drafts. There is no recipient anywhere: Relance cannot send it to the person.
+
+1. **Request.** `relay.suggestions` takes the person's enabled direct chat with the newest message, and up
+   to 12 of its newest readable text messages by either side. It notes whether a reply is owed and how
+   long the chat has been quiet. Without such a chat the request is refused, and one person has one
+   request at a time. The web UI only queues it; `core.model_switch`, set at each `migrate`, tells it
+   whether a model is on.
+2. **Writing.** The worker reads those messages through `IngestReader`, adds how you met and how each of
+   you could help, and asks the model on this computer. The prompt treats all of it as data and forbids
+   invented facts. Command-like or over-long answers are discarded. With no readable text and no such
+   notes it writes a fixed opener in English and makes no call. Otherwise the call counts against the
+   [daily limit](#daily-limit-on-model-calls).
+3. **Sending.** As for a draft: the row is deleted as the text is taken, links become `[link]`, and it
+   goes to Note to Self at most once. The relay sees the person's name and the finished text only.
+
+A request ends without text after 5 minutes, or when the chat is turned off (also if turned on again),
+one of its messages is edited or erased, or the person is merged or a merge undone. A purge deletes it.
+The text is stored and cleared as a draft's is, by the same `prune_drafts` job.
 
 ## Knowledge sinks
 
