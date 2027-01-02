@@ -6,7 +6,7 @@ All data is fictional.
 import asyncio
 import json
 import secrets
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx2
@@ -174,7 +174,7 @@ def merge(desk: Desk) -> None:
     ContactBook(desk.world.admin).merge(desk.contact, desk.world.contact(other))
 
 
-CHANGES = {
+CHANGES: dict[str, Callable[[Desk], object]] = {
     "disabled": disable,
     "merged": merge,
     "edited": lambda desk: desk.world.rows("UPDATE ingest.messages SET edited_at = now()"),
