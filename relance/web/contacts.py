@@ -206,6 +206,13 @@ class Contacts:
         }
         now = self._clock()
         traffic = _traffic(connection, direct, identities, now)
+        # Who needs no reply or was put off from the phone.
+        follow = {
+            row["contact_id"]: (row["settled"], row["later_on"])
+            for row in connection.execute(
+                "SELECT contact_id, settled, later_on FROM crm.follow_people()"
+            ).fetchall()
+        }
         people = []
         for row in connection.execute(
             "SELECT contact.id, contact.display_name, COALESCE(pref.vip, false) AS vip "
@@ -217,6 +224,7 @@ class Contacts:
         ).fetchall():
             contact, profile = row["id"], shown[row["id"]]
             seen = traffic.get(contact, _Traffic())
+            settled, later_on = follow.get(contact, (False, None))
             people.append(
                 Person(
                     contact,
@@ -226,7 +234,8 @@ class Contacts:
                     seen.theirs,
                     seen.mine,
                     items.get(contact, 0),
-                    due_on(profile, seen.theirs, seen.mine, day(now)),
+                    due_on(profile, seen.theirs, seen.mine, day(now), later_on),
+                    settled,
                 )
             )
         return draw(people)
@@ -334,7 +343,7 @@ class Contacts:
             seen.recent,
             started.get(False, 0),
             started.get(True, 0),
-            due_on(profile, seen.theirs, seen.mine, day(now)),
+            due_on(profile, seen.theirs, seen.mine, day(now), self._later_on(connection, contact)),
         )
         by_title = sorted(scope, key=lambda row: row["title"])
         return draw(
@@ -350,6 +359,13 @@ class Contacts:
                 self._latest(connection, direct),
             )
         )
+
+    def _later_on(self, connection: Connection, contact: UUID) -> date | None:
+        """The day the owner put them off to from the phone."""
+        found = connection.execute(
+            "SELECT later_on FROM crm.follow_people() WHERE contact_id = %s", (contact,)
+        ).fetchone()
+        return None if found is None else found["later_on"]
 
     def _started(
         self, connection: Connection, chats: list[UUID], owned: set[UUID], now: datetime
@@ -382,6 +398,15 @@ class Contacts:
                 found.append({**message, "channel": chat["channel"]})
         found.sort(key=lambda message: message["sent_at"])
         return found[-LATEST:]
+
+    def contact_for_number(self, connection: Connection, ref: int) -> UUID:
+        """Whose page the short link in a follow-up list opens."""
+        found = connection.execute(
+            "SELECT contact_id FROM crm.follow_ups WHERE ref = %s", (ref,)
+        ).fetchone()
+        if found is None:
+            raise ContactUnavailable
+        return UUID(str(found["contact_id"]))
 
     def save_profile(self, connection: Connection, contact: UUID, profile: Profile) -> None:
         saved = connection.execute(

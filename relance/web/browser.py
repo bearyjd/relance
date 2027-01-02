@@ -747,6 +747,12 @@ def create_app(
     async def item_contact(request: Request, ref: int) -> Response:
         return await show_contact(request, lambda views, tx: views.contact_for_item(tx, ref))
 
+    @app.get("/p/{ref}")
+    async def person_link(
+        request: Request, ref: Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+    ) -> Response:
+        return await show_contact(request, lambda views, tx: views.contact_for_number(tx, ref))
+
     @app.get("/contacts/{contact}")
     async def contact_page(request: Request, contact: UUID) -> Response:
         return await show_contact(request, lambda _views, _tx: contact)

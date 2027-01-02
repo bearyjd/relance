@@ -491,7 +491,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0038:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0039:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -508,6 +508,9 @@ From a version before 22 December 2026 (database revision 0015 or earlier) to re
 - Contacts is now **People**, with a profile for each person that only you fill in (value to you, company,
   role, how you met, tags, notes, how often to reach out or a next date), and a **Reach out** page. Due
   days follow `RELANCE_TIMEZONE`. Nothing reminds you on Signal: open the page.
+- The daily digest and the `people` command list who is waiting on your reply and who is due to hear
+  from you, with `skip N`, `key N`, `important N` and `casual N` to answer from your phone. A tier
+  with no number of days now means 30 (Key), 90 (Important) or 180 (Casual).
 - Message text is erased for good 90 days after Relance stored it, counted from before the upgrade too.
   To keep it longer, set `RELANCE_RETENTION_DAYS` in `.env` **before** you start the new version.
 - Wrong passwords are now counted in the database, so restarting the web service does not reset the limit.

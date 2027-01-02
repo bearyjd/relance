@@ -12,6 +12,7 @@ import psycopg
 
 from relance.logs import log_event
 
+from . import follow_ups
 from .highlights import Composer, Rules
 from .service import MAX_MESSAGE, TAG, NotSent, Relay, RelayUnavailable, utc_now
 from .store import Highlight, RelayStore
@@ -71,6 +72,7 @@ class Scheduler:
                 day_start=self._rules.day_start(now),
                 cap=self._rules.daily_cap,
                 compose=partial(self._composer.compose, kind, now),
+                follow=partial(follow_ups.read, now=now) if kind == "digest" else None,
             )
             if claimed is None:
                 continue

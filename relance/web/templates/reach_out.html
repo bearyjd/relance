@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<p>Due today or overdue, highest tier first. Set how often, or a date, on a person's page.</p>
+<p>Due today or overdue, highest tier first. A tier alone means every 30 days for Key, 90 for Important and 180 for Casual. Set another number of days, or a date, on a person's page.</p>
 {% if people %}
   <ul class="rows">
     {% for person in people %}{% include "_person.html" %}{% endfor %}

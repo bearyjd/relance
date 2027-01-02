@@ -179,6 +179,16 @@ class World:
             cursor = connection.execute(statement.encode(), values)
             return cursor.fetchall() if cursor.description else []
 
+    def no_reply_needed(self) -> None:
+        """Leave everyone out of the lists, for tests about items alone.
+
+        Other test files leave people behind in the shared database.
+        """
+        self.execute(
+            "INSERT INTO crm.follow_ups (contact_id, skipped_upto, later_on) "
+            "SELECT id, 'infinity', '9999-01-01' FROM ingest.contacts"
+        )
+
     def vip(self) -> None:
         self.execute(
             "INSERT INTO crm.contact_prefs (contact_id, vip) VALUES (%s, true)", self.contact
@@ -187,7 +197,7 @@ class World:
 
 CLEAR = (
     "TRUNCATE relay.outbound, relay.outbound_refs, relay.commands, relay.highlights, "
-    "crm.items, knowledge.candidates CASCADE"
+    "crm.follow_ups, crm.items, knowledge.candidates CASCADE"
 )
 
 
@@ -393,6 +403,7 @@ def test_a_relay_that_was_down_at_the_time_sends_the_digest_late(world: World) -
 
 
 def test_an_empty_digest_is_settled_and_does_not_fire_later_that_day(world: World) -> None:
+    world.no_reply_needed()
     world.now = at(7)
     world.run(at(9))
     assert not world.sent and world.execute("SELECT count(*) FROM relay.outbound") == [(0,)]
@@ -459,6 +470,7 @@ def test_clock_changes_neither_repeat_nor_skip_a_digest(
 
 
 def test_a_snoozed_item_is_silent_until_its_wake_time_and_then_open_again(world: World) -> None:
+    world.no_reply_needed()
     ref = world.item(at(-24, day=-9), "Snoozed example", due_at=at(18, day=1))
     world.execute(
         "UPDATE crm.items SET status = 'snoozed', snoozed_until = %s, updated_at = %s "

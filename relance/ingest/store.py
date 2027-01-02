@@ -298,6 +298,9 @@ class IngestStore:
             name = group.get("groupName")
         else:  # The envelope names the sender, who for the owner's own message is the owner.
             name = None if address.from_me else envelope.get("sourceName")
+        if isinstance(name, str):
+            # A lone surrogate cannot be sent to the database and would lose the message.
+            name = name.encode("utf-8", "replace").decode("utf-8")
         row = connection.execute(
             "SELECT ingest.auto_enable_chat(%s, %s, %s) AS id",
             (

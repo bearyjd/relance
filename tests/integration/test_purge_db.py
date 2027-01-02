@@ -74,6 +74,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     "core.settings": "deployment settings, written once by the migration",
     # A day the owner chose. It goes with the rest of the row.
     "crm.contact_profiles": {"next_on"},
+    "crm.follow_ups": {"later_on"},
     "ingest.auto_enable": "the switch for new chats: a flag and a time",
     "ingest.purged_chats": "a digest of a purged chat's Signal ID, which keeps it from returning",
     "core.web_sessions": "the owner's own logins",
@@ -505,6 +506,10 @@ class World:
                     "tags, notes, cadence_days, next_on) "
                     "VALUES (%s, 1, %s, %s, %s, %s::text[], %s, 30, '2026-04-01')",
                     (contact, words, words, words, [words], words),
+                )
+                connection.execute(
+                    "INSERT INTO crm.follow_ups (contact_id, skipped_upto) VALUES (%s, now())",
+                    (contact,),
                 )
             connection.execute(
                 "INSERT INTO ingest.events (type, contact_id) VALUES ('x', %s)",

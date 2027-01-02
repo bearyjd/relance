@@ -314,6 +314,11 @@ service (#69) writes it out.
 | A merge neither copies nor moves a profile; the remaining contact shows its own, else the latest merged one | undo is then exact |
 | Saving a profile adds no audit entry | it is the owner's note, like a contact note, and not a security event |
 | A contact purge deletes the profile in the request itself | it is the owner's text about a person who is to be forgotten |
+| A tier with no number of days means 30, 90 or 180 | setting a tier from the phone is then enough to be reminded |
+| Untiered waits older than 30 days are counted, not listed, and newer waits come first | a backlog must not hide someone who just wrote |
+| A message counts as waiting after 20 hours | yesterday's messages are in the next morning's digest |
+| A reaction of yours counts as an answer; a closing word of theirs is dismissed with `skip N` | the relay reads no message text, so it cannot tell a closer from a question |
+| A person's number is permanent | `skip 2` can never reach someone else because a newer list was sent |
 
 ## Containers (#81, #91, #97)
 
