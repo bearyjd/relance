@@ -145,7 +145,7 @@ class CommandRunner:
         if command.verb == Verb.DRAFT and not self._drafts:
             return Message("ack", "Drafts are unavailable.")
         if command.verb == Verb.WRITE and not self._drafts:
-            return Message("ack", "Suggestions are unavailable: no model is switched on.")
+            return Message("ack", "Suggestions are unavailable: they are switched off.")
         try:
             with connect(self._database_url, row_factory=dict_row) as connection:
                 connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
@@ -411,6 +411,8 @@ class CommandRunner:
         ).fetchone()
         if row is None or row["code"] == "unknown":
             raise Refused(f"There is no person {command.ref}. Send people for the list.")
+        if row["code"] == "off":
+            raise Refused("Suggestions are unavailable: they are switched off.")
         name = clean(row["name"], MAX_NAME)
         if row["code"] == "no_chat":
             raise Refused(

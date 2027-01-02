@@ -506,9 +506,6 @@ class Contacts:
 
     def suggest(self, connection: Connection, contact: UUID) -> str:
         """Queue a suggested message for Note to Self, and say what came of it."""
-        row = connection.execute("SELECT is_on FROM core.model_switch").fetchone()
-        if row is None or not row["is_on"]:
-            return "off"
         row = connection.execute(
             "SELECT crm.web_request_suggestion(%s) AS code", (contact,)
         ).fetchone()

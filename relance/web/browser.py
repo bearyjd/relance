@@ -197,7 +197,7 @@ SUGGEST_NOTICES = {
     "requested": "Writing a suggestion. It will arrive in your Note to Self.",
     "pending": "A suggestion is already being written. It will arrive in your Note to Self.",
     "no_chat": "There are no messages in a direct chat with them that is switched on.",
-    "off": "No model is switched on, so there are no suggestions.",
+    "off": "Suggestions are switched off, so none can be written.",
 }
 
 

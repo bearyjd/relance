@@ -233,7 +233,8 @@ def test_each_consumer_setting_reaches_only_its_own_jobs(
     build = MagicMock(return_value=[])
     monkeypatch.setattr("relance.worker.build_jobs", build)
     from_env()
-    assert build.call_args.kwargs == expected
+    # No model is on here, so nothing is written for either.
+    assert build.call_args.kwargs == {**expected, "writes": False}
 
 
 def test_compose_passes_both_consumer_settings_to_the_worker() -> None:

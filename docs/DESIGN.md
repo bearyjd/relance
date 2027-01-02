@@ -752,9 +752,9 @@ like drafts. There is no recipient anywhere: Relance cannot send it to the perso
 1. **Request.** `relay.suggestions` takes the person's enabled direct chat with the newest message, and up
    to 12 of its newest readable text messages by either side. It notes whether a reply is owed and how
    long the chat has been quiet. Without such a chat the request is refused, and one person has one
-   request at a time. The web UI only queues it; `core.model_switch`, set at each `migrate`, tells it
-   whether a model is on.
-2. **Writing.** The worker reads those messages through `IngestReader`, adds how you met and how each of
+   request at a time. The web UI only queues it. Nothing is queued unless the worker writes
+   suggestions (a model on and `RELANCE_CRM_ENABLED`), which it records in `core.model_switch`.
+2. **Writing.** The worker answers one request each pass, after any drafts. It reads those messages through `IngestReader`, adds how you met and how each of
    you could help, and asks the model on this computer. The prompt treats all of it as data and forbids
    invented facts. Command-like or over-long answers are discarded. With no readable text and no such
    notes it writes a fixed opener in English and makes no call. Otherwise the call counts against the

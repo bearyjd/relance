@@ -23,7 +23,7 @@ from relance.extraction.reader import IngestReader
 from relance.extraction.suggestions import simulated
 from relance.ingest.app import create_app as create_ingest
 from relance.ingest.identity import ContactBook
-from relance.ingest.retention import prune_drafts
+from relance.ingest.retention import prune_drafts, record_writing
 from relance.relay.actions import CommandRunner
 from relance.relay.commands import Command, Verb
 from relance.relay.drafts import deliver_suggestion
@@ -45,6 +45,7 @@ class Desk:
         given.say(self.dana, 2, name="Dana Example")
         self.contact = given.contact(self.dana)
         self.ref = given.number("Dana")
+        record_writing(worker, True)
         given.runner = CommandRunner(given.relay, ORIGIN, drafts=True, clock=lambda: NOW)
 
     def ask(self) -> str:
@@ -154,7 +155,7 @@ def test_no_chat_no_person_and_no_model_are_answered_plainly(desk: Desk) -> None
     assert desk.world.run(Verb.WRITE, 999) == "There is no person 999. Send people for the list."
     off = CommandRunner(desk.world.relay, ORIGIN, clock=lambda: NOW)
     assert off.run(Command(Verb.WRITE, ref=desk.ref, written=NOW), ()).text == (
-        "Suggestions are unavailable: no model is switched on."
+        "Suggestions are unavailable: they are switched off."
     )
     desk.world.ingest.disable(
         desk.world.rows("SELECT id FROM ingest.conversations WHERE enabled")[0][0]
@@ -238,8 +239,11 @@ def test_the_button_only_queues_and_says_what_happened(desk: Desk) -> None:
         assert response.status_code == 303
         return site.get(response.headers["location"])
 
-    assert "No model is switched on" in press() and desk.pending() == []
-    desk.world.rows("UPDATE core.model_switch SET is_on = true")
+    record_writing(desk.worker, False)
+    assert "Suggestions are switched off" in press() and desk.pending() == []
+    assert desk.ask() == "Suggestions are unavailable: they are switched off."
+    assert desk.pending() == []
+    record_writing(desk.worker, True)
     assert "It will arrive in your Note to Self" in press()
     assert "already being written" in press()
     assert desk.write() == 1 and desk.deliver() == [HEAD + OWED]
@@ -268,3 +272,23 @@ def test_the_saved_profile_reaches_neither_relay_nor_web_role(desk: Desk) -> Non
         pytest.raises(psycopg.errors.InsufficientPrivilege),
     ):
         connection.execute("SELECT * FROM relay.take_suggestion()")
+
+
+def test_the_number_of_a_record_merged_away_names_nobody(desk: Desk) -> None:
+    other = desk.world.person("b")
+    desk.world.say(other, 3, name="Dana Other")
+    ContactBook(desk.world.admin).merge(desk.contact, desk.world.contact(other))
+    assert desk.ask() == f"There is no person {desk.ref}. Send people for the list."
+    assert desk.pending() == []
+
+
+def test_requests_are_written_one_at_a_time_and_expired_ones_drop_out(desk: Desk) -> None:
+    for who in ("b", "c"):
+        person = desk.world.person(who)
+        desk.world.say(person, 3, name=f"Robin {who}")
+        desk.world.rows("SELECT crm.web_request_suggestion(%s)", desk.world.contact(person))
+    desk.ask()
+    assert desk.write() == 1
+    assert sorted(done for done, _ in desk.pending()) == [False, False, True]
+    desk.world.rows("UPDATE relay.suggestions SET expires_at = now() WHERE NOT done")
+    assert desk.write() == 0 and len(desk.facts) == 1

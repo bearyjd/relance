@@ -5,8 +5,8 @@ answer is recorded as sent. It names a person and their direct chat, never a rec
 only ever goes to Note to Self. A purge deletes the row. A merge, an undo, a disabled chat and an
 edited or erased message end the request without text.
 
-`core.model_switch` says whether a model is on, so that the web UI, which gets no model setting,
-does not queue a request that nothing would answer.
+`core.model_switch` says whether the worker writes suggestions. The worker records it, as only its
+settings say so, and no request is queued while it is off.
 """
 
 from alembic import op
@@ -16,6 +16,7 @@ revision = "0041"
 down_revision = "0040"
 
 SIGNATURES = (
+    "core.record_model_switch(boolean)",
     "relay.suggestion_version(uuid[])",
     "relay.suggestion_current(relay.suggestions)",
     "relay.request_suggestion(uuid)",
@@ -47,6 +48,12 @@ def upgrade() -> None:
         )
     """)
     op.execute("INSERT INTO core.model_switch DEFAULT VALUES")
+    op.execute("""
+        CREATE FUNCTION core.record_model_switch(writes boolean) RETURNS void
+        LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+            UPDATE core.model_switch SET is_on = writes WHERE is_on IS DISTINCT FROM writes
+        $$
+    """)
     op.execute("""
         CREATE UNLOGGED TABLE relay.suggestions (
             id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -101,6 +108,9 @@ def upgrade() -> None:
             chat record;
             chosen uuid[];
         BEGIN
+            IF NOT (SELECT switch.is_on FROM core.model_switch switch) THEN
+                RETURN 'off';
+            END IF;
             -- As a purge request locks it, so neither passes the other.
             PERFORM ingest.web_lock_contacts(ARRAY[contact_key]);
             IF NOT EXISTS (SELECT 1 FROM ingest.contacts
@@ -164,7 +174,13 @@ def upgrade() -> None:
             SELECT kept.contact_id INTO key FROM crm.follow_ups kept WHERE kept.ref = person;
             SELECT contact.display_name INTO shown FROM ingest.contacts contact
              WHERE contact.id = key;
-            IF shown IS NULL THEN
+            -- A record merged away is in no follow-up list, so its number names nobody.
+            IF shown IS NULL OR (
+                EXISTS (SELECT 1 FROM ingest.merge_log log
+                         WHERE log.source_contact_id = key AND log.undone_at IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM ingest.identities identity
+                                 WHERE identity.contact_id = key)
+            ) THEN
                 RETURN QUERY SELECT 'unknown'::text, ''::text;
                 RETURN;
             END IF;

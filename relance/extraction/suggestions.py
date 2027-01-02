@@ -96,8 +96,12 @@ class Suggester:
         self._model = model
 
     async def run(self) -> int:
-        """Answer every waiting request once. A failure answers it too, without a suggestion."""
-        requests = await asyncio.to_thread(self._waiting)
+        """Answer the oldest waiting request. A failure answers it too, without a suggestion.
+
+        One at a time: a model call can take minutes, and `draft N` requests expire. The job runs
+        drafts before the next one, and requests that expired meanwhile are no longer returned.
+        """
+        requests = (await asyncio.to_thread(self._waiting))[:1]
         for request in requests:
             try:
                 reply = await self._write(request)

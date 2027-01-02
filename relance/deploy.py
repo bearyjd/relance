@@ -274,7 +274,8 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION relay.relay_request_suggestion(bigint), relay.take_suggestion() "
     "TO relance_relay",
     "GRANT EXECUTE ON FUNCTION crm.web_request_suggestion(uuid) TO relance_web",
-    "GRANT SELECT (is_on) ON core.model_switch TO relance_web",
+    # Only the worker's settings say whether it writes what is asked for.
+    "GRANT EXECUTE ON FUNCTION core.record_model_switch(boolean) TO relance_worker",
     # The vault reads a note only through a claim that rechecks consent and erasure.
     "GRANT USAGE ON SCHEMA core, knowledge TO relance_vault",
     "GRANT SELECT ON core.compose_deployment TO relance_vault",
@@ -455,10 +456,6 @@ def provision(url: str) -> None:
             connection.exec_driver_sql(statement.as_string())
         for grant in worker_grants(extraction=extraction_mode() != "disabled"):
             connection.exec_driver_sql(grant)
-        # The web UI has no model setting: this tells it whether a request would be answered.
-        connection.exec_driver_sql(
-            "UPDATE core.model_switch SET is_on = %s", (extraction_mode() != "disabled",)
-        )
 
     try:
         migrate(url, before=before, after=after)
