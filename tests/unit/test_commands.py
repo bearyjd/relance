@@ -48,6 +48,7 @@ EXAMPLES = {
     "key 2": Command(Verb.KEY, ref=2),
     "important 2": Command(Verb.IMPORTANT, ref=2),
     "casual 2": Command(Verb.CASUAL, ref=2),
+    "talked 2": Command(Verb.TALKED, ref=2),
 }
 
 

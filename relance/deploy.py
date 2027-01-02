@@ -154,6 +154,13 @@ GRANTS = (
     # Who needs no reply, and the number behind a person's short link.
     "GRANT SELECT ON crm.follow_ups TO relance_web",
     "GRANT EXECUTE ON FUNCTION crm.follow_people() TO relance_web",
+    # Circles, "we talked", later and the weekly reconnect. One person's number, still
+    # encrypted, is for a link that opens their Signal chat.
+    "GRANT EXECUTE ON FUNCTION ingest.web_signal_number(uuid), crm.web_set_circle(uuid, text), "
+    "crm.web_save_help(uuid, text, text), crm.web_talked(uuid, timestamptz, timestamptz), "
+    "crm.web_later(uuid, date, timestamptz), crm.follow_snoozed(date), "
+    "crm.reconnect(date, timestamptz), "
+    "crm.web_dismiss_reconnect(date, uuid) TO relance_web",
     "GRANT EXECUTE ON FUNCTION knowledge.web_add_contact_note(uuid, uuid, text, text) "
     "TO relance_web",
     # Decisions and notes are written only by knowledge.decide_candidate. Remove any broader
@@ -248,6 +255,9 @@ GRANTS = (
     "GRANT EXECUTE ON FUNCTION crm.follow_people(), crm.relay_number_people(uuid[]), "
     "crm.relay_skip(bigint, timestamptz), crm.relay_set_tier(bigint, integer), "
     "crm.relay_put_off(bigint, date) TO relance_relay",
+    "GRANT EXECUTE ON FUNCTION crm.relay_talked(bigint, timestamptz), crm.follow_snoozed(date), "
+    "crm.follow_vips(), crm.reconnect(date, timestamptz), "
+    "crm.relay_dismiss_reconnect(date, bigint) TO relance_relay",
     "GRANT SELECT ON core.compose_deployment TO relance_relay",
     "GRANT SELECT, INSERT (type), UPDATE (sent_ts_ms) ON relay.outbound TO relance_relay",
     "GRANT SELECT, INSERT ON relay.outbound_refs TO relance_relay",

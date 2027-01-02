@@ -308,6 +308,10 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
         assert [name for (name,) in callable_] == [
             "core.relay_audit_command",
             "crm.follow_people",
+            "crm.follow_snoozed",
+            "crm.follow_vips",
+            "crm.reconnect",
+            "crm.relay_dismiss_reconnect",
             "crm.relay_items",
             "crm.relay_lock_item",
             "crm.relay_number_people",
@@ -315,6 +319,7 @@ def test_the_relay_role_reaches_only_its_own_records(relay_url: str) -> None:
             "crm.relay_save_item",
             "crm.relay_set_tier",
             "crm.relay_skip",
+            "crm.relay_talked",
             "crm.relay_toggle_ignored",
             "ingest.relay_contacts",
             "knowledge.relay_add_note",

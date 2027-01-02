@@ -65,3 +65,36 @@ h1, h2, .rows li, .messages li, main p, main a { overflow-wrap: anywhere; }
   .messages .outgoing { margin-left: 1rem; }
   .messages .incoming { margin-right: 1rem; }
 }
+/* The home lanes and a person's actions. */
+.menu { position: relative; }
+.menu summary { cursor: pointer; padding: .45rem 0; }
+.menu > div { position: absolute; right: 0; z-index: 1; display: grid; gap: .2rem; min-width: 11rem; padding: .6rem 1rem; background: #173a33; border: 1px solid #3d554c; border-radius: .6rem; }
+.menu > div a { padding: .45rem 0; }
+.cards { list-style: none; margin: 0; padding: 0; }
+.card { display: flex; gap: .75rem; align-items: center; margin: .5rem 0; padding: .7rem .8rem; background: white; border: 1px solid #d1dbd7; border-radius: .7rem; color: inherit; text-decoration: none; }
+.card .body { display: grid; min-width: 0; flex: 1; }
+.card .name { font-weight: 700; justify-self: start; }
+.line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #4b625b; font-size: .9rem; }
+.tags { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-top: .25rem; font-size: .78rem; }
+.tag { border: 1px solid #7e948b; border-radius: 1rem; padding: 0 .5rem; }
+.tag.reply { background: #8a4b08; border-color: #8a4b08; color: white; }
+.tag.reach { background: var(--accent); border-color: var(--accent); color: white; }
+.status { margin-left: auto; color: #4b625b; }
+.avatar { flex: none; display: grid; place-items: center; width: 2.75rem; height: 2.75rem; overflow: hidden; border-radius: 50%; font-weight: 700; color: white; background: #5b6b66; }
+.circle-personal { background: #8b3d72; }
+.circle-work { background: #2f5f9e; }
+.circle-network { background: #7a5b12; }
+.count { font-weight: 400; font-size: .9rem; color: #4b625b; }
+.empty { color: #4b625b; font-size: .9rem; }
+.more summary, .edit summary { cursor: pointer; padding: .6rem 0; }
+.who { display: flex; gap: .75rem; align-items: center; }
+.actions, .chips { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .75rem 0; }
+.actions button, .actions .button, .chips button { min-height: 2.75rem; }
+.button { display: inline-flex; align-items: center; padding: .45rem .8rem; border-radius: .5rem; background: var(--accent); color: white; text-decoration: none; }
+.chips button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: white; }
+.kept { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (prefers-color-scheme: dark) {
+  .card { background: #172822; border-color: #3d554c; }
+  .line, .status, .count, .empty { color: #a4bdb3; }
+  .button { color: white; }
+}

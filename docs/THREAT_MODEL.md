@@ -19,6 +19,11 @@ One user, one homelab. The assets are other people's messages, your account, and
 | Logs | journal | no bodies, names or numbers | host users with journal access |
 | Labelled message text, only if you use the labelling page | `data/eval/labelled.jsonl` in the checkout | **none from Relance: plain text**; file mode 0600, disk encryption, gitignored | the file's owner and host root; the web service while the page is on; whatever syncs or backs up the checkout |
 
+The web service shows one stored phone number at a time, for the "Open in Signal" link on a
+person's page. Its role cannot read the table of numbers: a database function hands it one
+contact's encrypted number, only if they have an enabled direct Signal chat, and it decrypts it with
+the field key. A compromised web service could ask for each contact in turn.
+
 ## What leaves the box
 
 | Flow | Content | Control |

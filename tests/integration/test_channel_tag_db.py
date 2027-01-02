@@ -281,7 +281,7 @@ def test_every_web_view_marks_whatsapp_rows(world: World, tmp_path: Path) -> Non
         )
         title = "[WA] Dana Fictive</a>"
         summary = "[WA] Send the example draft"
-        for path in ("/", "/label", "/items", f"/i/{item}", "/knowledge"):
+        for path in ("/conversations", "/label", "/items", f"/i/{item}", "/knowledge"):
             assert title in page(path), path
         assert summary in page("/items") and summary in page(f"/i/{item}")
         assert "[WA] Example pending subject" in page("/knowledge")

@@ -42,6 +42,7 @@ class Verb(StrEnum):
     KEY = "key"
     IMPORTANT = "important"
     CASUAL = "casual"
+    TALKED = "talked"
 
 
 class Quoted(StrEnum):
@@ -56,7 +57,7 @@ class Quoted(StrEnum):
 BARE = frozenset({Verb.OPEN, Verb.DIGEST, Verb.PEOPLE})
 NUMBERED = frozenset({Verb.DONE, Verb.WHY, Verb.APPROVE, Verb.REJECT, Verb.DRAFT})
 # A person's number never changes, so it is always typed, quoted reply or not.
-PERSONAL = frozenset({Verb.SKIP, Verb.KEY, Verb.IMPORTANT, Verb.CASUAL})
+PERSONAL = frozenset({Verb.SKIP, Verb.KEY, Verb.IMPORTANT, Verb.CASUAL, Verb.TALKED})
 ALIASES = {"later": Verb.SKIP.value}
 TEXTUAL = frozenset({Verb.WHO, Verb.NOTE, Verb.FIND, Verb.IGNORE})
 

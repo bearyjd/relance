@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from typing import LiteralString
 from uuid import UUID
 
 import psycopg
@@ -10,7 +11,7 @@ from psycopg import sql
 from psycopg.rows import DictRow
 
 from relance.crm.items import source_revisions
-from relance.crm.people import Person, Profile, day, due_on
+from relance.crm.people import Person, Profile, day, due_on, latest, week_of
 from relance.db import audit
 from relance.extraction.schedule import ZONE
 from relance.ingest.store import IngestStore
@@ -18,6 +19,8 @@ from relance.ingest.store import IngestStore
 Connection = psycopg.Connection[DictRow]
 
 RECENT_DAYS = 90
+# How long "later" on a person's page puts them off.
+LATER = timedelta(days=7)
 # Silence after which the next message starts a new exchange.
 QUIET = timedelta(days=1)
 LATEST = 5
@@ -63,12 +66,101 @@ class ContactPage:
     merged: list[Profile] = field(default_factory=list, repr=False)
     facts: Facts = field(default_factory=Facts)
     messages: list[DictRow] = field(default_factory=list, repr=False)
+    # Who they are to the lists: waiting, due, when last talked with.
+    person: Person | None = None
+    # Their latest message as the page was drawn: "we talked" and "later" answer no further.
+    seen: datetime | None = None
+    # A link that opens their Signal chat and sends nothing.
+    signal: str = field(default="", repr=False)
+
+
+@dataclass
+class _Follow:
+    """What was answered or put off outside the chats, for one person."""
+
+    settled: bool = False
+    later_on: date | None = None
+    ignored: bool = False
+    since: datetime | None = None
+    last_theirs: datetime | None = None
+
+
+def _follow(connection: Connection, only: UUID | None = None) -> dict[UUID, _Follow]:
+    return {
+        row["contact_id"]: _Follow(
+            row["settled"],
+            row["later_on"],
+            row["ignored"],
+            row["waiting_since"],
+            row["theirs_sent"],
+        )
+        for row in connection.execute(
+            "SELECT contact_id, settled, later_on, ignored, waiting_since, theirs_sent "
+            "FROM crm.follow_people() WHERE %(only)s::uuid IS NULL OR contact_id = %(only)s",
+            {"only": only},
+        ).fetchall()
+    }
+
+
+def _talked(connection: Connection) -> dict[UUID, datetime]:
+    return {
+        row["contact_id"]: row["talked_at"]
+        for row in connection.execute(
+            "SELECT contact_id, talked_at FROM crm.follow_ups WHERE talked_at IS NOT NULL"
+        ).fetchall()
+    }
+
+
+def _snoozed(connection: Connection, today: date) -> dict[UUID, tuple[datetime, date | None]]:
+    return {
+        row["contact_id"]: (row["upto"], row["until"])
+        for row in connection.execute("SELECT * FROM crm.follow_snoozed(%s)", (today,)).fetchall()
+    }
+
+
+def _person(
+    contact: UUID,
+    name: str,
+    vip: bool,
+    profile: Profile,
+    seen: "_Traffic",
+    follow: _Follow,
+    talked: datetime | None,
+    snoozed: tuple[datetime, date | None] | None,
+    open_items: int,
+    today: date,
+) -> Person:
+    # A talk counts as the owner's latest word for when they are next due.
+    due = due_on(profile, seen.theirs, latest(seen.mine, talked), today, follow.later_on)
+    until, kept = None, False
+    if snoozed is not None:
+        upto, day_back = snoozed
+        kept = follow.since is not None and follow.since <= upto
+        if day_back is not None:
+            if follow.last_theirs is not None and follow.last_theirs <= upto:
+                until = day_back
+    return Person(
+        contact,
+        name,
+        vip,
+        profile,
+        seen.theirs,
+        seen.mine,
+        open_items,
+        due,
+        follow.settled,
+        follow.since,
+        talked,
+        until,
+        follow.ignored,
+        kept,
+    )
 
 
 def _profiles(connection: Connection) -> dict[UUID, Profile]:
     rows = connection.execute(
-        "SELECT contact_id, tier, company, role, met, tags, notes, cadence_days, next_on "
-        "FROM crm.contact_profiles"
+        "SELECT contact_id, tier, company, role, met, tags, notes, cadence_days, next_on, "
+        "circle, they_help, i_help FROM crm.contact_profiles"
     ).fetchall()
     return {row.pop("contact_id"): Profile(**{**row, "tags": tuple(row["tags"])}) for row in rows}
 
@@ -122,8 +214,9 @@ def _traffic(
     rows: dict[UUID, list[DictRow]] = {}
     for row in connection.execute(
         """
-        -- A sender sets the time; one far ahead would overflow a due date.
-        SELECT conversation_id, author_identity_id, from_me, max(least(sent_at, now())) AS last,
+        -- A sender sets the time, so none counts as later than when it was stored.
+        SELECT conversation_id, author_identity_id, from_me,
+               max(least(sent_at, stored_at, now())) AS last,
                count(*) FILTER (WHERE sent_at >= %s) AS recent
           FROM ingest.messages
          WHERE conversation_id = ANY(%s) AND erased_reason IS DISTINCT FROM 'remote'
@@ -206,13 +299,10 @@ class Contacts:
         }
         now = self._clock()
         traffic = _traffic(connection, direct, identities, now)
-        # Who needs no reply or was put off from the phone.
-        follow = {
-            row["contact_id"]: (row["settled"], row["later_on"])
-            for row in connection.execute(
-                "SELECT contact_id, settled, later_on FROM crm.follow_people()"
-            ).fetchall()
-        }
+        # Who needs no reply or was put off.
+        follow = _follow(connection)
+        talked = _talked(connection)
+        snoozed = _snoozed(connection, self.today())
         people = []
         for row in connection.execute(
             "SELECT contact.id, contact.display_name, COALESCE(pref.vip, false) AS vip "
@@ -223,19 +313,18 @@ class Contacts:
             (listed,),
         ).fetchall():
             contact, profile = row["id"], shown[row["id"]]
-            seen = traffic.get(contact, _Traffic())
-            settled, later_on = follow.get(contact, (False, None))
             people.append(
-                Person(
+                _person(
                     contact,
                     row["display_name"],
                     row["vip"],
                     profile,
-                    seen.theirs,
-                    seen.mine,
+                    traffic.get(contact, _Traffic()),
+                    follow.get(contact, _Follow()),
+                    latest(*(talked.get(each) for each in (contact, *merged(contact)))),
+                    snoozed.get(contact),
                     items.get(contact, 0),
-                    due_on(profile, seen.theirs, seen.mine, day(now), later_on),
-                    settled,
+                    day(now),
                 )
             )
         return draw(people)
@@ -277,7 +366,8 @@ class Contacts:
             ).fetchall()
         }
         profiles = _profiles(connection)
-        profile, merged = _shown(contact, profiles, _merged(connection, owners)(contact))
+        family = _merged(connection, owners)(contact)
+        profile, merged = _shown(contact, profiles, family)
         if not scope and not profile.filled and contact not in profiles:
             raise ContactUnavailable
         ids = [row["id"] for row in scope]
@@ -337,13 +427,28 @@ class Contacts:
         chats = {row["id"] for row in direct}
         seen = _traffic(connection, {contact: chats}, {contact: owned}, now)[contact]
         started = self._started(connection, list(chats), owned, now)
+        talked = _talked(connection)
+        # Read before the messages, so one that arrives meanwhile is never counted as seen.
+        follow = _follow(connection, contact).get(contact, _Follow())
+        current = _person(
+            contact,
+            person["display_name"],
+            person["vip"],
+            profile,
+            seen,
+            follow,
+            latest(*(talked.get(each) for each in (contact, *family))),
+            _snoozed(connection, day(now)).get(contact),
+            sum(item["status"] in ("open", "snoozed") for item in items),
+            day(now),
+        )
         facts = Facts(
             seen.theirs,
             seen.mine,
             seen.recent,
             started.get(False, 0),
             started.get(True, 0),
-            due_on(profile, seen.theirs, seen.mine, day(now), self._later_on(connection, contact)),
+            current.due,
         )
         by_title = sorted(scope, key=lambda row: row["title"])
         return draw(
@@ -357,15 +462,70 @@ class Contacts:
                 merged,
                 facts,
                 self._latest(connection, direct),
+                current,
+                follow.last_theirs,
+                self._signal_link(connection, contact, direct),
             )
         )
 
-    def _later_on(self, connection: Connection, contact: UUID) -> date | None:
-        """The day the owner put them off to from the phone."""
+    def _signal_link(self, connection: Connection, contact: UUID, direct: list[DictRow]) -> str:
+        """Signal's own link to a chat by phone number. Opening it sends nothing.
+
+        Only a number Signal gave for them is used, and only if they have an enabled direct chat.
+        """
+        if self._store is None or not any(row["channel"] == "signal" for row in direct):
+            return ""
         found = connection.execute(
-            "SELECT later_on FROM crm.follow_people() WHERE contact_id = %s", (contact,)
+            "SELECT * FROM ingest.web_signal_number(%s)", (contact,)
         ).fetchone()
-        return None if found is None else found["later_on"]
+        if found is None:
+            return ""
+        number = self._store.number(
+            found["identity_id"], found["number_enc"], key_version=found["key_version"]
+        )
+        return "" if number is None else f"https://signal.me/#p/{number}"
+
+    def now(self) -> datetime:
+        return self._clock()
+
+    def reconnect(self, connection: Connection) -> UUID | None:
+        """This week's person to get back in touch with, picking one if none is picked yet.
+
+        Run in a transaction of its own: it locks the contact it picks.
+        """
+        found = connection.execute(
+            "SELECT crm.reconnect(%s, %s) AS contact_id",
+            (week_of(self.today()), self._clock()),
+        ).fetchone()
+        return None if found is None or found["contact_id"] is None else found["contact_id"]
+
+    def dismiss_reconnect(self, connection: Connection, contact: UUID) -> None:
+        connection.execute(
+            "SELECT crm.web_dismiss_reconnect(%s, %s)", (week_of(self.today()), contact)
+        )
+
+    def set_circle(self, connection: Connection, contact: UUID, circle: str) -> None:
+        self._done(connection, "SELECT crm.web_set_circle(%s, %s) AS done", (contact, circle))
+
+    def talked(self, connection: Connection, contact: UUID, seen: datetime | None) -> None:
+        self._done(
+            connection,
+            "SELECT crm.web_talked(%s, %s, %s) AS done",
+            (contact, self._clock(), seen),
+        )
+
+    def later(self, connection: Connection, contact: UUID, seen: datetime | None) -> None:
+        self._done(
+            connection,
+            "SELECT crm.web_later(%s, %s, %s) AS done",
+            (contact, self.today() + LATER, seen),
+        )
+
+    @staticmethod
+    def _done(connection: Connection, query: LiteralString, values: tuple[object, ...]) -> None:
+        row = connection.execute(query, values).fetchone()
+        if row is None or not row["done"]:
+            raise ContactUnavailable
 
     def _started(
         self, connection: Connection, chats: list[UUID], owned: set[UUID], now: datetime
@@ -426,6 +586,11 @@ class Contacts:
         ).fetchone()
         if saved is None or not saved["saved"]:
             raise ContactUnavailable
+        self._done(
+            connection,
+            "SELECT crm.web_save_help(%s, %s, %s) AS done",
+            (contact, profile.they_help, profile.i_help),
+        )
 
     def contact_for_item(self, connection: Connection, ref: int) -> UUID:
         if not 1 <= ref <= 2**63 - 1:

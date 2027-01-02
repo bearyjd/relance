@@ -14,7 +14,7 @@ from psycopg.rows import DictRow, dict_row
 
 from relance.channels import channel_tag
 from relance.crm.items import Action, InvalidTransition, ItemState, plan_transition
-from relance.crm.people import DEFAULT_CADENCE, TIERS
+from relance.crm.people import DEFAULT_CADENCE, TIERS, week_of
 
 from . import follow_ups
 from .commands import Command, Quoted, Verb
@@ -173,6 +173,8 @@ class CommandRunner:
                 return self._people(connection)
             case Verb.SKIP:
                 return self._skip(connection, command)
+            case Verb.TALKED:
+                return self._talked(connection, command)
             case Verb.KEY | Verb.IMPORTANT | Verb.CASUAL:
                 return self._tier(connection, command)
         if command.text is None:
@@ -323,6 +325,15 @@ class CommandRunner:
     def _skip(self, connection: Connection, command: Command) -> Message:
         if command.written is None:
             raise ValueError("A typed command needs the time it was written")
+        today = self._clock().astimezone(ZONE).date()
+        picked = connection.execute(
+            "SELECT * FROM crm.relay_dismiss_reconnect(%s, %s)", (week_of(today), command.ref)
+        ).fetchone()
+        if picked is not None:
+            text = f"Left out of reconnect: {clean(picked['name'], MAX_NAME)}."
+            if picked["waiting"]:
+                text += f" They have written; if no reply is needed, send skip {command.ref} again."
+            return Message("ack", text)
         row = connection.execute(
             "SELECT * FROM crm.relay_skip(%s, %s)", (command.ref, command.written)
         ).fetchone()
@@ -356,6 +367,24 @@ class CommandRunner:
             "ack",
             f"Put off. {name} will be on the reach out list again on {until.day} {until:%b %Y}.",
         )
+
+    def _talked(self, connection: Connection, command: Command) -> Message:
+        if command.written is None:
+            raise ValueError("A typed command needs the time it was written")
+        row = connection.execute(
+            "SELECT * FROM crm.relay_talked(%s, %s)", (command.ref, command.written)
+        ).fetchone()
+        if row is None:
+            raise Refused(f"There is no person {command.ref}. Send people for the list.")
+        text = f"Noted: you talked with {clean(row['name'], MAX_NAME)}."
+        listed = connection.execute(
+            "SELECT * FROM crm.follow_people() WHERE contact_id = %s", (row["contact_id"],)
+        ).fetchone()
+        today = self._clock().astimezone(ZONE).date()
+        due = None if listed is None else follow_ups.person_from(listed, today).due
+        if due is not None:
+            text += f" Reach out again on {due.day} {due:%b %Y}."
+        return Message("ack", text)
 
     def _tier(self, connection: Connection, command: Command) -> Message:
         tier = next(key for key, name in TIERS.items() if name.lower() == command.verb.value)

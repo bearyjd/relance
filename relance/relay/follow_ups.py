@@ -1,11 +1,13 @@
 """Who is waiting on the owner, and who is due to hear from them, as lines for a phone.
 
+The daily list on Mondays, and `people` any day, also name the week's one person to reconnect with.
+
 Only names, tiers and dates are read, never message text. The one link in a line is to that
 person's page on the owner's own web UI.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,7 +16,16 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
-from relance.crm.people import TIERS, Person, Profile, day, due_on, reach_out, waiting_on_me
+from relance.crm.people import (
+    TIERS,
+    Person,
+    Profile,
+    day,
+    due_on,
+    reach_out,
+    waiting_on_me,
+    week_of,
+)
 
 from .highlights import plain
 
@@ -31,6 +42,7 @@ class FollowUps:
     due: tuple[Person, ...] = ()
     # The number the owner types, for each person who can be shown.
     numbers: Mapping[UUID, int] = field(default_factory=dict)
+    reconnect: Person | None = None
 
 
 def _since(person: Person, now: datetime) -> datetime:
@@ -39,7 +51,9 @@ def _since(person: Person, now: datetime) -> datetime:
 
 def _split(waiting: tuple[Person, ...], now: datetime) -> tuple[list[Person], int]:
     """Those who get a line, and how many are too old for one."""
-    listed = [p for p in waiting if p.profile.tier or now - _since(p, now) <= OLD_AFTER]
+    listed = [
+        p for p in waiting if p.profile.tier or p.vip or p.kept or now - _since(p, now) <= OLD_AFTER
+    ]
     return listed, len(waiting) - len(listed)
 
 
@@ -55,10 +69,24 @@ def person_from(row: Mapping[str, Any], today: date) -> Person:
         due=due_on(profile, row["last_theirs"], row["last_mine"], today, row["later_on"]),
         settled=row["settled"],
         since=row["waiting_since"],
+        ignored=row["ignored"],
     )
 
 
-def read(connection: psycopg.Connection[Any], now: datetime) -> FollowUps:
+def put_off_replies(
+    connection: psycopg.Connection[Any], today: date
+) -> dict[UUID, tuple[datetime, date | None]]:
+    """Up to which message each person's reply was put off, and until when if it still is."""
+    with connection.cursor(row_factory=dict_row) as cursor:
+        return {
+            row["contact_id"]: (row["upto"], row["until"])
+            for row in cursor.execute("SELECT * FROM crm.follow_snoozed(%s)", (today,))
+        }
+
+
+def read(
+    connection: psycopg.Connection[Any], now: datetime, *, mondays_only: bool = False
+) -> FollowUps:
     """Read both lists, and give a number to everyone who may be shown."""
     today = day(now)
     people = []
@@ -66,15 +94,39 @@ def read(connection: psycopg.Connection[Any], now: datetime) -> FollowUps:
         for row in cursor.execute("SELECT * FROM crm.follow_people()"):
             if row["reachable"] and not row["ignored"]:
                 people.append(person_from(row, today))
-        waiting = tuple(waiting_on_me(people, now))
+        later = put_off_replies(connection, today)
+        vips = {row["vip"] for row in cursor.execute("SELECT crm.follow_vips() AS vip")}
+        unanswered = []
+        for person in people:
+            upto, until = later.get(person.id, (None, None))
+            if upto is not None and until is not None:
+                if _covers(upto, person):
+                    continue
+            kept = upto is not None and person.since is not None and person.since <= upto
+            unanswered.append(replace(person, vip=person.id in vips, kept=kept))
+        waiting = tuple(waiting_on_me(unanswered, now))
         # Someone whose message is unanswered is not also asked to be written to.
         due = tuple(reach_out((person for person in people if not person.waiting), today))
+        reconnect = None
+        if not mondays_only or today.weekday() == 0:
+            picked = cursor.execute(
+                "SELECT crm.reconnect(%s, %s) AS contact_id", (week_of(today), now)
+            ).fetchone()
+            if picked is not None:
+                reconnect = next((p for p in people if p.id == picked["contact_id"]), None)
         shown = [person.id for person in (*_split(waiting, now)[0][:LISTED], *due[:LISTED])]
+        if reconnect is not None:
+            shown.append(reconnect.id)
         numbers = {}
         if shown:
             for row in cursor.execute("SELECT * FROM crm.relay_number_people(%s)", (shown,)):
                 numbers[row["contact_id"]] = row["ref"]
-    return FollowUps(now, waiting, due, numbers)
+    return FollowUps(now, waiting, due, numbers, reconnect)
+
+
+def _covers(upto: datetime, person: Person) -> bool:
+    """Whether a put-off reply still covers their newest message."""
+    return person.last_theirs is not None and person.last_theirs <= upto
 
 
 def page_origin(origin: str) -> str | None:
@@ -100,7 +152,13 @@ def _lines(people: FollowUps, origin: str | None, cap: int) -> str:
     lines: list[str] = []
     waiting, older = _split(people.waiting, people.now)
     for title, rows, old, when, more in (
-        ("Waiting on you (skip N: no reply needed)", waiting, older, _waiting, "?show=waiting"),
+        (
+            "Waiting on you (skip N: no reply needed; talked N: we talked)",
+            waiting,
+            older,
+            _waiting,
+            "?show=waiting&sort=reply",
+        ),
         (
             "Reach out (skip N: later; key N, important N, casual N set the tier)",
             people.due,
@@ -125,6 +183,14 @@ def _lines(people: FollowUps, origin: str | None, cap: int) -> str:
             lines.append(f"and {hidden} more{link}")
         if old:
             lines.append(f"and {old} older{link}")
+    picked = people.reconnect
+    if picked is not None and picked.id in people.numbers:
+        number = people.numbers[picked.id]
+        lines.append("Reconnect this week (skip N: not this week; talked N: we talked):")
+        quiet = f", quiet since {day(picked.last):%b %Y}" if picked.last else ""
+        lines.append(f"{number}. {plain(picked.name, MAX_NAME)}{quiet}")
+        if origin:
+            lines.append(f"{origin}/p/{number}")
     return "\n".join(lines)
 
 

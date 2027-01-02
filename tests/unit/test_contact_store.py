@@ -34,6 +34,8 @@ def database(contact: UUID, scope: dict[str, Any]) -> MagicMock:
         "SELECT DISTINCT contact_id": [{"contact_id": contact}],
         "FROM crm.contact_profiles": [],
         "FROM crm.follow_people()": [],
+        "FROM crm.follow_ups": [],
+        "FROM crm.follow_snoozed(": [],
         "FROM ingest.merge_log": [],
         "FROM knowledge.notes": [
             {"subject": "Synthetic note", "body": "Private fixture", "conversation_id": None}
@@ -41,7 +43,7 @@ def database(contact: UUID, scope: dict[str, Any]) -> MagicMock:
         "SELECT identity.contact_id, count(*)": [{"contact_id": contact, "open": 2}],
         "SELECT item.id, item.ref": [],
         "SELECT item.id AS item_id": [],
-        "max(least(sent_at, now())) AS last": [
+        "max(least(sent_at, stored_at, now())) AS last": [
             {
                 "conversation_id": scope["id"],
                 "author_identity_id": identity,

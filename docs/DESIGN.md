@@ -527,12 +527,22 @@ audit log may keep the IDs of purged conversations and contacts, and the test ch
 
 ## People
 
+`/`, the page after signing in, is three lanes of cards: **Overdue**, **This week** and **Later**.
+A card shows initials, the name, one line from the profile, whether it is **Your reply** or **Reach
+out**, the circle and how late. A reply owed for more than 7 days, or a due date gone by, is
+overdue; a newer wait (after 20 hours) or a date within 7 days is this week. A wait older than 30
+days is only counted if the person has no tier, circle or VIP mark and it was never put off with
+Later. "Show more" ends with a link to People sorted with replies owed first. In each lane the circles take turns, each in
+the order of tier and lateness, so that one cannot crowd out another. Four cards show, with 30 more
+behind "Show more". The old list of conversations is at `/conversations`.
+
 `/contacts` lists the people with a message in an enabled conversation or a filled profile, 50 a
 page, searched by name, company or tag, filtered and sorted. `/contacts/reach-out` lists who is due.
 `/contacts/{contact}` shows one person. No model is involved.
 
-- **Profile.** `crm.contact_profiles` holds only what the owner types: a tier (1 Key, 2 Important,
-  3 Casual), company, role, how they met, tags, notes, "reach out every N days" and a next date. The
+- **Profile.** `crm.contact_profiles` holds only what the owner types: a circle (personal, work or
+  network, one tap on the person's page), how they could help and how the owner could help, a tier
+  (1 Key, 2 Important, 3 Casual), company, role, how they met, tags, notes, "reach out every N days" and a next date. The
   web role reads it and writes it through `crm.web_save_profile`. It is never logged, not in the
   audit log, and no model reads it. It is stored like notes, not encrypted by the field key, and
   [backups](#backups) hold it.
@@ -553,6 +563,26 @@ page, searched by name, company or tag, filtered and sorted. `/contacts/reach-ou
 - **Disabled conversations** contribute nothing. A person with a filled profile stays listed.
 - **Purge** of a contact deletes the profile when it is requested. Someone who goes with a purged
   conversation loses theirs with the contact record.
+
+### On a person's page
+
+- **Open in Signal** is a `https://signal.me/#p/+number` link, shown only if Signal gave their
+  number and they have an enabled direct chat. It opens the chat; nothing is sent.
+- **We talked**, or `talked N`, records a call or a meeting: the cadence starts again, a put-off
+  ends, and what the owner had seen no longer waits. That is their latest message on the page the
+  button was pressed on, or what was sent when the command was written. A newer one still waits.
+- **Later** puts them off for 7 days: nothing is due before then, and what the page showed sits in
+  the Later lane, then returns to Overdue. A newer message brings them back at once. It also removes
+  their reconnect card.
+
+### Weekly reconnect
+
+One person a week, at the top of the home page and in Monday's digest and the `people` command:
+someone with no tier, number of days or date, at least 10 direct messages of which 3 or more are
+the owner's, none for 90 days and none of theirs unanswered. The pick is stored in `crm.reconnects` by the week's Monday, so it is the same all week, and
+is not repeated for 26 weeks. "Not this week", or `skip N`, hides it without picking another. `skip N` for this week's or last
+week's pick never marks a message answered; if they have written since, the reply asks for a
+second `skip N`.
 
 ### Follow-ups
 
@@ -577,7 +607,11 @@ the person and never changes, so it does not matter which list you read it from.
   still counts until the merge is undone.
 - `key N`, `important N`, `casual N`: set the tier, as saving the profile page would.
 
-`crm.follow_ups` holds the number, the skip and the put-off. The relay reads the lists through
+`crm.follow_ups` holds the number, the put-off and the last talk. `crm.answered` holds, for each
+identity, up to which message no reply is needed or a reply is put off, so a merge never lets one
+record's skip, talk or Later cover the other's messages, and its undo gives each its own back. A
+message counts from the earlier of its sender's time and when it was stored, so a clock running
+ahead neither hides later messages nor stops a skip. The relay reads the lists through
 `crm.follow_people()`, which returns names, tiers and dates and no message text. A purge deletes
 the row.
 
@@ -648,7 +682,7 @@ Server-rendered Jinja2 + HTMX (vendored), mobile first. Single user, Argon2 pass
 ```
 done N | snooze N WHEN | why N | who NAME | open | digest | approve N | reject N
 note TEXT | find QUERY | ignore CONTACT | draft N
-people | skip N | later N | key N | important N | casual N
+people | skip N | later N | talked N | key N | important N | casual N
 WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 ```
 
@@ -664,7 +698,7 @@ WHEN := today | tonight | tomorrow | mon..sun | Nd | Nw | YYYY-MM-DD
 - Loop prevention: the self chat is never ingested, every relay message starts with `Relance: `, which no command can, and every relay send records its timestamp.
 - Both directions are at most once. The relay commits a row before it sends and adds the timestamp after; a row left without one may or may not have been delivered, and is not sent again. A command is recorded before it runs, so a crash can lose it but not repeat it. A command dated more than 24 h ahead is refused like an old one.
 - The gateway holds the newest 64 self messages in memory until the relay reads them, so a command written during an outage survives the reconnect. Restarting the gateway loses them.
-- `people`, `skip` and the tier commands are described under [follow-ups](#follow-ups).\n- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key; see [Drafts](#drafts). Unless the simulator extracts, it answers that drafts are unavailable.
+- `people`, `skip`, `talked` and the tier commands are described under [follow-ups](#follow-ups).\n- `why N` returns who, when, confidence and a link, not message text. `draft N` is written by the worker at the relay's request, so the relay never holds the body key; see [Drafts](#drafts). Unless the simulator extracts, it answers that drafts are unavailable.
 - Highlights carry names, summaries and, for [follow-ups](#follow-ups), dates only. URLs, including bare domains, become `[link]`. Daily cap 12, batching window 5 minutes, quiet hours hold everything. A highlight is at most 1,800 characters and ends with "+N more" when rows do not fit. The relay reads names and summaries through two database functions that return no body and nothing from a disabled conversation, an ignored contact or an erased source, and no candidate whose source was edited after it was proposed.
 
 | Highlight | When (owner's time zone) | Content |
