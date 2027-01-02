@@ -491,7 +491,7 @@ vault stopped, and do not return it to service: messages that people deleted lat
 
 ### What changes when you upgrade
 
-From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0040:
+From a version before 22 December 2026 (database revision 0015 or earlier) to revision 0041:
 
 - Three services are new: `worker`, `relay` and `vault`. Their database users and volumes are created
   on the first start.
@@ -681,7 +681,9 @@ To see items and note candidates from the synthetic conversations, add `compose.
 the simulator stack. A conversation is read once it has been quiet for 10 minutes, or 2 if a VIP
 wrote or the text sounds urgent. It uses simple rules, not a model, and nothing leaves the machine.
 With it, `draft 12` in Note to Self answers with a suggested reply; without it, drafts are
-unavailable. A live stack with this file refuses to start. The overlay also gives the
+unavailable. With a model on, `write 3`, for person 3 of the follow-up lists, or **Suggest a message**
+on a person's page puts a suggested message to them in your Note to Self. Nothing is sent to them: edit
+it and send it yourself. A live stack with this file refuses to start. The overlay also gives the
 worker the field key and more database rights. To take both back, run `up -d` without it.
 
 Extraction and drafts together may make 200 model calls a day (UTC). Set `RELANCE_DAILY_MODEL_CALLS` in

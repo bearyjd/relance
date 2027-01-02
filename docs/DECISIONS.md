@@ -320,6 +320,16 @@ service (#69) writes it out.
 | A reaction of yours counts as an answer; a closing word of theirs is dismissed with `skip N` | the relay reads no message text, so it cannot tell a closer from a question |
 | A person's number is permanent | `skip 2` can never reach someone else because a newer list was sent |
 
+## Suggested messages
+
+| Decision | Reason |
+|---|---|
+| A suggestion goes only to Note to Self, and nothing takes a recipient | the owner decides what is sent, and sends it |
+| It has its own table, not a row in `relay.drafts` | a draft stands with an item and its sources; a suggestion with a person and a chat |
+| The worker records in the database whether it writes suggestions | only it gets both settings, and a queued request that nothing reads would say nothing |
+| One suggestion is written each pass | a run of slow model calls would let `draft N` requests expire |
+| With nothing to go on, code writes the opener | a small model asked to write from nothing invents |
+
 ## Containers (#81, #91, #97)
 
 | Decision | Reason |

@@ -253,4 +253,4 @@ def test_the_worker_passes_the_setting_to_both_jobs(
         "unused", MagicMock(), crm=True, knowledge=True, calls=11, mode="simulator"
     )
     worker.draft_job("unused", MagicMock(), calls=12, mode="simulator")
-    assert seen == [11, 12]
+    assert seen == [11, 12, 12]  # Drafts and suggestions.

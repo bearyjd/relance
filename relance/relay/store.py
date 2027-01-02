@@ -85,6 +85,16 @@ class TakenDraft:
     over_budget: bool = False  # No model call was left today to write one.
 
 
+@dataclass(frozen=True)
+class TakenSuggestion:
+    """The answer to one request for a message to a person. No reply means there is none."""
+
+    name: str = field(repr=False)
+    channel: str | None
+    reply: str | None = field(repr=False)
+    over_budget: bool = False
+
+
 def insert_outbound(connection: psycopg.Connection, kind: str, refs: Sequence[Ref]) -> int:
     row = connection.execute(
         "INSERT INTO relay.outbound (type) VALUES (%s) RETURNING id", (kind,)
@@ -279,6 +289,15 @@ class RelayStore:
             item = Ref("item", number, None if reply is None else version)
             taken = TakenDraft(item, channel, reply, over_budget)
             return insert_outbound(connection, "draft", [item]), taken
+
+    def take_suggestion(self) -> tuple[int, TakenSuggestion] | None:
+        """As take_draft, for a suggested message to a person."""
+        with self._connect() as connection:
+            connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+            row = connection.execute("SELECT * FROM relay.take_suggestion()").fetchone()
+            if row is None:
+                return None
+            return insert_outbound(connection, "draft", []), TakenSuggestion(*row)
 
     def release_highlight(self, outbound: int) -> None:
         """Forget a highlight that certainly was not sent, so that it is tried again."""

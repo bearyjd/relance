@@ -147,7 +147,7 @@ comes first here:
    documentation.
 7. **ntfy**, for both the link alert and the ping.
 8. **Upgrade of a database with real data.** The written steps were run once, from revision 0015 to 0023,
-   on a simulator stack with no conversations stored. `main` is now at 0040. The step that moves notes to the
+   on a simulator stack with no conversations stored. `main` is now at 0041. The step that moves notes to the
    renamed volume was run on its own, with one fictional note.
 9. **Any language model.** Claude, Codex, Ollama and OpenAI-compatible providers were tested with
    responses written by hand. Eval numbers, items and drafts come from the rule-based `FakeLLM` and say

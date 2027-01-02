@@ -95,6 +95,14 @@ class FakeLLM:
             return f"Yes, I can {text.split(None, 2)[2].rstrip('?.! ')}."
         return "Thanks, let me check and get back to you."
 
+    async def suggest(self, facts: dict[str, object]) -> object:
+        """A message that shows which situation it was asked about."""
+        return {
+            "reply_owed": "Sorry for the slow reply. I will get back to you properly soon.",
+            "check_in": "It has been a while. How are you doing?",
+            "follow_up": "I was thinking of our chat. How are things?",
+        }[str(facts["situation"])]
+
     async def extract(self, request: ExtractionInput) -> object:
         now = datetime.fromisoformat(request["now"])
         if now.utcoffset() is None:

@@ -20,7 +20,12 @@ from relance.extraction.budget import daily_calls
 from relance.extraction.mode import Mode, extraction_mode
 from relance.extraction.queue import ExtractionQueue, collect_events
 from relance.extraction.reader import IngestReader
-from relance.ingest.retention import expire_bodies, prune_drafts, retention_days
+from relance.ingest.retention import (
+    expire_bodies,
+    prune_drafts,
+    record_writing,
+    retention_days,
+)
 from relance.knowledge.candidates import CandidateStore
 from relance.logs import log_event
 from relance.metrics import Sample, exposition
@@ -122,7 +127,13 @@ class Worker:
 
 
 def build_jobs(
-    url: str, ingest: IngestReader, *, crm: bool, knowledge: bool, keep_days: int
+    url: str,
+    ingest: IngestReader,
+    *,
+    crm: bool,
+    knowledge: bool,
+    keep_days: int,
+    writes: bool | None = None,
 ) -> list[Job]:
     """List the jobs to run. Collection also applies erasures, so it is always on.
 
@@ -165,6 +176,8 @@ def build_jobs(
         return await asyncio.to_thread(expire_bodies, url, days=keep_days, now=now, limit=BATCH)
 
     async def prune(_: datetime) -> int:
+        if writes is not None:  # Recorded at the first run, and again if the database lost it.
+            await asyncio.to_thread(record_writing, url, writes)
         return await asyncio.to_thread(prune_drafts, url)
 
     jobs = [
@@ -299,6 +312,7 @@ def extraction_job(
 
 def draft_job(url: str, ingest: IngestReader, *, mode: Mode, calls: int) -> Job:
     # As above: only a worker that extracts.
+    from relance.extraction import suggestions
     from relance.extraction.drafts import Drafter, local, simulated
 
     writer: Drafter = (
@@ -306,7 +320,17 @@ def draft_job(url: str, ingest: IngestReader, *, mode: Mode, calls: int) -> Job:
         if mode == "local"
         else simulated(url, ingest, calls=calls)
     )
-    return Job("write_drafts", 5, writer.run)
+    suggester = (
+        suggestions.local(url, ingest, local_model(), calls=calls)
+        if mode == "local"
+        else suggestions.simulated(url, ingest, calls=calls)
+    )
+
+    async def write(now: datetime) -> int:
+        # Replies about items, then messages to people. A failure of one is retried with both.
+        return await writer.run(now) + await suggester.run()
+
+    return Job("write_drafts", 5, write)
 
 
 def from_env() -> FastAPI:
@@ -316,16 +340,20 @@ def from_env() -> FastAPI:
         Path(os.environ["RELANCE_INGEST_READ_TOKEN_FILE"]).read_text().strip(),
     )
     crm, knowledge = enabled("RELANCE_CRM_ENABLED"), enabled("RELANCE_KNOWLEDGE_ENABLED")
-    jobs = build_jobs(url, ingest, crm=crm, knowledge=knowledge, keep_days=retention_days())
     calls = daily_calls()
     # With both consumers off nothing would use a result, so the work is kept.
     mode = extraction_mode()
     extract = mode != "disabled" and (crm or knowledge)
+    # Drafts and suggestions are written only with the CRM on.
+    writes = extract and crm
+    jobs = build_jobs(
+        url, ingest, crm=crm, knowledge=knowledge, keep_days=retention_days(), writes=writes
+    )
     if extract:
         jobs.append(
             extraction_job(url, ingest, mode=mode, crm=crm, knowledge=knowledge, calls=calls)
         )
-        if crm:
+        if writes:
             jobs.append(draft_job(url, ingest, mode=mode, calls=calls))
     return create_app(
         Worker(jobs), ExtractionQueue(url), ingest, mode=mode if extract else "disabled"

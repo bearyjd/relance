@@ -40,6 +40,12 @@ def expire_bodies(url: str, *, days: int, now: datetime, limit: int = 100) -> in
     return erased
 
 
+def record_writing(url: str, writes: bool) -> None:
+    """Record whether this worker writes suggestions, for the services that queue them."""
+    with psycopg.connect(url, **LIMITS) as connection:
+        connection.execute("SELECT core.record_model_switch(%s)", (writes,))
+
+
 def prune_drafts(url: str) -> int:
     """Erase drafts that were not sent and no longer may be, and return how many rows changed."""
     with psycopg.connect(url, **LIMITS) as connection:

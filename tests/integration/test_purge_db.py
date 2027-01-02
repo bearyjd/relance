@@ -92,6 +92,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     "public.alembic_version": "the schema version",
     "core.extraction_cursor": "counters",
     "core.model_calls": "counters",
+    "core.model_switch": "a flag: whether a model is on",
     "ingest.bridge_cursor": "a position in the homeserver's stream, for all rooms together",
     "ingest.identities": {"channel", "kind"},
     "ingest.conversations": {"channel", "type"},
@@ -114,6 +115,7 @@ WITHOUT_TRACES: dict[str, str | set[str]] = {
     "relay.outbound_refs": {"ref_type", "version"},
     "relay.highlights": {"kind", "key"},
     "relay.drafts": {"scope_xid", "version"},
+    "relay.suggestions": {"scope_xid", "version"},
 }
 
 
@@ -597,6 +599,20 @@ class World:
                 scope,
                 reply_text,
             )
+        for person, scope, identity, source, reply_text in (
+            (self.dana_contact, self.direct, self.dana_identity, first, f"Suggestion {CANARY}"),
+            (self.robin_contact, self.team, self.robin_identity, plain, "A note for Robin"),
+        ):
+            self.rows(
+                "INSERT INTO relay.suggestions (contact_id, conversation_id, identities, "
+                "sources, reply_owed, quiet_days, scope_xid, version, expires_at, done, body) "
+                "VALUES (%s, %s, %s, %s, false, 0, '1', 'v', now(), true, %s)",
+                person,
+                scope,
+                [identity],
+                [source],
+                reply_text,
+            )
         for made in (*self.gone, *self.kept):
             self.announce(made)
         self.rows("INSERT INTO relay.highlights VALUES ('digest', '2026-02-03', NULL, now())")
@@ -640,8 +656,10 @@ class World:
             for (row,) in self.rows(
                 "SELECT id FROM ingest.attachments UNION SELECT id FROM ingest.import_runs "
                 "UNION SELECT id FROM ingest.messages WHERE conversation_id = %s "
-                "UNION SELECT id FROM relay.drafts WHERE body LIKE %s",
+                "UNION SELECT id FROM relay.drafts WHERE body LIKE %s "
+                "UNION SELECT id FROM relay.suggestions WHERE body LIKE %s",
                 self.room,
+                f"%{CANARY}%",
                 f"%{CANARY}%",
             )
         }
@@ -848,6 +866,7 @@ def test_purging_a_contact_leaves_no_trace_and_spares_everyone_else(world: World
             [(world.plain,), (world.reply,)]
         )
     assert world.rows("SELECT body FROM relay.drafts") == [("A draft for Robin",)]
+    assert world.rows("SELECT body FROM relay.suggestions") == [("A note for Robin",)]
     world.approve(world.team, world.kept[1])
     assert sorted(path.name.rsplit("-", 5)[0] for path in world.root.rglob("*.md")) == [
         "robin-asked-something",

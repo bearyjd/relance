@@ -144,6 +144,8 @@ class CommandRunner:
     def run(self, command: Command, refs: tuple[Ref, ...]) -> Message:
         if command.verb == Verb.DRAFT and not self._drafts:
             return Message("ack", "Drafts are unavailable.")
+        if command.verb == Verb.WRITE and not self._drafts:
+            return Message("ack", "Suggestions are unavailable: they are switched off.")
         try:
             with connect(self._database_url, row_factory=dict_row) as connection:
                 connection.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
@@ -177,6 +179,8 @@ class CommandRunner:
                 return self._talked(connection, command)
             case Verb.KEY | Verb.IMPORTANT | Verb.CASUAL:
                 return self._tier(connection, command)
+            case Verb.WRITE:
+                return self._write(connection, command)
         if command.text is None:
             raise ValueError("The command needs text")
         match command.verb:
@@ -399,6 +403,25 @@ class CommandRunner:
             f"{clean(row['name'], MAX_NAME)} is now {TIERS[tier]}. "
             f"Reach out every {every} day{'' if every == 1 else 's'}.",
         )
+
+    def _write(self, connection: Connection, command: Command) -> Message:
+        """Ask the worker for a message to one person. It arrives later, to Note to Self only."""
+        row = connection.execute(
+            "SELECT * FROM relay.relay_request_suggestion(%s)", (command.ref,)
+        ).fetchone()
+        if row is None or row["code"] == "unknown":
+            raise Refused(f"There is no person {command.ref}. Send people for the list.")
+        if row["code"] == "off":
+            raise Refused("Suggestions are unavailable: they are switched off.")
+        name = clean(row["name"], MAX_NAME)
+        if row["code"] == "no_chat":
+            raise Refused(
+                f"No suggestion for {name}: there are no messages in a direct chat with them "
+                "that is switched on."
+            )
+        if row["code"] == "pending":
+            return Message("ack", f"Already writing a suggestion for {name}.")
+        return Message("ack", f"Writing a suggested message for {name}.")
 
     def _find(self, connection: Connection, text: str) -> Message:
         term = " ".join(text.split())
